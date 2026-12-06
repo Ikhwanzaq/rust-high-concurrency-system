@@ -113,6 +113,179 @@ async fn eventually(what: &str, f: impl Fn() -> bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sorted_set_commands_match_redis_order_and_errors() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    assert_eq!(
+        client.cmd(&["ZADD", "z", "1", "one", "2", "two"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["ZADD", "z", "NX", "3", "three"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&["ZADD", "z", "GT", "CH", "4", "two"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&["ZRANGE", "z", "0", "-1", "WITHSCORES"]).await,
+        Reply::Array(Some(vec![
+            Reply::bulk("one"),
+            Reply::bulk("1"),
+            Reply::bulk("three"),
+            Reply::bulk("3"),
+            Reply::bulk("two"),
+            Reply::bulk("4"),
+        ]))
+    );
+    assert_eq!(
+        client
+            .cmd(&["ZRANGE", "z", "+inf", "-inf", "BYSCORE", "REV", "LIMIT", "0", "2"])
+            .await,
+        Reply::Array(Some(vec![Reply::bulk("two"), Reply::bulk("three")]))
+    );
+    assert_eq!(
+        client.cmd(&["ZCOUNT", "z", "(1", "+inf"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["ZMSCORE", "z", "one", "missing"]).await,
+        Reply::Array(Some(vec![Reply::bulk("1"), Reply::Bulk(None)]))
+    );
+    assert_eq!(
+        client.cmd(&["ZRANK", "z", "three", "WITHSCORE"]).await,
+        Reply::Array(Some(vec![Reply::Int(1), Reply::bulk("3")]))
+    );
+    assert_eq!(
+        client.cmd(&["ZADD", "z", "NX", "GT", "5", "five"]).await,
+        Reply::Error("ERR GT, LT, and/or NX options at the same time are not compatible".into())
+    );
+    assert_eq!(client.cmd(&["SET", "string", "v"]).await, Reply::ok());
+    assert!(matches!(
+        client.cmd(&["ZCARD", "string"]).await,
+        Reply::Error(message) if message.starts_with("WRONGTYPE")
+    ));
+    assert_eq!(
+        client.cmd(&["ZREM", "z", "one", "three", "two"]).await,
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client.cmd(&["TYPE", "z"]).await,
+        Reply::Simple("none".into())
+    );
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sorted_set_add_remove_and_pop_invalidate_watch() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    for key in ["watch-add", "watch-remove", "watch-pop"] {
+        assert_eq!(
+            client.cmd(&["ZADD", key, "1", "member"]).await,
+            Reply::Int(1)
+        );
+    }
+    assert_eq!(client.cmd(&["WATCH", "watch-add"]).await, Reply::ok());
+    assert_eq!(
+        client.cmd(&["ZADD", "watch-add", "2", "another"]).await,
+        Reply::Int(1)
+    );
+    client
+        .send(&[c(&["MULTI"]), c(&["ZCARD", "watch-add"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Array(None)));
+
+    assert_eq!(client.cmd(&["WATCH", "watch-remove"]).await, Reply::ok());
+    assert_eq!(
+        client.cmd(&["ZREM", "watch-remove", "member"]).await,
+        Reply::Int(1)
+    );
+    client
+        .send(&[c(&["MULTI"]), c(&["ZCARD", "watch-remove"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Array(None)));
+
+    assert_eq!(client.cmd(&["WATCH", "watch-pop"]).await, Reply::ok());
+    assert_eq!(
+        client.cmd(&["ZPOPMIN", "watch-pop"]).await,
+        Reply::Array(Some(vec![Reply::Array(Some(vec![
+            Reply::bulk("member"),
+            Reply::bulk("1"),
+        ]))]))
+    );
+    client
+        .send(&[c(&["MULTI"]), c(&["ZCARD", "watch-pop"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Array(None)));
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocking_zset_pops_are_fifo_and_multi_is_nonblocking() {
+    let srv = start(cfg()).await;
+    let mut first = Client::connect(srv.addr).await;
+    let first_waiter = tokio::spawn(async move { first.cmd(&["BZPOPMIN", "jobs", "2"]).await });
+    eventually("first blocked zset pop", || {
+        srv.shared.store.blocked_clients() == 1
+    })
+    .await;
+    let mut second = Client::connect(srv.addr).await;
+    let second_waiter = tokio::spawn(async move { second.cmd(&["BZPOPMIN", "jobs", "2"]).await });
+    eventually("second blocked zset pop", || {
+        srv.shared.store.blocked_clients() == 2
+    })
+    .await;
+
+    let mut writer = Client::connect(srv.addr).await;
+    assert_eq!(
+        writer
+            .cmd(&["ZADD", "jobs", "1", "first", "2", "second"])
+            .await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        first_waiter.await.unwrap(),
+        Reply::Array(Some(vec![
+            Reply::bulk("jobs"),
+            Reply::bulk("first"),
+            Reply::bulk("1"),
+        ]))
+    );
+    assert_eq!(
+        second_waiter.await.unwrap(),
+        Reply::Array(Some(vec![
+            Reply::bulk("jobs"),
+            Reply::bulk("second"),
+            Reply::bulk("2"),
+        ]))
+    );
+
+    assert_eq!(
+        writer.cmd(&["BZPOPMIN", "empty", "0.01"]).await,
+        Reply::Array(None)
+    );
+    writer
+        .send(&[c(&["MULTI"]), c(&["BZPOPMIN", "empty", "0"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(writer.read().await, Some(Reply::ok()));
+    assert_eq!(writer.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(
+        writer.read().await,
+        Some(Reply::Array(Some(vec![Reply::Array(None)])))
+    );
+    assert_eq!(srv.shared.store.blocked_clients(), 0);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn pipelined_replies_arrive_in_order() {
     let srv = start(cfg()).await;
     let mut cl = Client::connect(srv.addr).await;

@@ -418,6 +418,36 @@ fn hash_aof_restart_preserves_digest() {
 }
 
 #[test]
+fn sorted_set_aof_restart_preserves_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut client = server.client();
+    assert_eq!(
+        client.cmd(&["ZADD", "scores", "0.1", "a", "1e20", "b"]),
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["ZINCRBY", "scores", "0.2", "a"]),
+        Reply::bulk("0.30000000000000004")
+    );
+    assert_eq!(client.cmd(&["PEXPIRE", "scores", "600000"]), Reply::Int(1));
+    let expected = client.cmd(&["DEBUG", "DIGEST"]);
+    drop(client);
+    server.kill9();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected);
+    assert_eq!(client.cmd(&["ZCARD", "scores"]), Reply::Int(2));
+    assert_eq!(
+        client.cmd(&["ZSCORE", "scores", "a"]),
+        Reply::bulk("0.30000000000000004")
+    );
+    restarted.stop();
+}
+
+#[test]
 fn blocking_list_conservation_aof_always_restart_digest() {
     const CLIENTS: usize = 32;
     const ITEMS_PER_CLIENT: usize = 32;

@@ -12,6 +12,7 @@ use crate::resp;
 use crate::store::{
     parse_i64, Cond, ListSide, SetOpts, Store, StoreError, Ttl, Txn, ValueType, WatchToken,
 };
+use crate::zset::{format_score, parse_score, ZAddOptions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -167,6 +168,8 @@ pub fn execute(
             _ => match name {
                 b"SET" | b"DEL" | b"UNLINK" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY"
                 | b"MSET" | b"HSET" | b"HSETNX" | b"HDEL" | b"HINCRBY" | b"HINCRBYFLOAT"
+                | b"ZADD" | b"ZINCRBY" | b"ZREM" | b"ZPOPMIN" | b"ZPOPMAX" | b"BZPOPMIN"
+                | b"BZPOPMAX" | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYLEX"
                 | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL" | b"FLUSHDB" | b"LPUSH"
                 | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP" | b"RPOP" | b"LSET" | b"LTRIM"
                 | b"LREM" | b"LMOVE" | b"BLPOP" | b"BRPOP" | b"BLMOVE"
@@ -176,7 +179,10 @@ pub fn execute(
                 }
                 b"GET" | b"MGET" | b"EXISTS" | b"TTL" | b"PTTL" | b"DBSIZE" | b"DEBUG"
                 | b"TYPE" | b"HGET" | b"HMGET" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS"
-                | b"HVALS" | b"HSTRLEN" | b"LLEN" | b"LRANGE" | b"LINDEX"
+                | b"HVALS" | b"HSTRLEN" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"ZCARD"
+                | b"ZSCORE" | b"ZMSCORE" | b"ZRANK" | b"ZREVRANK" | b"ZCOUNT" | b"ZLEXCOUNT"
+                | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" | b"ZRANGEBYLEX"
+                | b"ZREVRANGEBYLEX" | b"ZREVRANGE"
                     if cx.repl.is_loading() =>
                 {
                     Err("LOADING kvd is loading the dataset from its leader".into())
@@ -201,6 +207,8 @@ pub fn is_blocking_command(args: &[Bytes]) -> bool {
         name.eq_ignore_ascii_case(b"BLPOP")
             || name.eq_ignore_ascii_case(b"BRPOP")
             || name.eq_ignore_ascii_case(b"BLMOVE")
+            || name.eq_ignore_ascii_case(b"BZPOPMIN")
+            || name.eq_ignore_ascii_case(b"BZPOPMAX")
     })
 }
 
@@ -211,7 +219,25 @@ pub async fn execute_blocking(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, 
         if cx.repl.is_replica() {
             return Err("READONLY You can't write against a read only replica.".into());
         }
-        if name.eq_ignore_ascii_case(b"BLPOP") || name.eq_ignore_ascii_case(b"BRPOP") {
+        if name.eq_ignore_ascii_case(b"BZPOPMIN") || name.eq_ignore_ascii_case(b"BZPOPMAX") {
+            arity(args, args.len() >= 3)?;
+            let timeout = blocking_timeout(&args[args.len() - 1])?;
+            let keys = args[1..args.len() - 1].to_vec();
+            match cx
+                .store
+                .blocking_zpop(keys, name.eq_ignore_ascii_case(b"BZPOPMIN"), timeout)
+                .await
+                .map_err(store_err)?
+            {
+                Some((key, member, score)) => {
+                    resp::array_len(out, 3);
+                    resp::bulk(out, &key);
+                    resp::bulk(out, &member);
+                    resp::bulk(out, format_score(score).as_bytes());
+                }
+                None => resp::null_array(out),
+            }
+        } else if name.eq_ignore_ascii_case(b"BLPOP") || name.eq_ignore_ascii_case(b"BRPOP") {
             arity(args, args.len() >= 3)?;
             let timeout = blocking_timeout(&args[args.len() - 1])?;
             let side = if name.eq_ignore_ascii_case(b"BLPOP") {
@@ -293,6 +319,159 @@ fn list_count(value: &[u8]) -> Result<usize, String> {
     usize::try_from(count).map_err(|_| "ERR value is out of range, must be positive".into())
 }
 
+fn zset_score(value: &[u8]) -> Result<f64, String> {
+    parse_score(value).ok_or_else(|| "ERR value is not a valid float".into())
+}
+
+fn zset_score_bound(value: &[u8]) -> Result<(f64, bool), String> {
+    let (value, exclusive) = value
+        .strip_prefix(b"(")
+        .map_or((value, false), |value| (value, true));
+    parse_score(value)
+        .map(|score| (score, exclusive))
+        .ok_or_else(|| "ERR min or max is not a float".into())
+}
+
+fn zset_lex_bound(value: &[u8]) -> Result<Option<(Bytes, bool)>, String> {
+    if value == b"-" || value == b"+" {
+        return Ok(None);
+    }
+    let Some((&prefix, member)) = value.split_first() else {
+        return Err("ERR min or max not valid string range item".into());
+    };
+    match prefix {
+        b'[' => Ok(Some((Bytes::copy_from_slice(member), false))),
+        b'(' => Ok(Some((Bytes::copy_from_slice(member), true))),
+        _ => Err("ERR min or max not valid string range item".into()),
+    }
+}
+
+fn zset_limit(offset: &[u8], count: &[u8]) -> Result<(usize, Option<usize>), String> {
+    let offset = int_arg(offset)?;
+    let count = int_arg(count)?;
+    if offset < 0 || count < 0 {
+        return Err("ERR LIMIT can't be negative".into());
+    }
+    Ok((offset as usize, Some(count as usize)))
+}
+
+fn parse_zadd_args(args: &[Bytes]) -> Result<(ZAddOptions, Vec<(f64, Bytes)>), String> {
+    arity(args, args.len() >= 4)?;
+    let mut options = ZAddOptions::default();
+    let mut index = 2;
+    while index < args.len() {
+        let option = args[index].to_ascii_uppercase();
+        let recognized = match option.as_slice() {
+            b"NX" if !options.nx => {
+                options.nx = true;
+                true
+            }
+            b"XX" if !options.xx => {
+                options.xx = true;
+                true
+            }
+            b"GT" if !options.gt => {
+                options.gt = true;
+                true
+            }
+            b"LT" if !options.lt => {
+                options.lt = true;
+                true
+            }
+            b"CH" if !options.ch => {
+                options.ch = true;
+                true
+            }
+            b"INCR" if !options.incr => {
+                options.incr = true;
+                true
+            }
+            _ => false,
+        };
+        if !recognized {
+            break;
+        }
+        index += 1;
+    }
+    if options.nx && options.xx {
+        return Err("ERR XX and NX options at the same time are not compatible".into());
+    }
+    if options.gt && options.lt || options.nx && (options.gt || options.lt) {
+        return Err("ERR GT, LT, and/or NX options at the same time are not compatible".into());
+    }
+    if (args.len() - index) < 2 || (args.len() - index) % 2 != 0 {
+        return Err(format!(
+            "ERR wrong number of arguments for '{}' command",
+            String::from_utf8_lossy(&args[0]).to_lowercase()
+        ));
+    }
+    if options.incr && args.len() - index != 2 {
+        return Err("ERR INCR option supports a single increment-element pair".into());
+    }
+    let mut pairs = Vec::with_capacity((args.len() - index) / 2);
+    for pair in args[index..].chunks(2) {
+        pairs.push((zset_score(&pair[0])?, pair[1].clone()));
+    }
+    Ok((options, pairs))
+}
+
+fn normalize_rank_range(start: i64, stop: i64, len: usize, reverse: bool) -> Option<(u32, u32)> {
+    if len == 0 {
+        return None;
+    }
+    let len = i64::try_from(len).ok()?;
+    let start = if start < 0 {
+        len.saturating_add(start)
+    } else {
+        start
+    };
+    let stop = if stop < 0 {
+        len.saturating_add(stop)
+    } else {
+        stop
+    };
+    let start = start.max(0);
+    let stop = stop.min(len - 1);
+    if start >= len || start > stop {
+        return None;
+    }
+    let (start, stop) = if reverse {
+        (len - 1 - stop, len - 1 - start)
+    } else {
+        (start, stop)
+    };
+    Some((u32::try_from(start).ok()?, u32::try_from(stop).ok()?))
+}
+
+fn is_zset_command(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"ZADD"
+            | b"ZINCRBY"
+            | b"ZREM"
+            | b"ZCARD"
+            | b"ZSCORE"
+            | b"ZMSCORE"
+            | b"ZRANK"
+            | b"ZREVRANK"
+            | b"ZCOUNT"
+            | b"ZLEXCOUNT"
+            | b"ZRANGE"
+            | b"ZRANGEBYSCORE"
+            | b"ZREVRANGEBYSCORE"
+            | b"ZRANGEBYLEX"
+            | b"ZREVRANGEBYLEX"
+            | b"ZREVRANGE"
+            | b"ZPOPMIN"
+            | b"ZPOPMAX"
+            | b"BZPOPMIN"
+            | b"BZPOPMAX"
+            | b"ZREMRANGEBYSCORE"
+            | b"ZREMRANGEBYRANK"
+            | b"ZREMRANGEBYLEX"
+    )
+}
+
 pub(crate) fn blocking_timeout(value: &[u8]) -> Result<Option<Duration>, String> {
     let seconds = std::str::from_utf8(value)
         .ok()
@@ -340,6 +519,7 @@ fn store_err(e: StoreError) -> String {
         StoreError::HashNotInteger => "ERR hash value is not an integer".into(),
         StoreError::HashNotFloat => "ERR hash value is not a valid float".into(),
         StoreError::HashFloatNonFinite => "ERR increment would produce NaN or Infinity".into(),
+        StoreError::ZsetNan => "ERR resulting score is not a number (NaN)".into(),
     }
 }
 
@@ -393,6 +573,16 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
                 | b"HDEL"
                 | b"HINCRBY"
                 | b"HINCRBYFLOAT"
+                | b"ZADD"
+                | b"ZINCRBY"
+                | b"ZREM"
+                | b"ZPOPMIN"
+                | b"ZPOPMAX"
+                | b"BZPOPMIN"
+                | b"BZPOPMAX"
+                | b"ZREMRANGEBYSCORE"
+                | b"ZREMRANGEBYRANK"
+                | b"ZREMRANGEBYLEX"
                 | b"EXPIRE"
                 | b"PEXPIRE"
                 | b"PERSIST"
@@ -439,6 +629,9 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
             "ERR command '{}' is not allowed in MULTI",
             String::from_utf8_lossy(name).to_lowercase()
         ));
+    }
+    if is_zset_command(name) {
+        return validate_zset_command(name, a);
     }
     match name {
         b"PING" => arity(a, a.len() <= 2),
@@ -542,17 +735,180 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
     }
 }
 
+fn validate_zset_command(name: &[u8], args: &[Bytes]) -> R {
+    match name {
+        b"ZADD" => parse_zadd_args(args).map(|_| ()),
+        b"ZINCRBY" => {
+            arity(args, args.len() == 4)?;
+            zset_score(&args[2])?;
+            Ok(())
+        }
+        b"ZREM" => arity(args, args.len() >= 3),
+        b"ZCARD" => arity(args, args.len() == 2),
+        b"ZSCORE" => arity(args, args.len() == 3),
+        b"ZMSCORE" => arity(args, args.len() >= 3),
+        b"ZRANK" | b"ZREVRANK" => {
+            arity(args, args.len() == 3 || args.len() == 4)?;
+            if args.len() == 4 && !args[3].eq_ignore_ascii_case(b"WITHSCORE") {
+                return Err("ERR syntax error".into());
+            }
+            Ok(())
+        }
+        b"ZCOUNT" => {
+            arity(args, args.len() == 4)?;
+            zset_score_bound(&args[2])?;
+            zset_score_bound(&args[3])?;
+            Ok(())
+        }
+        b"ZLEXCOUNT" => {
+            arity(args, args.len() == 4)?;
+            zset_lex_bound(&args[2])?;
+            zset_lex_bound(&args[3])?;
+            Ok(())
+        }
+        b"ZRANGE" => {
+            arity(args, args.len() >= 4)?;
+            let mut mode = 0;
+            let mut reverse = false;
+            let mut with_scores = false;
+            let mut limit = None;
+            let mut index = 4;
+            while index < args.len() {
+                if args[index].eq_ignore_ascii_case(b"BYSCORE") && mode == 0 {
+                    mode = 1;
+                } else if args[index].eq_ignore_ascii_case(b"BYLEX") && mode == 0 {
+                    mode = 2;
+                } else if args[index].eq_ignore_ascii_case(b"REV") && !reverse {
+                    reverse = true;
+                } else if args[index].eq_ignore_ascii_case(b"WITHSCORES") && !with_scores {
+                    with_scores = true;
+                } else if args[index].eq_ignore_ascii_case(b"LIMIT") && limit.is_none() {
+                    let Some(count) = args.get(index + 2) else {
+                        return Err("ERR syntax error".into());
+                    };
+                    limit = Some(zset_limit(&args[index + 1], count)?);
+                    index += 2;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+                index += 1;
+            }
+            if mode == 0 {
+                if limit.is_some() {
+                    return Err("ERR syntax error".into());
+                }
+                int_arg(&args[2])?;
+                int_arg(&args[3])?;
+            } else if mode == 1 {
+                zset_score_bound(&args[2])?;
+                zset_score_bound(&args[3])?;
+            } else {
+                zset_lex_bound(&args[2])?;
+                zset_lex_bound(&args[3])?;
+            }
+            Ok(())
+        }
+        b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" => {
+            arity(args, args.len() >= 4)?;
+            zset_score_bound(&args[2])?;
+            zset_score_bound(&args[3])?;
+            let mut with_scores = false;
+            let mut limit = None;
+            let mut index = 4;
+            while index < args.len() {
+                if args[index].eq_ignore_ascii_case(b"WITHSCORES") && !with_scores {
+                    with_scores = true;
+                } else if args[index].eq_ignore_ascii_case(b"LIMIT") && limit.is_none() {
+                    let Some(count) = args.get(index + 2) else {
+                        return Err("ERR syntax error".into());
+                    };
+                    limit = Some(zset_limit(&args[index + 1], count)?);
+                    index += 2;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+                index += 1;
+            }
+            Ok(())
+        }
+        b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX" => {
+            arity(args, args.len() >= 4)?;
+            zset_lex_bound(&args[2])?;
+            zset_lex_bound(&args[3])?;
+            let mut limit = false;
+            let mut index = 4;
+            while index < args.len() {
+                if args[index].eq_ignore_ascii_case(b"LIMIT") && !limit {
+                    let Some(count) = args.get(index + 2) else {
+                        return Err("ERR syntax error".into());
+                    };
+                    zset_limit(&args[index + 1], count)?;
+                    limit = true;
+                    index += 3;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+            }
+            Ok(())
+        }
+        b"ZREVRANGE" => {
+            arity(args, args.len() == 4 || args.len() == 5)?;
+            int_arg(&args[2])?;
+            int_arg(&args[3])?;
+            if args.len() == 5 && !args[4].eq_ignore_ascii_case(b"WITHSCORES") {
+                return Err("ERR syntax error".into());
+            }
+            Ok(())
+        }
+        b"ZPOPMIN" | b"ZPOPMAX" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            if args.len() == 3 {
+                list_count(&args[2])?;
+            }
+            Ok(())
+        }
+        b"BZPOPMIN" | b"BZPOPMAX" => {
+            arity(args, args.len() >= 3)?;
+            validate_block_timeout(&args[args.len() - 1])
+        }
+        b"ZREMRANGEBYSCORE" => {
+            arity(args, args.len() == 4)?;
+            zset_score_bound(&args[2])?;
+            zset_score_bound(&args[3])?;
+            Ok(())
+        }
+        b"ZREMRANGEBYRANK" => {
+            arity(args, args.len() == 4)?;
+            int_arg(&args[2])?;
+            int_arg(&args[3])?;
+            Ok(())
+        }
+        b"ZREMRANGEBYLEX" => {
+            arity(args, args.len() == 4)?;
+            zset_lex_bound(&args[2])?;
+            zset_lex_bound(&args[3])?;
+            Ok(())
+        }
+        _ => Err("ERR syntax error".into()),
+    }
+}
+
 fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
     match name {
         b"SET" | b"GET" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"PEXPIRE"
         | b"PERSIST" | b"TTL" | b"PTTL" | b"TYPE" | b"HSET" | b"HSETNX" | b"HGET" | b"HMGET"
         | b"HDEL" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS" | b"HVALS" | b"HSTRLEN"
         | b"HINCRBY" | b"HINCRBYFLOAT" | b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP"
-        | b"RPOP" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LSET" | b"LTRIM" | b"LREM" => {
+        | b"RPOP" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LSET" | b"LTRIM" | b"LREM" | b"ZADD"
+        | b"ZINCRBY" | b"ZREM" | b"ZCARD" | b"ZSCORE" | b"ZMSCORE" | b"ZRANK" | b"ZREVRANK"
+        | b"ZCOUNT" | b"ZLEXCOUNT" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE"
+        | b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX" | b"ZREVRANGE" | b"ZPOPMIN" | b"ZPOPMAX"
+        | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYLEX" => {
             (vec![a[1].clone()], false)
         }
         b"LMOVE" | b"BLMOVE" => (vec![a[1].clone(), a[2].clone()], false),
         b"BLPOP" | b"BRPOP" => (a[1..a.len() - 1].to_vec(), false),
+        b"BZPOPMIN" | b"BZPOPMAX" => (a[1..a.len() - 1].to_vec(), false),
         b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => (a[1..].to_vec(), false),
         b"MSET" => (
             a[1..].chunks(2).map(|pair| pair[0].clone()).collect(),
@@ -606,6 +962,7 @@ fn exec_transaction(
         let name = args[0].to_vec().to_ascii_uppercase();
         match &name[..] {
             b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" => ready.push(args[1].clone()),
+            b"ZADD" | b"ZINCRBY" => ready.push(args[1].clone()),
             b"LMOVE" | b"BLMOVE" => ready.push(args[2].clone()),
             _ => {}
         }
@@ -621,6 +978,406 @@ fn exec_transaction(
     drop(txn);
     for key in ready {
         cx.store.serve_blocked(&key);
+    }
+    Ok(())
+}
+
+fn emit_zset_values(out: &mut BytesMut, values: Vec<(Bytes, f64)>, with_scores: bool) {
+    resp::array_len(out, values.len() * if with_scores { 2 } else { 1 });
+    for (member, score) in values {
+        resp::bulk(out, &member);
+        if with_scores {
+            resp::bulk(out, format_score(score).as_bytes());
+        }
+    }
+}
+
+fn execute_zset_command(
+    name: &[u8],
+    args: &[Bytes],
+    txn: &mut Txn<'_>,
+    now: Instant,
+    out: &mut BytesMut,
+) -> R {
+    match name {
+        b"ZADD" => {
+            let (options, pairs) = parse_zadd_args(args)?;
+            let result = txn
+                .zadd(args[1].clone(), &pairs, options, now)
+                .map_err(store_err)?;
+            if options.incr {
+                match result.incremented {
+                    Some(score) => resp::bulk(out, format_score(score).as_bytes()),
+                    None => resp::null(out),
+                }
+            } else {
+                resp::int(
+                    out,
+                    if options.ch {
+                        result.changed
+                    } else {
+                        result.added
+                    } as i64,
+                );
+            }
+        }
+        b"ZINCRBY" => {
+            arity(args, args.len() == 4)?;
+            let increment = zset_score(&args[2])?;
+            let options = ZAddOptions {
+                incr: true,
+                ..ZAddOptions::default()
+            };
+            let result = txn
+                .zadd(
+                    args[1].clone(),
+                    &[(increment, args[3].clone())],
+                    options,
+                    now,
+                )
+                .map_err(store_err)?;
+            resp::bulk(
+                out,
+                format_score(
+                    result
+                        .incremented
+                        .ok_or_else(|| "ERR resulting score is not a number (NaN)".to_string())?,
+                )
+                .as_bytes(),
+            );
+        }
+        b"ZREM" => {
+            arity(args, args.len() >= 3)?;
+            resp::int(out, txn.zrem(&args[1], &args[2..], now).map_err(store_err)?);
+        }
+        b"ZCARD" => {
+            arity(args, args.len() == 2)?;
+            resp::int(out, txn.zcard(&args[1], now).map_err(store_err)? as i64);
+        }
+        b"ZSCORE" => {
+            arity(args, args.len() == 3)?;
+            match txn.zscore(&args[1], &args[2], now).map_err(store_err)? {
+                Some(score) => resp::bulk(out, format_score(score).as_bytes()),
+                None => resp::null(out),
+            }
+        }
+        b"ZMSCORE" => {
+            arity(args, args.len() >= 3)?;
+            resp::array_len(out, args.len() - 2);
+            for member in &args[2..] {
+                match txn.zscore(&args[1], member, now).map_err(store_err)? {
+                    Some(score) => resp::bulk(out, format_score(score).as_bytes()),
+                    None => resp::null(out),
+                }
+            }
+        }
+        b"ZRANK" | b"ZREVRANK" => {
+            arity(args, args.len() == 3 || args.len() == 4)?;
+            let with_score = args.len() == 4 && args[3].eq_ignore_ascii_case(b"WITHSCORE");
+            if args.len() == 4 && !with_score {
+                return Err("ERR syntax error".into());
+            }
+            let reverse = name == b"ZREVRANK";
+            match txn
+                .zrank(&args[1], &args[2], reverse, now)
+                .map_err(store_err)?
+            {
+                Some(rank) if with_score => {
+                    let score = txn
+                        .zscore(&args[1], &args[2], now)
+                        .map_err(store_err)?
+                        .expect("ranked member has a score");
+                    resp::array_len(out, 2);
+                    resp::int(out, rank as i64);
+                    resp::bulk(out, format_score(score).as_bytes());
+                }
+                Some(rank) => resp::int(out, rank as i64),
+                None => resp::null(out),
+            }
+        }
+        b"ZCOUNT" => {
+            arity(args, args.len() == 4)?;
+            let (min, min_exclusive) = zset_score_bound(&args[2])?;
+            let (max, max_exclusive) = zset_score_bound(&args[3])?;
+            let count = txn
+                .zrange_score(
+                    &args[1],
+                    min,
+                    min_exclusive,
+                    max,
+                    max_exclusive,
+                    false,
+                    0,
+                    None,
+                    now,
+                )
+                .map_err(store_err)?
+                .len();
+            resp::int(out, count as i64);
+        }
+        b"ZLEXCOUNT" => {
+            arity(args, args.len() == 4)?;
+            let min = zset_lex_bound(&args[2])?;
+            let max = zset_lex_bound(&args[3])?;
+            let count = txn
+                .zrange_lex(&args[1], min, max, false, 0, None, now)
+                .map_err(store_err)?
+                .len();
+            resp::int(out, count as i64);
+        }
+        b"ZRANGE" => {
+            arity(args, args.len() >= 4)?;
+            let mut by_score = false;
+            let mut by_lex = false;
+            let mut reverse = false;
+            let mut with_scores = false;
+            let mut limit = None;
+            let mut offset = 0;
+            let mut index = 4;
+            while index < args.len() {
+                if args[index].eq_ignore_ascii_case(b"BYSCORE") && !by_score && !by_lex {
+                    by_score = true;
+                } else if args[index].eq_ignore_ascii_case(b"BYLEX") && !by_score && !by_lex {
+                    by_lex = true;
+                } else if args[index].eq_ignore_ascii_case(b"REV") && !reverse {
+                    reverse = true;
+                } else if args[index].eq_ignore_ascii_case(b"WITHSCORES") && !with_scores {
+                    with_scores = true;
+                } else if args[index].eq_ignore_ascii_case(b"LIMIT") && limit.is_none() {
+                    let Some(count) = args.get(index + 2) else {
+                        return Err("ERR syntax error".into());
+                    };
+                    (offset, limit) = zset_limit(&args[index + 1], count)?;
+                    index += 2;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+                index += 1;
+            }
+            let values = if by_score {
+                let (min_arg, max_arg) = if reverse {
+                    (&args[3], &args[2])
+                } else {
+                    (&args[2], &args[3])
+                };
+                let (min, min_exclusive) = zset_score_bound(min_arg)?;
+                let (max, max_exclusive) = zset_score_bound(max_arg)?;
+                txn.zrange_score(
+                    &args[1],
+                    min,
+                    min_exclusive,
+                    max,
+                    max_exclusive,
+                    reverse,
+                    offset,
+                    limit,
+                    now,
+                )
+                .map_err(store_err)?
+            } else if by_lex {
+                let (min_arg, max_arg) = if reverse {
+                    (&args[3], &args[2])
+                } else {
+                    (&args[2], &args[3])
+                };
+                let min = zset_lex_bound(min_arg)?;
+                let max = zset_lex_bound(max_arg)?;
+                txn.zrange_lex(&args[1], min, max, reverse, offset, limit, now)
+                    .map_err(store_err)?
+            } else {
+                if limit.is_some() {
+                    return Err("ERR syntax error".into());
+                }
+                let start = int_arg(&args[2])?;
+                let stop = int_arg(&args[3])?;
+                let len = txn.zcard(&args[1], now).map_err(store_err)?;
+                match normalize_rank_range(start, stop, len, reverse) {
+                    Some((start, stop)) => txn
+                        .zrange_rank(&args[1], start, stop, reverse, 0, None, now)
+                        .map_err(store_err)?,
+                    None => Vec::new(),
+                }
+            };
+            emit_zset_values(out, values, with_scores);
+        }
+        b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" => {
+            arity(args, args.len() >= 4)?;
+            let reverse = name == b"ZREVRANGEBYSCORE";
+            let (min_arg, max_arg) = if reverse {
+                (&args[3], &args[2])
+            } else {
+                (&args[2], &args[3])
+            };
+            let (min, min_exclusive) = zset_score_bound(min_arg)?;
+            let (max, max_exclusive) = zset_score_bound(max_arg)?;
+            let mut with_scores = false;
+            let mut offset = 0;
+            let mut limit = None;
+            let mut index = 4;
+            while index < args.len() {
+                if args[index].eq_ignore_ascii_case(b"WITHSCORES") && !with_scores {
+                    with_scores = true;
+                } else if args[index].eq_ignore_ascii_case(b"LIMIT") && limit.is_none() {
+                    let Some(count) = args.get(index + 2) else {
+                        return Err("ERR syntax error".into());
+                    };
+                    (offset, limit) = zset_limit(&args[index + 1], count)?;
+                    index += 2;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+                index += 1;
+            }
+            let values = txn
+                .zrange_score(
+                    &args[1],
+                    min,
+                    min_exclusive,
+                    max,
+                    max_exclusive,
+                    reverse,
+                    offset,
+                    limit,
+                    now,
+                )
+                .map_err(store_err)?;
+            emit_zset_values(out, values, with_scores);
+        }
+        b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX" => {
+            arity(args, args.len() >= 4)?;
+            let reverse = name == b"ZREVRANGEBYLEX";
+            let (min_arg, max_arg) = if reverse {
+                (&args[3], &args[2])
+            } else {
+                (&args[2], &args[3])
+            };
+            let min = zset_lex_bound(min_arg)?;
+            let max = zset_lex_bound(max_arg)?;
+            let mut offset = 0;
+            let mut limit = None;
+            let mut index = 4;
+            while index < args.len() {
+                if args[index].eq_ignore_ascii_case(b"LIMIT") && limit.is_none() {
+                    let Some(count) = args.get(index + 2) else {
+                        return Err("ERR syntax error".into());
+                    };
+                    (offset, limit) = zset_limit(&args[index + 1], count)?;
+                    index += 2;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+                index += 1;
+            }
+            let values = txn
+                .zrange_lex(&args[1], min, max, reverse, offset, limit, now)
+                .map_err(store_err)?;
+            emit_zset_values(out, values, false);
+        }
+        b"ZREVRANGE" => {
+            arity(args, args.len() == 4 || args.len() == 5)?;
+            let with_scores = args.len() == 5 && args[4].eq_ignore_ascii_case(b"WITHSCORES");
+            if args.len() == 5 && !with_scores {
+                return Err("ERR syntax error".into());
+            }
+            let start = int_arg(&args[2])?;
+            let stop = int_arg(&args[3])?;
+            let len = txn.zcard(&args[1], now).map_err(store_err)?;
+            let values = match normalize_rank_range(start, stop, len, true) {
+                Some((start, stop)) => txn
+                    .zrange_rank(&args[1], start, stop, true, 0, None, now)
+                    .map_err(store_err)?,
+                None => Vec::new(),
+            };
+            emit_zset_values(out, values, with_scores);
+        }
+        b"ZPOPMIN" | b"ZPOPMAX" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            let count = if args.len() == 3 {
+                list_count(&args[2])?
+            } else {
+                1
+            };
+            let values = txn
+                .zpop(&args[1], count, name == b"ZPOPMIN", now)
+                .map_err(store_err)?;
+            resp::array_len(out, values.len());
+            for (member, score) in values {
+                resp::array_len(out, 2);
+                resp::bulk(out, &member);
+                resp::bulk(out, format_score(score).as_bytes());
+            }
+        }
+        b"BZPOPMIN" | b"BZPOPMAX" => {
+            arity(args, args.len() >= 3)?;
+            validate_block_timeout(&args[args.len() - 1])?;
+            let min = name == b"BZPOPMIN";
+            let mut found = None;
+            for key in &args[1..args.len() - 1] {
+                if let Some((member, score)) = txn
+                    .zpop(key, 1, min, now)
+                    .map_err(store_err)?
+                    .into_iter()
+                    .next()
+                {
+                    found = Some((key, member, score));
+                    break;
+                }
+            }
+            match found {
+                Some((key, member, score)) => {
+                    resp::array_len(out, 3);
+                    resp::bulk(out, key);
+                    resp::bulk(out, &member);
+                    resp::bulk(out, format_score(score).as_bytes());
+                }
+                None => resp::null_array(out),
+            }
+        }
+        b"ZREMRANGEBYSCORE" => {
+            arity(args, args.len() == 4)?;
+            let (min, min_exclusive) = zset_score_bound(&args[2])?;
+            let (max, max_exclusive) = zset_score_bound(&args[3])?;
+            let values = txn
+                .zrange_score(
+                    &args[1],
+                    min,
+                    min_exclusive,
+                    max,
+                    max_exclusive,
+                    false,
+                    0,
+                    None,
+                    now,
+                )
+                .map_err(store_err)?;
+            let members: Vec<_> = values.into_iter().map(|(member, _)| member).collect();
+            resp::int(out, txn.zrem(&args[1], &members, now).map_err(store_err)?);
+        }
+        b"ZREMRANGEBYRANK" => {
+            arity(args, args.len() == 4)?;
+            let start = int_arg(&args[2])?;
+            let stop = int_arg(&args[3])?;
+            let len = txn.zcard(&args[1], now).map_err(store_err)?;
+            let values = match normalize_rank_range(start, stop, len, false) {
+                Some((start, stop)) => txn
+                    .zrange_rank(&args[1], start, stop, false, 0, None, now)
+                    .map_err(store_err)?,
+                None => Vec::new(),
+            };
+            let members: Vec<_> = values.into_iter().map(|(member, _)| member).collect();
+            resp::int(out, txn.zrem(&args[1], &members, now).map_err(store_err)?);
+        }
+        b"ZREMRANGEBYLEX" => {
+            arity(args, args.len() == 4)?;
+            let min = zset_lex_bound(&args[2])?;
+            let max = zset_lex_bound(&args[3])?;
+            let values = txn
+                .zrange_lex(&args[1], min, max, false, 0, None, now)
+                .map_err(store_err)?;
+            let members: Vec<_> = values.into_iter().map(|(member, _)| member).collect();
+            resp::int(out, txn.zrem(&args[1], &members, now).map_err(store_err)?);
+        }
+        _ => return Err("ERR command is not supported in MULTI".into()),
     }
     Ok(())
 }
@@ -650,6 +1407,16 @@ fn execute_txn_command(
                 | b"HDEL"
                 | b"HINCRBY"
                 | b"HINCRBYFLOAT"
+                | b"ZADD"
+                | b"ZINCRBY"
+                | b"ZREM"
+                | b"ZPOPMIN"
+                | b"ZPOPMAX"
+                | b"BZPOPMIN"
+                | b"BZPOPMAX"
+                | b"ZREMRANGEBYSCORE"
+                | b"ZREMRANGEBYRANK"
+                | b"ZREMRANGEBYLEX"
                 | b"LPUSH"
                 | b"RPUSH"
                 | b"LPUSHX"
@@ -694,9 +1461,25 @@ fn execute_txn_command(
                 | b"LLEN"
                 | b"LRANGE"
                 | b"LINDEX"
+                | b"ZCARD"
+                | b"ZSCORE"
+                | b"ZMSCORE"
+                | b"ZRANK"
+                | b"ZREVRANK"
+                | b"ZCOUNT"
+                | b"ZLEXCOUNT"
+                | b"ZRANGE"
+                | b"ZRANGEBYSCORE"
+                | b"ZREVRANGEBYSCORE"
+                | b"ZRANGEBYLEX"
+                | b"ZREVRANGEBYLEX"
+                | b"ZREVRANGE"
         )
     {
         return Err("LOADING kvd is loading the dataset from its leader".into());
+    }
+    if is_zset_command(name) {
+        return execute_zset_command(name, a, txn, now, out);
     }
     match name {
         b"PING" => {
@@ -841,6 +1624,7 @@ fn execute_txn_command(
                 Some(ValueType::String) => "string",
                 Some(ValueType::Hash) => "hash",
                 Some(ValueType::List) => "list",
+                Some(ValueType::ZSet) => "zset",
             };
             resp::simple(out, kind);
         }
@@ -1054,6 +1838,24 @@ fn execute_txn_command(
 fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
     let st = cx.store;
     let now = cx.now;
+    if is_zset_command(name) {
+        let keys = if matches!(name, b"BZPOPMIN" | b"BZPOPMAX") {
+            if a.len() > 2 {
+                a[1..a.len() - 1].to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            a.get(1).cloned().into_iter().collect()
+        };
+        let mut txn = st.txn(&keys, false);
+        let result = execute_zset_command(name, a, &mut txn, now, out);
+        drop(txn);
+        if result.is_ok() && matches!(name, b"ZADD" | b"ZINCRBY") && a.len() > 1 {
+            st.serve_blocked(&a[1]);
+        }
+        return result;
+    }
     match name {
         b"PING" => {
             arity(a, a.len() <= 2)?;
@@ -1080,6 +1882,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 Some(ValueType::String) => "string",
                 Some(ValueType::Hash) => "hash",
                 Some(ValueType::List) => "list",
+                Some(ValueType::ZSet) => "zset",
             };
             resp::simple(out, kind);
         }

@@ -622,6 +622,32 @@ fn full_resync_transfers_large_ttl_list_in_rpush_chunks() {
 }
 
 #[test]
+fn full_resync_transfers_large_ttl_sorted_set_in_zadd_chunks() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    for start in (0..5_000).step_by(500) {
+        let mut args = vec!["ZADD".to_string(), "large-zset".to_string()];
+        for i in start..(start + 500) {
+            args.push((i as f64 / 10.0).to_string());
+            args.push(format!("member-{i:05}"));
+        }
+        let refs: Vec<_> = args.iter().map(String::as_str).collect();
+        assert!(matches!(lc.cmd(&refs), Reply::Int(_)));
+    }
+    assert_eq!(lc.cmd(&["PEXPIRE", "large-zset", "600000"]), Reply::Int(1));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("large zset full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(fc.cmd(&["ZCARD", "large-zset"]), Reply::Int(5_000));
+    assert!(matches!(fc.cmd(&["PTTL", "large-zset"]), Reply::Int(ms) if ms > 0));
+    assert_eq!(digest(&mut fc), leader_digest);
+}
+
+#[test]
 fn full_resync_converges_during_concurrent_list_push_pop_traffic() {
     let leader = node(&[]);
     let mut lc = leader.client();

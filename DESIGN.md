@@ -54,10 +54,10 @@ may concentrate keys on one shard lock, causing contention, but cannot target it
   A global order means no deadlock; holding all locks means the operation is atomic (tested).
 - Locks are never held across `.await`, so a slow client cannot hold a shard.
 
-An entry stores a string, a hash (`HashMap<Bytes, Bytes>`), or a list (`VecDeque<Bytes>`). Each
-collection is one key for expiry, WATCH, replication and eviction. Hash and list growth use the same
-shard-local budget and protected-key OOM path as `SET`; replay and snapshot loading update
-accounting without evicting.
+An entry stores a string, a hash (`HashMap<Bytes, Bytes>`), a list (`VecDeque<Bytes>`), or a sorted
+set (a member dictionary and arena-backed skiplist). Each collection is one key for expiry, WATCH,
+replication and eviction. Collection growth uses the shard-local budget and protected-key OOM path
+as `SET`; replay and snapshot loading update accounting without evicting.
 
 ### Transactions and WATCH
 
@@ -98,6 +98,15 @@ element is restored to the same end under the lock. Shutdown cancels the wait an
 lingering-close path. Inside `MULTI`, blocking commands execute once without waiting; followers
 reject list writes with `READONLY`. `kv_blocked_clients`, `kv_blocked_served_total`, and
 `kv_blocked_timeouts_total` expose waiter activity.
+
+### Sorted sets
+
+Sorted sets use a member-to-score dictionary and an arena-backed skiplist with spans, so rank,
+insert, and removal are O(log n). Ordering is `(score, member bytes)`; `-0` is normalized to `0`,
+and NaN is rejected. The skiplist uses a per-key xorshift seed, maximum level 32, and p=1/4.
+Zset memory accounts for the key, entry allowance, and 64 bytes plus member length for each member.
+Growth is preflighted against the shard budget and zsets remain ordinary eviction candidates.
+`BZPOPMIN`/`BZPOPMAX` reuse the per-key FIFO waiter queue and cancellation lifecycle of list pops.
 
 ### Expiry
 
@@ -167,6 +176,8 @@ multi-key command is one record. Records are effects, not client commands:
 | `HDEL` | `HDEL k field ...` for fields actually removed |
 | `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LSET`, `LTRIM`, `LREM` | the same command and its deterministic arguments |
 | `LMOVE`, `BLMOVE` | one `__TXN` with a source pop and value-bearing destination push |
+| `ZADD`, `ZINCRBY` | `ZADD k score member ...` with absolute resulting scores |
+| `ZREM`, `ZPOPMIN`, `ZPOPMAX`, sorted-set range removals | `ZREM k member ...` for members actually removed |
 | `EXPIRE`, `PEXPIRE` | `PEXPIREAT k <unix ms>` |
 | lazy or active expiry | `DEL k` |
 | `MSET`, `DEL k1 k2`, `PERSIST`, `FLUSHALL` | themselves, once |
@@ -229,11 +240,12 @@ in its snapshot; an effect at or after the mark is replayed. Multi-key records a
 filtered per shard, and later generations replay unfiltered. Legacy v1/v2 snapshots use zero marks.
 No fork, so no copy-on-write memory spike.
 
-Snapshots use `KVDSNAP3`: the header stores the source shard count and each shard's AOF watermark;
-each entry has a type tag (`0` for string, `1` for hash, `2` for list).
+Snapshots use `KVDSNAP4`: the header stores the source shard count and each shard's AOF watermark;
+each entry has a type tag (`0` for string, `1` for hash, `2` for list, `3` for sorted set).
 Hash entries store a field count followed by length-delimited field/value pairs; list entries store
-an element count and length-delimited elements in order. The loader also accepts `KVDSNAP1`
-(string-only) and `KVDSNAP2` (strings and hashes); unknown type tags are corruption.
+an element count and length-delimited elements in order; sorted-set scores are little-endian
+IEEE-754 bits paired with length-delimited members. The loader also accepts `KVDSNAP1` through
+`KVDSNAP3`; unknown type tags are corruption.
 
 ### Recovery
 
@@ -277,7 +289,7 @@ On the client port the follower sends `PSYNC <id> <offset>` (`PSYNC ? -1` with n
 | Reply | When | Then |
 |---|---|---|
 | `+CONTINUE` | same leader id and the offset is still in the ring | journal records from that offset |
-| `+FULLRESYNC <id> <offset>` | otherwise | `FLUSHALL`, `SET` strings, `HSET` hash-field chunks, or `RPUSH` list chunks (up to 1024 entries), `PEXPIREAT` for TTL collections, `SYNCEND`, then journal records from `<offset>` |
+| `+FULLRESYNC <id> <offset>` | otherwise | `FLUSHALL`, `SET` strings, or `HSET`/`RPUSH`/`ZADD` chunks (up to 1024 entries), `PEXPIREAT` for TTL collections, `SYNCEND`, then journal records from `<offset>` |
 
 A full resync notes the journal offset first and then copies one shard at a time while writes
 continue. After each shard's RESP dump, the leader sends `SYNCSHARD` with its shard count, index,
