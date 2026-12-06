@@ -3,7 +3,8 @@
 `kvd`: a sharded, Redis-compatible (RESP2) in-memory key-value server on tokio. Works with
 `redis-cli`, `redis-benchmark` and any Redis client for the supported commands, uses every core,
 and stays well-behaved under hostile load: bounded memory per connection, backpressure on slow
-consumers, connection limits, and a graceful shutdown that answers every command it executed.
+consumers and Pub/Sub subscribers, connection limits, and a graceful shutdown that answers every
+command it executed.
 
 ```
 clients ─TCP─▶ accept loop ─(semaphore: max-clients)─▶ 1 task per connection
@@ -169,7 +170,8 @@ ZREVRANGEBYSCORE ZRANGEBYLEX ZREVRANGEBYLEX ZREVRANGE ZPOPMIN ZPOPMAX BZPOPMIN B
 ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX XADD XLEN XRANGE XREVRANGE XDEL XTRIM XREAD
 XGROUP XREADGROUP XACK XPENDING XCLAIM XAUTOCLAIM XINFO TYPE DUMP RESTORE MIGRATE
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
-REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
+REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE PUNSUBSCRIBE
+PUBLISH PUBSUB QUIT RESET`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
 cluster-only `CLUSTER` subcommands `KEYSLOT`, `MYID`, `SLOTS`, `NODES`, `INFO`,
 `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `SETCONFIG`, and `SETSLOT` (including KVD's `BATCH` admin form).
 String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
@@ -197,13 +199,25 @@ per-key concurrency control; runtime errors in an `EXEC` reply do not roll back 
 commands. A nonempty transaction is one internal journal record, so AOF recovery and replication
 apply its effects atomically.
 
+## Pub/Sub
+
+`SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH` and `PUBSUB CHANNELS|NUMSUB|NUMPAT`
+use RESP2 replies. Subscribed clients may also use `PING`, `QUIT` and `RESET`; other commands are
+rejected until they unsubscribe or reset. Each subscribed connection has a bounded queue
+(`--pubsub-buffer`, default 1024 messages). A full queue disconnects that subscriber instead of
+blocking publishers.
+
+Pub/Sub messages and subscriptions are not journalled or replicated. Nothing is stored when there
+are no subscribers, and `PUBLISH` takes an atomic fast path in that case.
+
 ## Docs
 
 - [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
 - [ADR-0011](docs/adr/0011-sorted-set-data-type.md) — sorted-set representation, memory, persistence, and replication
 - [ADR-0012](docs/adr/0012-cluster-mode.md) — static cluster metadata, routing, resharding, and limits
 - [ADR-0013](docs/adr/0013-streams.md) — stream entries, consumer groups, blocking reads, and durability
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
+- [ADR-0007](docs/adr/0007-pubsub.md) — Pub/Sub delivery queues
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists, Pub/Sub
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
 ## CI

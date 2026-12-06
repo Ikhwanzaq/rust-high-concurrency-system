@@ -12,6 +12,7 @@ use crate::cluster::{ClusterState, ClusterViewCache};
 use crate::journal::{clock, Journal};
 use crate::metrics::Metrics;
 use crate::persist::Persistence;
+use crate::pubsub::{PubSub, Session};
 use crate::replication::Replication;
 use crate::resp;
 use crate::store::{
@@ -22,6 +23,7 @@ use crate::zset::{format_score, parse_score, ScoreFormatter, ZAddOptions};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Continue,
+    EnterPubSub,
     /// Reply was written; close the connection after flushing (`QUIT`).
     Close,
 }
@@ -34,6 +36,8 @@ pub struct Ctx<'a> {
     pub repl: &'a Replication,
     pub journal: &'a Journal,
     pub cluster: Option<&'a ClusterState>,
+    pub pubsub: &'a PubSub,
+    pub session: &'a mut Session,
 }
 
 /// Per-batch counters, published to [`Metrics`] by the connection.
@@ -92,7 +96,7 @@ const NOT_INT: &str = "ERR value is not an integer or out of range";
 /// Executes one command and appends its reply to `out`.
 pub fn execute(
     args: &[Bytes],
-    cx: &Ctx<'_>,
+    cx: &mut Ctx<'_>,
     out: &mut BytesMut,
     tally: &mut Tally,
     state: &mut ConnectionState<'_>,
@@ -209,6 +213,15 @@ pub fn execute(
                     Ok(())
                 }
             }
+            b"RESET" if !state.in_multi() => {
+                arity(args, args.len() == 1)?;
+                state.clear_watches();
+                state.asking = false;
+                state.read_only = false;
+                cx.session.reset();
+                resp::simple(out, "RESET");
+                Ok(())
+            }
             _ if state.multi.is_some() => {
                 let result = validate_queued(name, args, cx);
                 if let Err(error) = result {
@@ -269,6 +282,8 @@ pub fn execute(
     }
     if name == b"QUIT" && !state.in_multi() {
         Outcome::Close
+    } else if cx.session.is_subscribed() && matches!(name, b"SUBSCRIBE" | b"PSUBSCRIBE" | b"EXEC") {
+        Outcome::EnterPubSub
     } else {
         Outcome::Continue
     }
@@ -1864,13 +1879,7 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
     }
     if matches!(
         name,
-        b"SUBSCRIBE"
-            | b"PSUBSCRIBE"
-            | b"UNSUBSCRIBE"
-            | b"PUNSUBSCRIBE"
-            | b"PUBLISH"
-            | b"PUBSUB"
-            | b"SAVE"
+        b"SAVE"
             | b"BGSAVE"
             | b"BGREWRITEAOF"
             | b"REPLICAOF"
@@ -1886,6 +1895,13 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
             "ERR command '{}' is not allowed in MULTI",
             String::from_utf8_lossy(name).to_lowercase()
         ));
+    }
+    match name {
+        b"SUBSCRIBE" | b"PSUBSCRIBE" => return arity(a, a.len() >= 2),
+        b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" => return arity(a, a.len() >= 1),
+        b"PUBLISH" => return arity(a, a.len() == 3),
+        b"PUBSUB" => return arity(a, a.len() >= 2),
+        _ => {}
     }
     if is_zset_command(name) {
         return validate_zset_command(name, a);
@@ -2218,7 +2234,7 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
 }
 
 fn exec_transaction(
-    cx: &Ctx<'_>,
+    cx: &mut Ctx<'_>,
     out: &mut BytesMut,
     tally: &mut Tally,
     state: &mut ConnectionState<'_>,
@@ -3953,10 +3969,16 @@ fn execute_zset_command(
 fn execute_txn_command(
     name: &[u8],
     a: &[Bytes],
-    cx: &Ctx<'_>,
+    cx: &mut Ctx<'_>,
     txn: &mut Txn<'_>,
     out: &mut BytesMut,
 ) -> R {
+    if matches!(
+        name,
+        b"SUBSCRIBE" | b"PSUBSCRIBE" | b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" | b"PUBLISH" | b"PUBSUB"
+    ) {
+        return dispatch(name, a, cx, out);
+    }
     let st = cx.store;
     let now = cx.now;
     if cx.repl.is_replica()
@@ -4422,7 +4444,7 @@ fn execute_txn_command(
     Ok(())
 }
 
-fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
+fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut BytesMut) -> R {
     let st = cx.store;
     let now = cx.now;
     if is_stream_command(name) {
@@ -4458,9 +4480,57 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
     match name {
         b"PING" => {
             arity(a, a.len() <= 2)?;
-            match a.get(1) {
-                Some(m) => resp::bulk(out, m),
-                None => resp::simple(out, "PONG"),
+            if cx.session.is_subscribed() {
+                resp::array_len(out, 2);
+                resp::bulk(out, b"pong");
+                resp::bulk(out, a.get(1).map_or(&[], |m| &m[..]));
+            } else {
+                match a.get(1) {
+                    Some(m) => resp::bulk(out, m),
+                    None => resp::simple(out, "PONG"),
+                }
+            }
+        }
+        b"SUBSCRIBE" | b"PSUBSCRIBE" => {
+            arity(a, a.len() >= 2)?;
+            if name == b"SUBSCRIBE" {
+                cx.session.subscribe_channels(&a[1..], out);
+            } else {
+                cx.session.subscribe_patterns(&a[1..], out);
+            }
+        }
+        b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" => {
+            if name == b"UNSUBSCRIBE" {
+                cx.session.unsubscribe_channels(&a[1..], out);
+            } else {
+                cx.session.unsubscribe_patterns(&a[1..], out);
+            }
+        }
+        b"PUBLISH" => {
+            arity(a, a.len() == 3)?;
+            resp::int(out, cx.pubsub.publish(&a[1], &a[2]) as i64);
+        }
+        b"PUBSUB" => {
+            arity(a, a.len() >= 2)?;
+            if a[1].eq_ignore_ascii_case(b"CHANNELS") {
+                arity(a, a.len() == 2 || a.len() == 3)?;
+                let channels = cx.pubsub.channels(a.get(2));
+                resp::array_len(out, channels.len());
+                for channel in channels {
+                    resp::bulk(out, &channel);
+                }
+            } else if a[1].eq_ignore_ascii_case(b"NUMSUB") {
+                let subscriptions = cx.pubsub.numsub(&a[2..]);
+                resp::array_len(out, subscriptions.len() * 2);
+                for (channel, count) in subscriptions {
+                    resp::bulk(out, &channel);
+                    resp::int(out, count as i64);
+                }
+            } else if a[1].eq_ignore_ascii_case(b"NUMPAT") {
+                arity(a, a.len() == 2)?;
+                resp::int(out, cx.pubsub.numpat() as i64);
+            } else {
+                return Err("ERR unknown PUBSUB subcommand".into());
             }
         }
         b"ECHO" => {
@@ -4952,7 +5022,9 @@ mod tests {
     fn run(st: &Store, cmds: &[&[&str]]) -> Vec<Reply> {
         let m = Metrics::default();
         let repl = Replication::new(Default::default(), st, m.repl.clone());
-        let cx = Ctx {
+        let pubsub = PubSub::new(1024);
+        let mut session = pubsub.session();
+        let mut cx = Ctx {
             store: st,
             metrics: &m,
             now: Instant::now(),
@@ -4960,6 +5032,8 @@ mod tests {
             repl: &repl,
             journal: &Journal::new(),
             cluster: None,
+            pubsub: &pubsub,
+            session: &mut session,
         };
         let mut out = BytesMut::new();
         let mut t = Tally::default();
@@ -4969,7 +5043,7 @@ mod tests {
                 .iter()
                 .map(|s| Bytes::copy_from_slice(s.as_bytes()))
                 .collect();
-            execute(&args, &cx, &mut out, &mut t, &mut state);
+            execute(&args, &mut cx, &mut out, &mut t, &mut state);
         }
         let mut v = Vec::new();
         while let Some(r) = parse_reply(&mut out).unwrap() {
@@ -5135,7 +5209,9 @@ mod tests {
         let metrics = Metrics::default();
         let repl = Replication::new(Default::default(), &store, metrics.repl.clone());
         let journal = Journal::new();
-        let cx = Ctx {
+        let pubsub = PubSub::new(1024);
+        let mut session = pubsub.session();
+        let mut cx = Ctx {
             store: &store,
             metrics: &metrics,
             now: Instant::now(),
@@ -5143,6 +5219,8 @@ mod tests {
             repl: &repl,
             journal: &journal,
             cluster: None,
+            pubsub: &pubsub,
+            session: &mut session,
         };
         let mut state = ConnectionState::new(&store);
         let mut out = BytesMut::new();
@@ -5153,13 +5231,13 @@ mod tests {
             Bytes::from_static(b"0"),
             payload.clone(),
         ];
-        execute(&args, &cx, &mut out, &mut tally, &mut state);
+        execute(&args, &mut cx, &mut out, &mut tally, &mut state);
         assert_eq!(parse_reply(&mut out).unwrap(), Some(Reply::ok()));
         assert_eq!(
             store.get(b"restored-key", Instant::now()).unwrap(),
             Bytes::from_static(b"restored")
         );
-        execute(&args, &cx, &mut out, &mut tally, &mut state);
+        execute(&args, &mut cx, &mut out, &mut tally, &mut state);
         assert_eq!(
             parse_reply(&mut out).unwrap(),
             Some(err("BUSYKEY Target key name already exists."))
@@ -5171,7 +5249,7 @@ mod tests {
             payload,
             Bytes::from_static(b"REPLACE"),
         ];
-        execute(&replace, &cx, &mut out, &mut tally, &mut state);
+        execute(&replace, &mut cx, &mut out, &mut tally, &mut state);
         assert_eq!(parse_reply(&mut out).unwrap(), Some(Reply::ok()));
     }
 
@@ -5325,7 +5403,9 @@ mod tests {
             .unwrap();
         let metrics = Metrics::default();
         let repl = Replication::new(Default::default(), &st, metrics.repl.clone());
-        let cx = Ctx {
+        let pubsub = PubSub::new(1024);
+        let mut session = pubsub.session();
+        let mut cx = Ctx {
             store: &st,
             metrics: &metrics,
             now: Instant::now(),
@@ -5333,6 +5413,8 @@ mod tests {
             repl: &repl,
             journal: &Journal::new(),
             cluster: None,
+            pubsub: &pubsub,
+            session: &mut session,
         };
         let mut state = ConnectionState::new(&st);
         let mut out = BytesMut::new();
@@ -5343,7 +5425,7 @@ mod tests {
                 .take_while(|part| !part.is_empty())
                 .map(|part| Bytes::from((*part).to_string()))
                 .collect();
-            execute(&args, &cx, &mut out, &mut tally, &mut state);
+            execute(&args, &mut cx, &mut out, &mut tally, &mut state);
         }
         st.set(
             unrelated,
@@ -5381,7 +5463,7 @@ mod tests {
                 .take_while(|part| !part.is_empty())
                 .map(|part| Bytes::from((*part).to_string()))
                 .collect();
-            execute(&args, &cx, &mut out, &mut tally, &mut state);
+            execute(&args, &mut cx, &mut out, &mut tally, &mut state);
         }
         st.set(
             watched,

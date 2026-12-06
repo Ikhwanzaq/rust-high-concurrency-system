@@ -145,8 +145,8 @@ created in ordinary mode. Redis hash tags follow the first non-empty `{...}` pai
 return `MOVED`, `ASK`, `TRYAGAIN`, or `CLUSTERDOWN` before dispatch as appropriate; `ASKING` applies
 to one command. `MULTI` tracks one slot and rechecks it at `EXEC`. Blocking commands require one
 slot and are redirected if ownership changes while they wait. Followers redirect writes to their
-configured leader unless the connection uses `READONLY`. Pub/Sub and keyless global commands such
-as `DBSIZE`, `FLUSHALL`, and `KEYS` remain node-local.
+configured leader unless the connection uses `READONLY`. Keyless global commands such as `DBSIZE`,
+`FLUSHALL`, and `KEYS` remain node-local.
 
 KVD `DUMP`/`RESTORE` use a versioned, checksummed KVD payload with absolute TTLs; it is not
 Redis-RDB-compatible. `MIGRATE` performs network transfer without holding shard locks, waits for
@@ -400,6 +400,22 @@ keep writing, and those writes are lost when it is repointed. Fence it (stop it,
 - Not tested: a follower's clock ahead of the leader's across processes (only the store's
   behaviour is, in a unit test), network partitions other than a cut link, and the narrow race
   between `REPLICAOF NO ONE` and a batch being applied.
+
+## Pub/Sub ([pubsub.rs](src/pubsub.rs))
+
+Each server has an in-memory channel and glob-pattern registry. Messages are not journalled,
+persisted, or replicated.
+
+The connection enters a subscribed-mode loop after `SUBSCRIBE` or `PSUBSCRIBE`. It selects between
+socket input, the connection's bounded message queue, and shutdown. In this mode only subscribe,
+unsubscribe, `PING`, `QUIT` and `RESET` are accepted. RESP2 `PING` replies with a two-element
+`pong` array.
+
+The queue capacity is controlled by `--pubsub-buffer` (default 1024 messages). Publishers use
+`try_send`; they never wait for a subscriber's socket. A full queue unregisters and disconnects
+that subscriber. When no subscriptions exist, `PUBLISH` returns through an atomic check without
+allocating an event or taking a registry lock. Gauges expose active channels and patterns;
+counters track accepted deliveries and dropped subscribers.
 
 ## Limits
 

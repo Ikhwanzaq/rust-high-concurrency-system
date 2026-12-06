@@ -1526,8 +1526,14 @@ async fn metrics_endpoint() {
         "kv_blocked_clients 0",
         "kv_blocked_served_total 0",
         "kv_blocked_timeouts_total 0",
+        "kv_pubsub_channels 0",
     ] {
         assert!(body.contains(m), "missing {m} in\n{body}");
+    }
+    let mut names = HashSet::new();
+    for line in body.lines().filter(|line| line.starts_with("kv_")) {
+        let name = line.split_whitespace().next().unwrap();
+        assert!(names.insert(name), "duplicate metric name {name}");
     }
     srv.stop().await;
 }

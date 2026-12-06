@@ -39,6 +39,7 @@ use crate::cmd::{
 use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
 use crate::persist::{PersistConfig, Persistence};
+use crate::pubsub::{PubSub, Session};
 use crate::replication::{self, ReplConfig, Replication};
 use crate::resp::{self, Limits};
 use crate::store::{Eviction, Store};
@@ -63,6 +64,8 @@ pub struct Config {
     pub sweep_interval: Duration,
     /// Max keys the active expiry sweep removes per shard per tick.
     pub sweep_budget: usize,
+    /// Maximum queued Pub/Sub messages per subscribed connection.
+    pub pubsub_buffer: usize,
     /// Data directory and durability policy; `None` keeps everything in memory.
     pub persist: Option<PersistConfig>,
     pub repl: ReplConfig,
@@ -87,6 +90,7 @@ impl Default for Config {
             shutdown_grace: Duration::from_secs(5),
             sweep_interval: Duration::from_millis(100),
             sweep_budget: 256,
+            pubsub_buffer: 1024,
             persist: None,
             repl: ReplConfig::default(),
             cluster_enabled: false,
@@ -101,6 +105,7 @@ pub struct Shared {
     pub persist: Option<Persistence>,
     pub repl: Replication,
     pub cluster: Option<Arc<ClusterState>>,
+    pub pubsub: PubSub,
 }
 
 pub struct Server {
@@ -112,6 +117,12 @@ pub struct Server {
 
 impl Server {
     pub async fn bind(cfg: Config) -> io::Result<Server> {
+        if cfg.pubsub_buffer == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "pubsub buffer must be nonzero",
+            ));
+        }
         // std's default backlog of 128 overflows when a few hundred clients
         // connect at once; each dropped SYN costs that client a 1 s retry.
         let sock = match cfg.addr {
@@ -176,6 +187,7 @@ impl Server {
             }
         }
         let repl = Replication::new(cfg.repl.clone(), &store, metrics.repl.clone());
+        let pubsub = PubSub::new(cfg.pubsub_buffer);
         let shared = Arc::new(Shared {
             repl,
             store,
@@ -183,6 +195,7 @@ impl Server {
             journal,
             persist,
             cluster,
+            pubsub,
         });
         Ok(Server {
             listener,
@@ -324,9 +337,10 @@ async fn connection(
     let mut wbuf = BytesMut::with_capacity(16 << 10);
     let mut commit = sh.persist.as_ref().map(|p| p.commit());
     let mut client = ConnectionState::new(&sh.store);
+    let mut pubsub_session = sh.pubsub.session();
 
     loop {
-        let cx = Ctx {
+        let mut cx = Ctx {
             store: &sh.store,
             metrics: m,
             now: Instant::now(),
@@ -334,12 +348,14 @@ async fn connection(
             repl: &sh.repl,
             journal: &sh.journal,
             cluster: sh.cluster.as_deref(),
+            pubsub: &sh.pubsub,
+            session: &mut pubsub_session,
         };
         // `WAIT` and `PSYNC` end the batch: both need the connection itself.
         let mut wait = None;
         let mut psync = None;
         let mut tally = Tally::default();
-        let (mut close, mut more) = (false, false);
+        let (mut close, mut more, mut enter_pubsub) = (false, false, false);
         loop {
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
@@ -375,9 +391,16 @@ async fn connection(
                     break;
                 }
                 Ok(Some(args)) => {
-                    if execute(&args, &cx, &mut wbuf, &mut tally, &mut client) == Outcome::Close {
-                        close = true;
-                        break;
+                    match execute(&args, &mut cx, &mut wbuf, &mut tally, &mut client) {
+                        Outcome::Close => {
+                            close = true;
+                            break;
+                        }
+                        Outcome::EnterPubSub => {
+                            enter_pubsub = true;
+                            break;
+                        }
+                        Outcome::Continue => {}
                     }
                     if wbuf.len() >= cfg.output_flush {
                         more = true;
@@ -400,6 +423,7 @@ async fn connection(
         }
         m.commands_total.fetch_add(tally.commands, Relaxed);
         m.command_errors_total.fetch_add(tally.errors, Relaxed);
+        drop(cx);
 
         // Nothing above yields, so the mark is this batch's last record.
         if let Some(mark) = journal::take_mark() {
@@ -437,6 +461,26 @@ async fn connection(
             }
             return;
         }
+        if enter_pubsub {
+            match subscribed_connection(
+                sock,
+                rbuf,
+                sh,
+                cfg,
+                &mut stop,
+                &mut pubsub_session,
+                &mut client,
+            )
+            .await
+            {
+                PubSubEnd::Resume(s, b) => {
+                    sock = s;
+                    rbuf = b;
+                    continue;
+                }
+                PubSubEnd::Closed => return,
+            }
+        }
         if close {
             break;
         }
@@ -463,6 +507,173 @@ async fn connection(
         }
     }
     lingering_close(sock).await;
+}
+
+enum PubSubEnd {
+    Resume(TcpStream, BytesMut),
+    Closed,
+}
+
+async fn subscribed_connection(
+    mut sock: TcpStream,
+    mut rbuf: BytesMut,
+    sh: &Shared,
+    cfg: &Config,
+    stop: &mut watch::Receiver<bool>,
+    session: &mut Session,
+    client: &mut ConnectionState<'_>,
+) -> PubSubEnd {
+    let m = &sh.metrics;
+    let mut wbuf = BytesMut::with_capacity(16 << 10);
+    let mut commit = sh.persist.as_ref().map(|p| p.commit());
+    loop {
+        let mut cx = Ctx {
+            store: &sh.store,
+            metrics: m,
+            now: Instant::now(),
+            persist: sh.persist.as_ref(),
+            repl: &sh.repl,
+            journal: &sh.journal,
+            cluster: sh.cluster.as_deref(),
+            pubsub: &sh.pubsub,
+            session,
+        };
+        let mut tally = Tally::default();
+        let mut close = false;
+        let mut resume = false;
+        loop {
+            match resp::parse_command(&mut rbuf, &cfg.limits) {
+                Ok(Some(args)) if args.is_empty() => {}
+                Ok(Some(args)) => {
+                    if !allowed_in_pubsub(&args[0]) {
+                        tally.commands += 1;
+                        tally.errors += 1;
+                        let command = String::from_utf8_lossy(&args[0]).to_ascii_lowercase();
+                        resp::error(
+                            &mut wbuf,
+                            &format!(
+                                "ERR Can't execute '{command}': only (P|S)SUBSCRIBE / (P|S)UNSUBSCRIBE / PING / QUIT / RESET are allowed in this context"
+                            ),
+                        );
+                    } else {
+                        match execute(&args, &mut cx, &mut wbuf, &mut tally, client) {
+                            Outcome::Close => {
+                                close = true;
+                                break;
+                            }
+                            Outcome::Continue | Outcome::EnterPubSub => {}
+                        }
+                    }
+                    if !cx.session.is_subscribed() {
+                        resume = true;
+                        break;
+                    }
+                    if wbuf.len() >= cfg.output_flush {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(e) => {
+                    m.protocol_errors_total.fetch_add(1, Relaxed);
+                    resp::error(&mut wbuf, &format!("ERR {e}"));
+                    close = true;
+                    break;
+                }
+            }
+        }
+        drop(cx);
+        m.commands_total.fetch_add(tally.commands, Relaxed);
+        m.command_errors_total.fetch_add(tally.errors, Relaxed);
+        if let Some(mark) = journal::take_mark() {
+            sh.journal.kick();
+            if let Some(c) = &mut commit {
+                c.wait(mark).await;
+            }
+        }
+        if !wbuf.is_empty() {
+            m.batches_total.fetch_add(1, Relaxed);
+            m.bytes_written_total.fetch_add(wbuf.len() as u64, Relaxed);
+            if !matches!(
+                timeout(cfg.write_timeout, sock.write_all(&wbuf)).await,
+                Ok(Ok(()))
+            ) {
+                return PubSubEnd::Closed;
+            }
+            wbuf.clear();
+        }
+        if close {
+            lingering_close(sock).await;
+            return PubSubEnd::Closed;
+        }
+        if resume {
+            session.discard_pending();
+            return PubSubEnd::Resume(sock, rbuf);
+        }
+        if *stop.borrow() {
+            lingering_close(sock).await;
+            return PubSubEnd::Closed;
+        }
+        if rbuf.capacity() - rbuf.len() < 4096 {
+            rbuf.reserve(16 << 10);
+        }
+        let input = {
+            let (messages, disconnected) = session.receivers_mut();
+            tokio::select! {
+                biased;
+                _ = stop.changed() => Input::Close,
+                _ = disconnected.changed() => Input::Close,
+                message = messages.recv() => match message {
+                    Some(message) => Input::Message(message),
+                    None => Input::Close,
+                },
+                read = with_timeout(cfg.idle_timeout, sock.read_buf(&mut rbuf)) => Input::Read(read),
+            }
+        };
+        match input {
+            Input::Close => {
+                lingering_close(sock).await;
+                return PubSubEnd::Closed;
+            }
+            Input::Message(message) => {
+                m.batches_total.fetch_add(1, Relaxed);
+                m.bytes_written_total
+                    .fetch_add(message.len() as u64, Relaxed);
+                if !matches!(
+                    timeout(cfg.write_timeout, sock.write_all(&message)).await,
+                    Ok(Ok(()))
+                ) {
+                    return PubSubEnd::Closed;
+                }
+            }
+            Input::Read(Some(Ok(0))) | Input::Read(None) | Input::Read(Some(Err(_))) => {
+                lingering_close(sock).await;
+                return PubSubEnd::Closed;
+            }
+            Input::Read(Some(Ok(n))) => {
+                m.bytes_read_total.fetch_add(n as u64, Relaxed);
+            }
+        }
+    }
+}
+
+enum Input {
+    Close,
+    Message(Bytes),
+    Read(Option<io::Result<usize>>),
+}
+
+fn allowed_in_pubsub(command: &[u8]) -> bool {
+    [
+        b"SUBSCRIBE".as_slice(),
+        b"UNSUBSCRIBE",
+        b"PSUBSCRIBE",
+        b"PUNSUBSCRIBE",
+        b"PING",
+        b"QUIT",
+        b"RESET",
+    ]
+    .iter()
+    .any(|allowed| command.eq_ignore_ascii_case(allowed))
 }
 
 /// `WAIT numreplicas timeout-ms`; a timeout of 0 waits without limit.
@@ -566,11 +777,14 @@ async fn serve_metrics(listener: TcpListener, sh: Arc<Shared>, mut stop: watch::
                 return;
             }
             let path = buf.split(|&b| b == b' ').nth(1).unwrap_or_default();
-            let (status, body) = match path {
+            let (status, mut body) = match path {
                 b"/metrics" => ("200 OK", sh.metrics.render(&sh.store)),
                 b"/healthz" => ("200 OK", "ok\n".to_string()),
                 _ => ("404 Not Found", "not found\n".to_string()),
             };
+            if path == b"/metrics" {
+                body.push_str(&sh.pubsub.render_metrics());
+            }
             let resp = format!(
                 "HTTP/1.1 {status}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()

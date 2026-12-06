@@ -75,6 +75,9 @@ struct Args {
     /// Seconds without a byte from the leader before a replica reconnects.
     #[arg(long, default_value_t = 5)]
     repl_timeout: u64,
+    /// Maximum queued Pub/Sub messages per subscribed client.
+    #[arg(long, default_value_t = 1024)]
+    pubsub_buffer: usize,
 }
 
 fn host_port(s: &str) -> Result<(String, u16), String> {
@@ -114,6 +117,7 @@ fn main() -> std::io::Result<()> {
             },
             idle_timeout: (a.idle_timeout > 0).then(|| Duration::from_secs(a.idle_timeout)),
             shutdown_grace: Duration::from_secs(a.shutdown_grace),
+            pubsub_buffer: a.pubsub_buffer,
             ..Config::default()
         };
         if let Some(dir) = a.dir {

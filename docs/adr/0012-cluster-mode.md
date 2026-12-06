@@ -39,7 +39,9 @@ returns `ASK` for missing keys. Multi-key commands must hash to one slot. Transa
 slot while queueing and recheck ownership at `EXEC`. Blocking commands require one slot; when a
 slot's owner changes, blocked clients are rechecked and redirected with `MOVED`.
 
-Pub/Sub is node-local, as are keyless global commands such as `DBSIZE`, `FLUSHALL`, and `KEYS`.
+Pub/Sub commands are keyless and are not redirected or forwarded: each cluster node delivers
+published messages only to its own subscribers. Keyless global commands such as `DBSIZE`,
+`FLUSHALL`, and `KEYS` are also node-local.
 
 `DUMP` uses a KVD-specific versioned payload with a checksum and absolute expiry milliseconds.
 `RESTORE` verifies the payload before changing the store. These payloads are not Redis RDB values.

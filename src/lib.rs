@@ -11,6 +11,7 @@ pub mod cmd;
 pub mod journal;
 pub mod metrics;
 pub mod persist;
+pub mod pubsub;
 pub mod replication;
 pub mod resp;
 pub mod server;

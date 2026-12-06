@@ -23,6 +23,7 @@
 | `--repl-backlog-size` | 16 MiB | Journal bytes a leader keeps for reconnecting followers; must exceed what is written during a full copy |
 | `--repl-timeout` | 5 | Seconds of silence after which a follower reconnects; also the limit for a peer that stops reading |
 | `--cluster-enabled` | off | Enables Redis slot routing; requires `--dir` and persistent `nodes.json` |
+| `--pubsub-buffer` | 1024 | Maximum queued messages per subscriber; a full queue disconnects that subscriber |
 
 Logging: `RUST_LOG=debug` (default `info`).
 
@@ -53,6 +54,9 @@ Logging: `RUST_LOG=debug` (default `info`).
 | `kv_repl_connected_replicas` | below the expected count on the leader | A follower is gone |
 | leader `master_repl_offset` minus follower `kv_repl_leader_offset` | growing | Follower cannot keep up (`INFO` on the leader shows `lag_bytes` per follower) |
 | `kv_repl_is_replica`, `kv_repl_partial_syncs_total` | — | Informational |
+| `kv_pubsub_channels`, `kv_pubsub_patterns` | — | Active local Pub/Sub channel and pattern counts |
+| `kv_pubsub_messages_total` | — | Messages accepted into subscriber queues |
+| `kv_pubsub_dropped_clients_total` | rate > 0 | Subscriber queues filled; check client read rate or increase `--pubsub-buffer` |
 
 ## Operations
 
@@ -126,3 +130,5 @@ Logging: `RUST_LOG=debug` (default `info`).
   the Compose service names.
 - **Migration**: KVD's `DUMP` payload is versioned and checksummed but not Redis-RDB-compatible.
   `MIGRATE` waits for target acknowledgements and rechecks source key versions before deletion.
+- **Pub/Sub**: subscriptions and published messages are not persisted or replicated. Slow
+  subscribers are disconnected when their bounded queue fills; publishers never block on sockets.

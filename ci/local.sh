@@ -9,7 +9,7 @@ step "cargo fmt";    cargo fmt --all -- --check
 step "cargo clippy"; cargo clippy -q --all-targets --locked -- -D warnings
 step "cargo test";   cargo test -q --locked
 step "cluster checker RESP encoding regression"; python3 -m unittest discover -s scripts -p 'test_check_cluster_placement.py'
-step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication --test transactions
+step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication --test transactions --test pubsub
 step "docker compose cluster profile config"; docker compose --profile cluster config -q
 step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/null
 step "release build"; cargo build -q --release --bins --locked
@@ -157,6 +157,18 @@ printf '%s\n' "$redis_cli_reply"
 [[ "$redis_cli_reply" == *"All 16384 slots covered."* ]]
 python3 scripts/cluster_load.py --seed 127.0.0.1:16400 --counter-prefix "$counter_prefix" --list "$list_key" --verify-state-file "$state_file"
 python3 scripts/check_cluster_placement.py --a 127.0.0.1:16400 --b 127.0.0.1:16401 --c 127.0.0.1:16402 --counter-prefix "$counter_prefix" --list "$list_key"
+step "docker smoke: redis-cli SUBSCRIBE receives a node-local PUBLISH"
+docker run --rm --network host redis:7.4-alpine sh -ec '
+  redis-cli -h 127.0.0.1 -p 16379 --raw SUBSCRIBE rhcs-ci-smoke > /tmp/sub.out &
+  sub=$!
+  trap "kill $sub 2>/dev/null || true; wait $sub 2>/dev/null || true" EXIT
+  for _ in $(seq 1 50); do grep -q "^subscribe$" /tmp/sub.out && break; sleep 0.1; done
+  grep -q "^subscribe$" /tmp/sub.out
+  [ "$(redis-cli -h 127.0.0.1 -p 16379 --raw PUBLISH rhcs-ci-smoke delivered)" = 1 ]
+  for _ in $(seq 1 50); do grep -q "^delivered$" /tmp/sub.out && break; sleep 0.1; done
+  grep -q "^message$" /tmp/sub.out
+  grep -q "^delivered$" /tmp/sub.out
+'
 docker stop -t 10 rhcs-ci >/dev/null
 docker logs rhcs-ci 2>&1 | grep -q "shutdown complete"
 [[ $(docker inspect -f '{{.State.ExitCode}}' rhcs-ci) == 0 ]]
