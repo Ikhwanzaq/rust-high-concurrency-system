@@ -526,6 +526,38 @@ mod tests {
     }
 
     #[test]
+    fn replica_hides_expired_keys_until_the_leader_deletes_them() {
+        let st = Store::new(4);
+        let t = Instant::now();
+        let ttl = SetOpts {
+            expires_at: Some(t + S),
+            ..Default::default()
+        };
+        st.set(b("k"), b("v"), ttl, t);
+        st.set_replica(true);
+        let late = t + 2 * S;
+        assert_eq!(st.get(b"k", late), None);
+        assert_eq!(st.sweep(late, 100), 0);
+        assert_eq!(st.digest().0, 1, "still stored");
+        // The leader, whose clock decides, kept the key.
+        st.apply(Effect::Persist(b("k")));
+        assert_eq!(st.get(b"k", late), Some(b("v")));
+
+        st.set(b("k"), b("v"), ttl, t);
+        let before = st.digest();
+        assert_eq!(st.get(b"k", late), None);
+        assert_eq!(st.digest(), before);
+        st.apply(Effect::Del(vec![b("k")]));
+        assert_eq!(st.digest(), (0, 0));
+
+        // A leader again: expiry is local.
+        st.set(b("k"), b("v"), ttl, t);
+        st.set_replica(false);
+        assert_eq!(st.get(b"k", late), None);
+        assert_eq!(st.digest(), (0, 0));
+    }
+
+    #[test]
     fn ttl_lifecycle() {
         let st = Store::new(4);
         let t = Instant::now();

@@ -376,6 +376,37 @@ mod tests {
     use crate::resp::{parse_command, Limits};
 
     #[test]
+    fn backlog_keeps_a_bounded_window_of_the_newest_records() {
+        let j = Journal::new();
+        j.set(b"before", b"x", None);
+        assert!(!j.backlog_has(0));
+        assert_eq!(j.read_backlog(0, 10), Err(Lagged));
+        j.enable_backlog(100);
+        assert_eq!(j.read_backlog(0, 10), Ok(Bytes::new()));
+
+        // The AOF sees the same bytes at the same offsets.
+        j.enable_aof();
+        for i in 0..50 {
+            j.set(format!("key{i:02}").as_bytes(), b"v", None);
+        }
+        let (aof, end) = j.take_aof(Duration::ZERO);
+        assert_eq!(end, j.offset());
+        let start = end - 100;
+        assert!(j.backlog_has(start) && j.backlog_has(end));
+        assert!(!j.backlog_has(start - 1) && !j.backlog_has(end + 1));
+        assert_eq!(j.read_backlog(start - 1, 10), Err(Lagged));
+        assert_eq!(j.read_backlog(end + 1, 10), Err(Lagged));
+        assert_eq!(j.read_backlog(end, 10), Ok(Bytes::new()));
+        // Read in odd-sized pieces across the ring's wrap point.
+        let mut got = Vec::new();
+        while (got.len() as u64) < 100 {
+            got.extend(j.read_backlog(start + got.len() as u64, 7).unwrap());
+        }
+        assert_eq!(got, aof[aof.len() - 100..]);
+        take_mark();
+    }
+
+    #[test]
     fn records_round_trip_and_are_redis_commands() {
         let j = Journal::new();
         j.set(b"dropped", b"inactive", None);

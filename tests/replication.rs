@@ -15,8 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use bytes::BytesMut;
 use common::{Client, Kvd};
-use rhcs::resp::Reply;
+use rhcs::resp::{parse_command, Limits, Reply};
 
 fn node(extra: &[&str]) -> Kvd {
     Kvd::spawn(None, extra).expect("kvd exited at start")
@@ -347,4 +348,172 @@ fn replicaof_at_runtime_replaces_the_keyspace_and_expiry_follows_the_leader() {
     assert_eq!(bc.cmd(&["REPLICAOF", "NO", "ONE"]), Reply::ok());
     assert_eq!(bc.cmd(&["SET", "only-b", "2"]), Reply::ok());
     assert_eq!(ac.cmd(&["EXISTS", "only-b"]), Reply::Int(0));
+}
+
+fn str_args(c: &[bytes::Bytes]) -> Vec<String> {
+    c.iter()
+        .map(|a| String::from_utf8(a.to_vec()).unwrap())
+        .collect()
+}
+
+/// The next command a peer sent, as strings.
+fn next_command(s: &mut TcpStream, buf: &mut BytesMut) -> Vec<String> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(c) = parse_command(buf, &Limits::default()).unwrap() {
+            return str_args(&c);
+        }
+        let n = s.read(&mut chunk).expect("peer is silent");
+        assert!(n > 0, "peer closed");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+const SET_A: &[u8] = b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n";
+const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+/// The test plays the leader, so every byte the follower sends is checked:
+/// it acknowledges exactly the journal bytes it applied, and resumes from
+/// that offset after the link drops.
+#[test]
+fn follower_acknowledges_exactly_what_it_applied_and_resumes_from_there() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let f = node(&["--replicaof", &format!("127.0.0.1:{port}")]);
+    let mut fc = f.client();
+    let timeout = Some(Duration::from_secs(10));
+
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(timeout).unwrap();
+    let mut buf = BytesMut::new();
+    assert_eq!(next_command(&mut s, &mut buf), ["PSYNC", "?", "-1"]);
+    s.write_all(b"+FULLRESYNC leader-1 1000\r\n*1\r\n$8\r\nFLUSHALL\r\n")
+        .unwrap();
+    s.write_all(b"*3\r\n$3\r\nSET\r\n$4\r\nfull\r\n$1\r\n1\r\n")
+        .unwrap();
+    // The copy is not finished: reads are refused, not answered from half
+    // a keyspace.
+    until("loading", || fc.info("master_sync_in_progress") == "1");
+    assert!(matches!(fc.cmd(&["GET", "full"]), Reply::Error(e) if e.starts_with("LOADING")));
+    s.write_all(b"*1\r\n$7\r\nSYNCEND\r\n").unwrap();
+    assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
+    assert_eq!(fc.cmd(&["GET", "full"]), Reply::bulk("1"));
+
+    // A keepalive is not part of the journal.
+    s.write_all(PING).unwrap();
+    assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
+    // Half a record is neither applied nor acknowledged.
+    s.write_all(&SET_A[..10]).unwrap();
+    assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
+    assert_eq!(fc.cmd(&["EXISTS", "a"]), Reply::Int(0));
+    drop(s);
+
+    // The link dropped mid-record: it asks to continue from what it applied.
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(timeout).unwrap();
+    let mut buf = BytesMut::new();
+    assert_eq!(
+        next_command(&mut s, &mut buf),
+        ["PSYNC", "leader-1", "1000"]
+    );
+    s.write_all(b"+CONTINUE\r\n").unwrap();
+    assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
+    s.write_all(SET_A).unwrap();
+    s.write_all(SET_A).unwrap();
+    let want = (1000 + 2 * SET_A.len()).to_string();
+    loop {
+        let ack = next_command(&mut s, &mut buf);
+        if ack[2] == want {
+            break;
+        }
+        assert_eq!(ack[2], (1000 + SET_A.len()).to_string());
+    }
+    assert_eq!(fc.cmd(&["GET", "a"]), Reply::bulk("1"));
+    assert_eq!(fc.info("slave_repl_offset"), want);
+
+    // Anything that is not a journal record ends the link, and the follower
+    // no longer trusts its position.
+    s.write_all(b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n").unwrap();
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(timeout).unwrap();
+    assert_eq!(
+        next_command(&mut s, &mut BytesMut::new()),
+        ["PSYNC", "?", "-1"]
+    );
+}
+
+/// The test plays a follower: `WAIT` counts a follower only once it
+/// acknowledged the offset of the waiting client's write.
+#[test]
+fn wait_counts_only_followers_that_acknowledged_the_write() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    lc.cmd(&["SET", "old", "1"]);
+    let mut f = Client::connect(leader.port).unwrap();
+    f.send(&[&["PSYNC", "?", "-1"]]).unwrap();
+    let Some(Reply::Simple(line)) = f.read() else {
+        panic!("no PSYNC reply")
+    };
+    let start: u64 = match line.split(' ').collect::<Vec<_>>()[..] {
+        ["FULLRESYNC", _, off] => off.parse().unwrap(),
+        _ => panic!("{line}"),
+    };
+    let limits = Limits::default();
+    let next = |f: &mut Client| loop {
+        if let Some(c) = parse_command(&mut f.buf, &limits).unwrap() {
+            return str_args(&c);
+        }
+        let mut chunk = [0u8; 4096];
+        let n = f.s.read(&mut chunk).unwrap();
+        assert!(n > 0);
+        f.buf.extend_from_slice(&chunk[..n]);
+    };
+    assert_eq!(next(&mut f), ["FLUSHALL"]);
+    assert_eq!(next(&mut f), ["SET", "old", "1"]);
+    assert_eq!(next(&mut f), ["SYNCEND"]);
+    until("registered", || lc.info("connected_slaves") == "1");
+
+    assert_eq!(lc.cmd(&["SET", "k", "v"]), Reply::ok());
+    assert_eq!(next(&mut f), ["SET", "k", "v"]);
+    let end: u64 = lc.info("master_repl_offset").parse().unwrap();
+    assert!(end > start);
+    assert_eq!(
+        lc.cmd(&["WAIT", "1", "100"]),
+        Reply::Int(0),
+        "nothing acked"
+    );
+    f.send(&[&["REPLCONF", "ACK", &(end - 1).to_string()]])
+        .unwrap();
+    assert_eq!(
+        lc.cmd(&["WAIT", "1", "100"]),
+        Reply::Int(0),
+        "one byte short"
+    );
+
+    // A WAIT that is already blocked is released by the acknowledgement.
+    lc.send(&[&["WAIT", "1", "10000"]]).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    f.send(&[&["REPLCONF", "ACK", &end.to_string()]]).unwrap();
+    assert_eq!(lc.read(), Some(Reply::Int(1)));
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "WAIT ran to its timeout"
+    );
+    assert_eq!(
+        lc.cmd(&["WAIT", "2", "100"]),
+        Reply::Int(1),
+        "only one follower"
+    );
+
+    // Written and waited for in one pipeline: the write is not yet acked.
+    lc.send(&[&["SET", "k", "v2"], &["WAIT", "1", "100"]])
+        .unwrap();
+    assert_eq!(lc.read(), Some(Reply::ok()));
+    assert_eq!(lc.read(), Some(Reply::Int(0)));
+
+    assert!(matches!(lc.cmd(&["WAIT", "1"]), Reply::Error(_)));
+    assert!(matches!(lc.cmd(&["WAIT", "x", "1"]), Reply::Error(_)));
+    drop(f);
+    until("deregistered", || lc.info("connected_slaves") == "0");
 }
