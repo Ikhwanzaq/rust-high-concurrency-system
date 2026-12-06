@@ -84,12 +84,17 @@ competes for the same 8 cores, which caps both servers.
 | Torn last record is truncated at every cut point; other damage refuses to start | [`torn_tail_is_truncated_but_corruption_is_refused`](src/persist.rs), [`damaged_snapshot_is_refused`](src/persist.rs) |
 | Journal of real commands replays to the same state; shard-by-shard snapshot + journal suffix equals live state | [`persist.rs`](src/persist.rs) (proptest) |
 | `appendfsync always` acknowledges only after the fsync | [`always_commits_only_after_fsync`](src/persist.rs) |
+| Leader + 2 followers under mixed write load, one joining midway, one with its link cut: identical keys, values and deadlines | [`followers_converge_under_load_with_a_late_joiner_and_a_cut_link`](tests/replication.rs) |
+| Leader killed with SIGKILL: the promoted follower has every write `WAIT 1` confirmed; old leader and a killed follower rejoin and converge | [`failover_keeps_every_write_a_follower_acknowledged`](tests/replication.rs) |
+| A follower that falls out of the backlog gets a full resync | [`falling_out_of_the_backlog_forces_a_full_resync`](tests/replication.rs) |
+| A follower acknowledges exactly the bytes it applied and resumes there; `WAIT` counts only such acknowledgements | [`follower_acknowledges_exactly_...`](tests/replication.rs), [`wait_counts_only_...`](tests/replication.rs) |
 
 ## Quick start
 
 ```bash
 cargo run --release -- --bind 127.0.0.1:6379      # metrics on 127.0.0.1:9121
 cargo run --release -- --dir ./data               # + AOF and snapshots, recovered at startup
+cargo run --release -- --bind 127.0.0.1:6380 --metrics "" --replicaof 127.0.0.1:6379   # follower
 redis-cli SET k v EX 10 && redis-cli TTL k
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
 ./ci/local.sh            # merge gate: fmt, clippy, tests, docker build + SIGTERM smoke, links
@@ -102,14 +107,14 @@ Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
 
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
-QUIT`, plus `COMMAND`,
+REPLICAOF WAIT QUIT`, plus `COMMAND`,
 `CONFIG` and `CLIENT` stubs for client handshakes. Replies and error strings match Redis.
 
 ## Docs
 
-- [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, limits, shutdown
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal
-- [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence operations
+- [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication
+- [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
 ## CI
 

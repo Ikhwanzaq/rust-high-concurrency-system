@@ -8,7 +8,7 @@ step() { printf '\n== %s\n' "$*"; }
 step "cargo fmt";    cargo fmt --all -- --check
 step "cargo clippy"; cargo clippy -q --all-targets --locked -- -D warnings
 step "cargo test";   cargo test -q --locked
-step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence
+step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication
 step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/null
 step "release build"; cargo build -q --release --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
