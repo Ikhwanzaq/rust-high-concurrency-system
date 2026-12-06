@@ -1039,15 +1039,17 @@ mod tests {
                 let at = now + Duration::from_millis(ms);
                 let val = Bytes::from(v.to_string());
                 match kind {
-                    0 => { live.set(key(a), val, SetOpts::default(), now); }
+                    0 => { live.set(key(a), val, SetOpts::default(), now).unwrap(); }
                     1 => {
                         let cond = [Cond::Always, Cond::Nx, Cond::Xx][b as usize % 3];
                         let opts = SetOpts { expires_at: (b < 4).then_some(at), keep_ttl: b >= 6, cond };
-                        live.set(key(a), val, opts, now);
+                        live.set(key(a), val, opts, now).unwrap();
                     }
                     2 => { let _ = live.incr_by(&key(a), i64::from(v) - 250, now); }
                     3 => { live.del(&[key(a), key(b)], now); }
-                    4 => live.mset(vec![(key(a), val.clone()), (key(b), val)]),
+                    4 => {
+                        let _ = live.mset(vec![(key(a), val.clone()), (key(b), val)], now);
+                    }
                     5 => { live.expire_at(&key(a), if b == 0 { now } else { at }, now); }
                     6 => { live.persist(&key(a), now); }
                     7 => { live.get(&key(a), now); live.exists(&[key(a), key(b)], now); }

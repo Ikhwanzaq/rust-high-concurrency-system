@@ -71,6 +71,8 @@ competes for the same 8 cores, which caps both servers.
 | Property | Test |
 |---|---|
 | Every split of the input stream parses identically; garbage never panics | [`resp.rs`](src/resp.rs) (incl. proptest) |
+| Store accounting and key slots stay exact across random mutations; sampled LRU protects hot keys | [`store.rs`](src/store.rs) |
+| `maxmemory` evicts under pipelined writes and noeviction OOM keeps TCP open | [`maxmemory_allkeys_lru_evicts_during_pipelined_sets`](tests/server.rs), [`noeviction_oom_keeps_tcp_connection_open`](tests/server.rs) |
 | 32 clients × 1000 `INCR` return exactly `1..=32000`, no duplicates | [`concurrent_incr_is_linearizable`](tests/server.rs) |
 | `MGET` never observes a half-applied `MSET` across shards | [`mset_mget_are_atomic_over_tcp`](tests/server.rs) |
 | A client that never reads gets backpressure, others are not slowed | [`slow_consumer_gets_backpressure_and_is_isolated`](tests/server.rs) |
@@ -96,6 +98,7 @@ cargo run --release -- --bind 127.0.0.1:6379      # metrics on 127.0.0.1:9121
 cargo run --release -- --dir ./data               # + AOF and snapshots, recovered at startup
 cargo run --release -- --bind 127.0.0.1:6380 --metrics "" --replicaof 127.0.0.1:6379   # follower
 redis-cli SET k v EX 10 && redis-cli TTL k
+cargo run --release -- --maxmemory 256mb --maxmemory-policy allkeys-lru
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
 ./ci/local.sh            # merge gate: fmt, clippy, tests, docker build + SIGTERM smoke, links
 ./ci/local.sh --bench    # also the kvd vs Redis comparison
@@ -103,12 +106,27 @@ cargo run --release --bin kvbench -- --conns 50 --pipeline 16
 
 Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
 
+| Memory flag | Default | Notes |
+|---|---|---|
+| `--maxmemory` | `0` (unlimited) | Bytes, or a `kb`, `mb` or `gb` suffix (1024-based) |
+| `--maxmemory-policy` | `noeviction` | `noeviction`, `allkeys-lru`, `volatile-lru` or `allkeys-random` |
+
+With `noeviction`, memory-requiring writes that exceed the per-shard budget return an OOM error.
+LRU and random policies evict keys when needed; `volatile-lru` only selects keys with a TTL.
+Evicted keys are journaled as `DEL` effects before the write that triggered them, so AOF recovery
+and replication reproduce the leader's keyspace. Replay and snapshot loading never evict. Replicas
+also do not enforce their local maxmemory setting (like Redis `replica-ignore-maxmemory yes`), so
+their usage can exceed that setting while they follow a leader; the leader's eviction `DEL`s keep
+the keyspaces converged. Recovery warns if loaded usage is over maxmemory, and the next write
+applies the configured policy (eviction, or OOM under `noeviction`).
+
 ## Commands
 
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
-REPLICAOF WAIT QUIT`, plus `COMMAND`,
-`CONFIG` and `CLIENT` stubs for client handshakes. Replies and error strings match Redis.
+REPLICAOF WAIT QUIT`, plus `COMMAND`, `CONFIG` and `CLIENT` stubs for client handshakes.
+`SET`, `MSET`, and new/growing increments respect the configured memory limit; reads and
+deletion commands remain available after OOM. Replies and error strings match Redis.
 
 ## Docs
 
