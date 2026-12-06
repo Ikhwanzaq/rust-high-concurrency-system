@@ -77,12 +77,19 @@ competes for the same 8 cores, which caps both servers.
 | 32 clients × 1000 `INCR` return exactly `1..=32000`, no duplicates | [`concurrent_incr_is_linearizable`](tests/server.rs) |
 | `MGET` never observes a half-applied `MSET` across shards | [`mset_mget_are_atomic_over_tcp`](tests/server.rs) |
 | Hash commands, type errors, overflow and float formatting follow the Redis contract | [`hash_commands_and_wrongtype_semantics`](tests/server.rs) |
-| Mixed string/hash accounting remains exact through randomized writes and eviction | [`random_string_and_hash_operations_preserve_accounting`](src/store.rs) |
+| Mixed string/hash/list accounting remains exact through randomized writes and eviction | [`random_string_hash_and_list_operations_preserve_accounting`](src/store.rs) |
+| List commands preserve Redis index/count behavior and same-key `LMOVE` rotation | [`list_commands_and_blocking_multi_semantics`](tests/server.rs) |
+| Three blocked pops are served FIFO by one five-element push; surplus and timeout cleanup are exact | [`blocking_list_fifo_surplus_multikey_and_timeout_cleanup`](tests/server.rs) |
+| 32 producers and 32 consumers conserve all 1,024 values across four lists | [`blocking_list_conservation_32_producers_32_consumers`](tests/server.rs) |
+| The same 1,024-item conservation stress survives `appendfsync always` and restart | [`blocking_list_conservation_aof_always_restart_digest`](tests/persistence.rs) |
+| Eight FIFO `BLMOVE` waiters across shards move every queue value exactly once | [`blocking_move_across_shards_preserves_queue_order_and_values`](tests/server.rs) |
+| List element accounting is exact and growth respects the shard OOM budget | [`list_operations_keep_accounting_and_obey_budget`](src/store.rs) |
 | `EXEC` transfers a value across shards without a broken sum in concurrent `MGET`s | [`cross_shard_transfer_and_mget_preserve_the_sum`](tests/server.rs) |
 | 16 concurrent `WATCH` clients × 500 `INCR`s finish at exactly 8000 | [`concurrent_watch_incr_clients_reach_exact_total`](tests/transactions.rs) |
 | AOF `always` restart preserves a transaction; a torn `__TXN` record is dropped whole | [`transactions.rs`](tests/transactions.rs) |
 | AOF restart preserves the hash digest; HSET/HINCRBY replay atomically inside `__TXN` | [`hash_aof_restart_preserves_digest`](tests/persistence.rs), [`transactions.rs`](tests/transactions.rs) |
-| `KVDSNAP1` remains readable and `KVDSNAP2` round-trips hashes | [`persist.rs`](src/persist.rs) |
+| `KVDSNAP1` and `KVDSNAP2` remain readable; `KVDSNAP3` round-trips lists | [`persist.rs`](src/persist.rs) |
+| Per-shard snapshot marks recover list pop/push/LMOVE, cross-shard transaction, and FLUSHALL races exactly | [`watermarks_make_rotation_races_recover_exactly`](src/persist.rs) |
 | Replication applies transfers atomically; `WAIT` then yields matching digests | [`replication_applies_transfers_atomically_and_converges_after_wait`](tests/transactions.rs) |
 | A client that never reads gets backpressure, others are not slowed | [`slow_consumer_gets_backpressure_and_is_isolated`](tests/server.rs) |
 | Shutdown mid-pipeline: answered == applied, idle clients see EOF | [`graceful_shutdown_answers_everything_it_executed`](tests/server.rs) |
@@ -99,6 +106,7 @@ competes for the same 8 cores, which caps both servers.
 | Leader killed with SIGKILL: the promoted follower has every write `WAIT 1` confirmed; old leader and a killed follower rejoin and converge | [`failover_keeps_every_write_a_follower_acknowledged`](tests/replication.rs) |
 | A follower that falls out of the backlog gets a full resync | [`falling_out_of_the_backlog_forces_a_full_resync`](tests/replication.rs) |
 | Full resync transfers a TTL hash larger than 1024 fields; `WAIT` yields a matching digest | [`full_resync_transfers_large_ttl_hash_in_hset_chunks`](tests/replication.rs) |
+| Full resync during concurrent list pushes/pops converges after `WAIT` | [`full_resync_converges_during_concurrent_list_push_pop_traffic`](tests/replication.rs) |
 | A follower acknowledges exactly the bytes it applied and resumes there; `WAIT` counts only such acknowledgements | [`follower_acknowledges_exactly_...`](tests/replication.rs), [`wait_counts_only_...`](tests/replication.rs) |
 
 ## Quick start
@@ -133,15 +141,19 @@ applies the configured policy (eviction, or OOM under `noeviction`).
 ## Commands
 
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
-HSET HSETNX HGET HMGET HDEL HLEN HEXISTS HGETALL HKEYS HVALS HSTRLEN HINCRBY HINCRBYFLOAT TYPE
+HSET HSETNX HGET HMGET HDEL HLEN HEXISTS HGETALL HKEYS HVALS HSTRLEN HINCRBY HINCRBYFLOAT
+LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LTRIM LREM LMOVE BLPOP BRPOP BLMOVE TYPE
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
 REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG` and `CLIENT`
 stubs for client handshakes.
-String and hash writes, including new/growing increments, respect the configured per-shard memory
-limit; reads and deletion commands remain available after OOM. Hashes are one eviction victim, and
-wrong-type accesses return Redis' `WRONGTYPE` error.
-Snapshots use `KVDSNAP2` with string/hash tags and still load `KVDSNAP1`; replication full resync
-remains a RESP stream, using bounded `HSET` chunks and `PEXPIREAT` for TTL hashes.
+String, hash, and list growth respect the configured per-shard memory limit; reads and deletion
+commands remain available after OOM. Each collection is one eviction victim, and wrong-type
+accesses return Redis' `WRONGTYPE` error. Blocking list pops use FIFO waiters and are interrupted
+cleanly by server shutdown; their timeouts are floating-point seconds and `0` waits forever.
+Snapshots use `KVDSNAP3` with the shard count, per-shard AOF watermarks, and string, hash, and list
+tags; recovery still loads `KVDSNAP1`/`KVDSNAP2`. Replication full resync remains a RESP stream,
+using per-shard `SYNCSHARD` markers, bounded `HSET`/`RPUSH` chunks, and `PEXPIREAT` for TTL
+collections.
 
 `MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
 per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
@@ -151,7 +163,7 @@ apply its effects atomically.
 ## Docs
 
 - [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
 ## CI

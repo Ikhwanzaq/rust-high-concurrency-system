@@ -10,12 +10,10 @@
 //! * `+CONTINUE`: the id matches and the offset is still in the leader's
 //!   backlog; journal records follow from that offset.
 //! * `+FULLRESYNC <id> <offset>`: the leader notes its journal offset, then
-//!   sends `FLUSHALL`, string `SET`s and hash `HSET` chunks copied one shard at
-//!   a time while writes continue, and `SYNCEND`; journal records follow from
-//!   the noted offset. TTL hashes receive `PEXPIREAT` after their fields.
-//!   The copy is not a consistent cut and need not be: every write it may
-//!   have missed is at or after the noted offset, and re-applying records it
-//!   already contains is harmless (the journal's replay rule).
+//!   sends a RESP dump and `SYNCSHARD` markers with the source shard count and
+//!   per-shard offsets sampled under the shard locks, followed by `SYNCEND`.
+//!   Journal records follow from the noted offset; the follower filters each
+//!   effect by stable shard and marker until the stream passes every mark.
 //!
 //! The follower answers every batch with `REPLCONF ACK <offset>` once the
 //! batch is applied and committed under its own `--appendfsync` policy; `WAIT`
@@ -280,8 +278,10 @@ pub async fn serve_replica(
             let from = j.offset();
             resp::simple(&mut out, &format!("FULLRESYNC {} {from}", repl.id));
             resp::encode_command(&mut out, &["FLUSHALL"]);
+            let shard_count = sh.store.shard_count().to_string();
             for i in 0..sh.store.shard_count() {
-                for (k, value, exp) in sh.store.dump_shard(i) {
+                let (entries, mark) = sh.store.dump_shard_with_marker(i, || j.offset());
+                for (k, value, exp) in entries {
                     match value {
                         Value::Str(v) => match exp {
                             None => resp::encode_command(&mut out, &[&b"SET"[..], &k, &v]),
@@ -312,8 +312,28 @@ pub async fn serve_replica(
                                 );
                             }
                         }
+                        Value::List(elements) => {
+                            let elements: Vec<_> = elements.iter().collect();
+                            for chunk in elements.chunks(1024) {
+                                let mut args = Vec::with_capacity(2 + chunk.len());
+                                args.push(&b"RPUSH"[..]);
+                                args.push(&k);
+                                args.extend(chunk.iter().map(|element| element.as_ref()));
+                                resp::encode_command(&mut out, &args);
+                            }
+                            if let Some(ms) = exp {
+                                let mut b = itoa::Buffer::new();
+                                resp::encode_command(
+                                    &mut out,
+                                    &[&b"PEXPIREAT"[..], &k, b.format(ms).as_bytes()],
+                                );
+                            }
+                        }
                     }
                 }
+                let shard = i.to_string();
+                let mark = mark.to_string();
+                resp::encode_command(&mut out, &["SYNCSHARD", &shard_count, &shard, &mark]);
                 if out.len() >= 64 << 10 {
                     send(&mut sock, d, &out).await?;
                     out.clear();
@@ -393,7 +413,7 @@ pub async fn follower(sh: Arc<Shared>, limits: Limits, mut stop: watch::Receiver
                 return std::future::pending().await;
             };
             // What this follower has of the current leader process.
-            let mut have: Option<(String, u64)> = None;
+            let mut have: Option<(String, u64, Option<ReplayWatermarks>)> = None;
             loop {
                 let r = sync(&sh, &limits, epoch, &host, port, &mut have).await;
                 if repl.stats.link_up.swap(0, Relaxed) == 1 {
@@ -420,6 +440,12 @@ pub async fn follower(sh: Arc<Shared>, limits: Limits, mut stop: watch::Receiver
     }
 }
 
+struct ReplayWatermarks {
+    shard_count: usize,
+    marks: Vec<u64>,
+    max_mark: u64,
+}
+
 /// Clears the loading flag however a full resync ends.
 struct Loading<'a>(&'a AtomicBool);
 
@@ -441,7 +467,7 @@ async fn sync(
     epoch: u64,
     host: &str,
     port: u16,
-    have: &mut Option<(String, u64)>,
+    have: &mut Option<(String, u64, Option<ReplayWatermarks>)>,
 ) -> io::Result<()> {
     let repl = &sh.repl;
     let d = repl.cfg.timeout;
@@ -452,7 +478,7 @@ async fn sync(
     let _ = sock.set_nodelay(true);
     let mut out = BytesMut::new();
     match have {
-        Some((id, off)) => resp::encode_command(&mut out, &["PSYNC", id, &off.to_string()]),
+        Some((id, off, _)) => resp::encode_command(&mut out, &["PSYNC", id, &off.to_string()]),
         None => resp::encode_command(&mut out, &["PSYNC", "?", "-1"]),
     }
     send(&mut sock, d, &out).await?;
@@ -486,7 +512,9 @@ async fn sync(
                 return Ok(());
             }
             let mut loaded = 0u64;
-            'load: loop {
+            let mut marker_count = None;
+            let mut marker_marks = Vec::<Option<u64>>::new();
+            let watermarks = 'load: loop {
                 let mut batch = Vec::new();
                 let mut end = false;
                 while let Some(a) =
@@ -495,6 +523,40 @@ async fn sync(
                     if &a[0][..] == b"SYNCEND" {
                         end = true;
                         break;
+                    }
+                    if &a[0][..] == b"SYNCSHARD" {
+                        if a.len() != 4 {
+                            return Err(bad("invalid SYNCSHARD marker"));
+                        }
+                        let count = std::str::from_utf8(&a[1])
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .ok_or_else(|| bad("invalid SYNCSHARD shard count"))?;
+                        let shard = std::str::from_utf8(&a[2])
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            .ok_or_else(|| bad("invalid SYNCSHARD index"))?;
+                        let mark = std::str::from_utf8(&a[3])
+                            .ok()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .ok_or_else(|| bad("invalid SYNCSHARD offset"))?;
+                        if count == 0
+                            || count > 65_536
+                            || !count.is_power_of_two()
+                            || shard >= count
+                        {
+                            return Err(bad("invalid SYNCSHARD marker range"));
+                        }
+                        if marker_count.is_none() {
+                            marker_count = Some(count);
+                            marker_marks.resize(count, None);
+                        }
+                        if marker_count != Some(count)
+                            || marker_marks[shard].replace(mark).is_some()
+                        {
+                            return Err(bad("inconsistent SYNCSHARD markers"));
+                        }
+                        continue;
                     }
                     batch.push(Effect::parse(&a).ok_or_else(|| bad("not a journal record"))?);
                 }
@@ -506,7 +568,17 @@ async fn sync(
                     sh.journal.kick();
                 }
                 if end {
-                    break 'load;
+                    let count = marker_count.ok_or_else(|| bad("missing SYNCSHARD markers"))?;
+                    let marks: Vec<u64> = marker_marks
+                        .into_iter()
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or_else(|| bad("incomplete SYNCSHARD markers"))?;
+                    let max_mark = marks.iter().copied().max().unwrap_or(off);
+                    break 'load ReplayWatermarks {
+                        shard_count: count,
+                        marks,
+                        max_mark,
+                    };
                 }
                 if timeout(d, sock.read_buf(&mut rbuf))
                     .await
@@ -515,13 +587,13 @@ async fn sync(
                 {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
-            }
+            };
             info!(records = loaded, offset = off, "full resync loaded");
-            *have = Some((id.to_string(), off));
+            *have = Some((id.to_string(), off, Some(watermarks)));
         }
         _ => return Err(bad(format!("unexpected PSYNC reply: {line}"))),
     }
-    let (_, offset) = have.as_mut().expect("set above");
+    let (_, offset, watermarks) = have.as_mut().expect("set above");
     repl.stats.link_up.store(1, Relaxed);
 
     loop {
@@ -537,8 +609,32 @@ async fn sync(
             if a.len() == 1 && &a[0][..] == b"PING" {
                 continue;
             }
-            batch.push(Effect::parse(&a).ok_or_else(|| bad("not a journal record"))?);
-            bytes += (before - rbuf.len()) as u64;
+            let size = (before - rbuf.len()) as u64;
+            let record_offset = *offset + bytes;
+            let effect = Effect::parse(&a).ok_or_else(|| bad("not a journal record"))?;
+            if let Some(marks) = watermarks.as_ref() {
+                if record_offset < marks.max_mark {
+                    if let Some(effect) = sh.store.filter_effect_by_watermark(
+                        effect,
+                        record_offset,
+                        marks.shard_count,
+                        &marks.marks,
+                    ) {
+                        batch.push(effect);
+                    }
+                } else {
+                    batch.push(effect);
+                }
+            } else {
+                batch.push(effect);
+            }
+            bytes += size;
+        }
+        if watermarks
+            .as_ref()
+            .is_some_and(|marks| *offset + bytes >= marks.max_mark)
+        {
+            *watermarks = None;
         }
         if !repl.apply(epoch, &sh.store, batch) {
             return Ok(());

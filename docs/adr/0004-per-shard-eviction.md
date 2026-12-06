@@ -28,8 +28,9 @@ eviction; followers ignore local maxmemory and rely on the leader's DEL effects.
 ## Consequences
 
 - Writes do not contend on global memory accounting, and key sampling is O(1).
-- Memory can be stranded on a shard while another shard evicts. SipHash-distributed keys keep
-  shards balanced in expectation, but the budget is not a single global pool.
+- Memory can be stranded on a shard while another shard evicts. Stable shard hashing distributes
+  typical keyspaces, but a caller can deliberately concentrate keys on one lock and cause
+  contention; the budget is not a single global pool.
 - Accounted bytes are key length + value length + a fixed 64-byte entry allowance, not a precise
   allocator or process RSS measurement.
 - The small sampled LRU pool improves candidate quality without maintaining a read-updated global

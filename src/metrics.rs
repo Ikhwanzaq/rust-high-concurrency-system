@@ -125,6 +125,24 @@ impl Metrics {
             store.expired_total(),
         );
         put(
+            "blocked_clients",
+            "gauge",
+            "Clients waiting on blocking list commands.",
+            store.blocked_clients(),
+        );
+        put(
+            "blocked_served_total",
+            "counter",
+            "Blocking list commands served by a write.",
+            store.blocked_served_total(),
+        );
+        put(
+            "blocked_timeouts_total",
+            "counter",
+            "Blocking list commands that timed out.",
+            store.blocked_timeouts_total(),
+        );
+        put(
             "shards",
             "gauge",
             "Keyspace shards.",

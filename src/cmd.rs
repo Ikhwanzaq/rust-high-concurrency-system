@@ -9,7 +9,9 @@ use crate::metrics::Metrics;
 use crate::persist::Persistence;
 use crate::replication::Replication;
 use crate::resp;
-use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl, Txn, ValueType, WatchToken};
+use crate::store::{
+    parse_i64, Cond, ListSide, SetOpts, Store, StoreError, Ttl, Txn, ValueType, WatchToken,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -165,14 +167,16 @@ pub fn execute(
             _ => match name {
                 b"SET" | b"DEL" | b"UNLINK" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY"
                 | b"MSET" | b"HSET" | b"HSETNX" | b"HDEL" | b"HINCRBY" | b"HINCRBYFLOAT"
-                | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL" | b"FLUSHDB"
+                | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL" | b"FLUSHDB" | b"LPUSH"
+                | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP" | b"RPOP" | b"LSET" | b"LTRIM"
+                | b"LREM" | b"LMOVE" | b"BLPOP" | b"BRPOP" | b"BLMOVE"
                     if cx.repl.is_replica() =>
                 {
                     Err("READONLY You can't write against a read only replica.".into())
                 }
                 b"GET" | b"MGET" | b"EXISTS" | b"TTL" | b"PTTL" | b"DBSIZE" | b"DEBUG"
                 | b"TYPE" | b"HGET" | b"HMGET" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS"
-                | b"HVALS" | b"HSTRLEN"
+                | b"HVALS" | b"HSTRLEN" | b"LLEN" | b"LRANGE" | b"LINDEX"
                     if cx.repl.is_loading() =>
                 {
                     Err("LOADING kvd is loading the dataset from its leader".into())
@@ -192,6 +196,71 @@ pub fn execute(
     }
 }
 
+pub fn is_blocking_command(args: &[Bytes]) -> bool {
+    args.first().is_some_and(|name| {
+        name.eq_ignore_ascii_case(b"BLPOP")
+            || name.eq_ignore_ascii_case(b"BRPOP")
+            || name.eq_ignore_ascii_case(b"BLMOVE")
+    })
+}
+
+pub async fn execute_blocking(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, tally: &mut Tally) {
+    tally.commands += 1;
+    let result = async {
+        let name = args.first().ok_or("ERR Protocol error: empty command")?;
+        if cx.repl.is_replica() {
+            return Err("READONLY You can't write against a read only replica.".into());
+        }
+        if name.eq_ignore_ascii_case(b"BLPOP") || name.eq_ignore_ascii_case(b"BRPOP") {
+            arity(args, args.len() >= 3)?;
+            let timeout = blocking_timeout(&args[args.len() - 1])?;
+            let side = if name.eq_ignore_ascii_case(b"BLPOP") {
+                ListSide::Left
+            } else {
+                ListSide::Right
+            };
+            let keys = args[1..args.len() - 1].to_vec();
+            match cx
+                .store
+                .blocking_pop(keys, side, timeout)
+                .await
+                .map_err(store_err)?
+            {
+                Some((key, value)) => {
+                    resp::array_len(out, 2);
+                    resp::bulk(out, &key);
+                    resp::bulk(out, &value);
+                }
+                None => resp::null_array(out),
+            }
+        } else {
+            arity(args, args.len() == 6)?;
+            let timeout = blocking_timeout(&args[5])?;
+            match cx
+                .store
+                .blocking_move(
+                    args[1].clone(),
+                    args[2].clone(),
+                    list_side(&args[3])?,
+                    list_side(&args[4])?,
+                    timeout,
+                )
+                .await
+                .map_err(store_err)?
+            {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        Ok::<(), String>(())
+    }
+    .await;
+    if let Err(error) = result {
+        tally.errors += 1;
+        resp::error(out, &error);
+    }
+}
+
 type R = Result<(), String>;
 
 fn arity(args: &[Bytes], ok: bool) -> R {
@@ -207,6 +276,42 @@ fn arity(args: &[Bytes], ok: bool) -> R {
 
 fn int_arg(b: &[u8]) -> Result<i64, String> {
     parse_i64(b).ok_or_else(|| NOT_INT.to_string())
+}
+
+fn list_side(value: &[u8]) -> Result<ListSide, String> {
+    if value.eq_ignore_ascii_case(b"LEFT") {
+        Ok(ListSide::Left)
+    } else if value.eq_ignore_ascii_case(b"RIGHT") {
+        Ok(ListSide::Right)
+    } else {
+        Err("ERR syntax error".into())
+    }
+}
+
+fn list_count(value: &[u8]) -> Result<usize, String> {
+    let count = int_arg(value)?;
+    usize::try_from(count).map_err(|_| "ERR value is out of range, must be positive".into())
+}
+
+pub(crate) fn blocking_timeout(value: &[u8]) -> Result<Option<Duration>, String> {
+    let seconds = std::str::from_utf8(value)
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite())
+        .ok_or_else(|| "ERR timeout is not a float or out of range".to_string())?;
+    if seconds < 0.0 {
+        return Err("ERR timeout is negative".into());
+    }
+    if seconds == 0.0 {
+        return Ok(None);
+    }
+    Duration::try_from_secs_f64(seconds)
+        .map(Some)
+        .map_err(|_| "ERR timeout is not a float or out of range".into())
+}
+
+fn validate_block_timeout(value: &[u8]) -> Result<(), String> {
+    blocking_timeout(value).map(|_| ())
 }
 
 fn deadline(now: Instant, amount: i64, unit_ms: bool, cmd: &str) -> Result<Instant, String> {
@@ -230,6 +335,8 @@ fn store_err(e: StoreError) -> String {
         StoreError::WrongType => {
             "WRONGTYPE Operation against a key holding the wrong kind of value".into()
         }
+        StoreError::NoSuchKey => "ERR no such key".into(),
+        StoreError::IndexOutOfRange => "ERR index out of range".into(),
         StoreError::HashNotInteger => "ERR hash value is not an integer".into(),
         StoreError::HashNotFloat => "ERR hash value is not a valid float".into(),
         StoreError::HashFloatNonFinite => "ERR increment would produce NaN or Infinity".into(),
@@ -289,6 +396,19 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
                 | b"EXPIRE"
                 | b"PEXPIRE"
                 | b"PERSIST"
+                | b"LPUSH"
+                | b"RPUSH"
+                | b"LPUSHX"
+                | b"RPUSHX"
+                | b"LPOP"
+                | b"RPOP"
+                | b"LSET"
+                | b"LTRIM"
+                | b"LREM"
+                | b"LMOVE"
+                | b"BLPOP"
+                | b"BRPOP"
+                | b"BLMOVE"
                 | b"FLUSHALL"
                 | b"FLUSHDB"
         )
@@ -325,6 +445,41 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
         b"ECHO" => arity(a, a.len() == 2),
         b"GET" | b"INCR" | b"DECR" | b"TTL" | b"PTTL" | b"PERSIST" => arity(a, a.len() == 2),
         b"TYPE" | b"HLEN" | b"HGETALL" | b"HKEYS" | b"HVALS" => arity(a, a.len() == 2),
+        b"LLEN" => arity(a, a.len() == 2),
+        b"LRANGE" | b"LSET" | b"LTRIM" | b"LREM" => {
+            arity(a, a.len() == 4)?;
+            int_arg(&a[2])?;
+            if name == b"LRANGE" || name == b"LTRIM" {
+                int_arg(&a[3])?;
+            }
+            Ok(())
+        }
+        b"LINDEX" => {
+            arity(a, a.len() == 3)?;
+            int_arg(&a[2])?;
+            Ok(())
+        }
+        b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" => arity(a, a.len() >= 3),
+        b"LPOP" | b"RPOP" => {
+            arity(a, a.len() == 2 || a.len() == 3)?;
+            if a.len() == 3 {
+                list_count(&a[2])?;
+            }
+            Ok(())
+        }
+        b"LMOVE" | b"BLMOVE" => {
+            arity(a, a.len() == if name == b"LMOVE" { 5 } else { 6 })?;
+            list_side(&a[3])?;
+            list_side(&a[4])?;
+            if name == b"BLMOVE" {
+                validate_block_timeout(&a[5])?;
+            }
+            Ok(())
+        }
+        b"BLPOP" | b"BRPOP" => {
+            arity(a, a.len() >= 3)?;
+            validate_block_timeout(&a[a.len() - 1])
+        }
         b"HGET" | b"HEXISTS" | b"HSTRLEN" => arity(a, a.len() == 3),
         b"HMGET" | b"HDEL" => arity(a, a.len() >= 3),
         b"HSET" => arity(a, a.len() >= 4 && a.len() % 2 == 0),
@@ -392,7 +547,12 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
         b"SET" | b"GET" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"PEXPIRE"
         | b"PERSIST" | b"TTL" | b"PTTL" | b"TYPE" | b"HSET" | b"HSETNX" | b"HGET" | b"HMGET"
         | b"HDEL" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS" | b"HVALS" | b"HSTRLEN"
-        | b"HINCRBY" | b"HINCRBYFLOAT" => (vec![a[1].clone()], false),
+        | b"HINCRBY" | b"HINCRBYFLOAT" | b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP"
+        | b"RPOP" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"LSET" | b"LTRIM" | b"LREM" => {
+            (vec![a[1].clone()], false)
+        }
+        b"LMOVE" | b"BLMOVE" => (vec![a[1].clone(), a[2].clone()], false),
+        b"BLPOP" | b"BRPOP" => (a[1..a.len() - 1].to_vec(), false),
         b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => (a[1..].to_vec(), false),
         b"MSET" => (
             a[1..].chunks(2).map(|pair| pair[0].clone()).collect(),
@@ -440,9 +600,15 @@ fn exec_transaction(
         return Ok(());
     }
 
+    let mut ready = Vec::new();
     resp::array_len(out, multi.commands.len());
     for args in &multi.commands {
         let name = args[0].to_vec().to_ascii_uppercase();
+        match &name[..] {
+            b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" => ready.push(args[1].clone()),
+            b"LMOVE" | b"BLMOVE" => ready.push(args[2].clone()),
+            _ => {}
+        }
         let mut reply = BytesMut::new();
         if let Err(error) = execute_txn_command(&name, args, cx, &mut txn, &mut reply) {
             tally.errors += 1;
@@ -453,6 +619,9 @@ fn exec_transaction(
     txn.unwatch(&state.watches);
     state.watches.clear();
     drop(txn);
+    for key in ready {
+        cx.store.serve_blocked(&key);
+    }
     Ok(())
 }
 
@@ -481,6 +650,19 @@ fn execute_txn_command(
                 | b"HDEL"
                 | b"HINCRBY"
                 | b"HINCRBYFLOAT"
+                | b"LPUSH"
+                | b"RPUSH"
+                | b"LPUSHX"
+                | b"RPUSHX"
+                | b"LPOP"
+                | b"RPOP"
+                | b"LSET"
+                | b"LTRIM"
+                | b"LREM"
+                | b"LMOVE"
+                | b"BLPOP"
+                | b"BRPOP"
+                | b"BLMOVE"
                 | b"EXPIRE"
                 | b"PEXPIRE"
                 | b"PERSIST"
@@ -509,6 +691,9 @@ fn execute_txn_command(
                 | b"HKEYS"
                 | b"HVALS"
                 | b"HSTRLEN"
+                | b"LLEN"
+                | b"LRANGE"
+                | b"LINDEX"
         )
     {
         return Err("LOADING kvd is loading the dataset from its leader".into());
@@ -529,11 +714,133 @@ fn execute_txn_command(
             Some(value) => resp::bulk(out, &value),
             None => resp::null(out),
         },
+        b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" => {
+            arity(a, a.len() >= 3)?;
+            let side = if name == b"LPUSH" || name == b"LPUSHX" {
+                ListSide::Left
+            } else {
+                ListSide::Right
+            };
+            let only_existing = name == b"LPUSHX" || name == b"RPUSHX";
+            let len = txn
+                .list_push(a[1].clone(), a[2..].to_vec(), side, only_existing, now)
+                .map_err(store_err)?
+                .unwrap_or(0);
+            resp::int(out, len as i64);
+        }
+        b"LPOP" | b"RPOP" => {
+            arity(a, a.len() == 2 || a.len() == 3)?;
+            let count = if a.len() == 3 { list_count(&a[2])? } else { 1 };
+            let side = if name == b"LPOP" {
+                ListSide::Left
+            } else {
+                ListSide::Right
+            };
+            match txn.list_pop(&a[1], count, side, now).map_err(store_err)? {
+                None if a.len() == 3 => resp::null_array(out),
+                None => resp::null(out),
+                Some(values) if a.len() == 3 => {
+                    resp::array_len(out, values.len());
+                    for value in values {
+                        resp::bulk(out, &value);
+                    }
+                }
+                Some(values) => match values.first() {
+                    Some(value) => resp::bulk(out, value),
+                    None => resp::null(out),
+                },
+            }
+        }
+        b"LLEN" => {
+            arity(a, a.len() == 2)?;
+            resp::int(out, txn.list_len(&a[1], now).map_err(store_err)? as i64);
+        }
+        b"LRANGE" => {
+            arity(a, a.len() == 4)?;
+            let values = txn
+                .list_range(&a[1], int_arg(&a[2])?, int_arg(&a[3])?, now)
+                .map_err(store_err)?;
+            resp::array_len(out, values.len());
+            for value in values {
+                resp::bulk(out, &value);
+            }
+        }
+        b"LINDEX" => {
+            arity(a, a.len() == 3)?;
+            match txn
+                .list_index(&a[1], int_arg(&a[2])?, now)
+                .map_err(store_err)?
+            {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        b"LSET" => {
+            arity(a, a.len() == 4)?;
+            txn.list_set(&a[1], int_arg(&a[2])?, a[3].clone(), now)
+                .map_err(store_err)?;
+            resp::simple(out, "OK");
+        }
+        b"LTRIM" => {
+            arity(a, a.len() == 4)?;
+            txn.list_trim(&a[1], int_arg(&a[2])?, int_arg(&a[3])?, now)
+                .map_err(store_err)?;
+            resp::simple(out, "OK");
+        }
+        b"LREM" => {
+            arity(a, a.len() == 4)?;
+            resp::int(
+                out,
+                txn.list_rem(&a[1], int_arg(&a[2])?, &a[3], now)
+                    .map_err(store_err)? as i64,
+            );
+        }
+        b"LMOVE" | b"BLMOVE" => {
+            arity(a, a.len() == if name == b"LMOVE" { 5 } else { 6 })?;
+            let value = txn
+                .list_move(&a[1], &a[2], list_side(&a[3])?, list_side(&a[4])?, now)
+                .map_err(store_err)?;
+            if name == b"BLMOVE" {
+                validate_block_timeout(&a[5])?;
+            }
+            match value {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        b"BLPOP" | b"BRPOP" => {
+            arity(a, a.len() >= 3)?;
+            let timeout = &a[a.len() - 1];
+            validate_block_timeout(timeout)?;
+            let side = if name == b"BLPOP" {
+                ListSide::Left
+            } else {
+                ListSide::Right
+            };
+            let mut found = None;
+            for key in &a[1..a.len() - 1] {
+                if let Some(values) = txn.list_pop(key, 1, side, now).map_err(store_err)? {
+                    if let Some(value) = values.into_iter().next() {
+                        found = Some((key, value));
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some((key, value)) => {
+                    resp::array_len(out, 2);
+                    resp::bulk(out, key);
+                    resp::bulk(out, &value);
+                }
+                None => resp::null_array(out),
+            }
+        }
         b"TYPE" => {
             let kind = match txn.key_type(&a[1], now) {
                 None => "none",
                 Some(ValueType::String) => "string",
                 Some(ValueType::Hash) => "hash",
+                Some(ValueType::List) => "list",
             };
             resp::simple(out, kind);
         }
@@ -701,6 +1008,10 @@ fn execute_txn_command(
                 txn.len(),
                 st.expired_total()
             );
+            info.push_str(&format!(
+                "# Clients\r\nblocked_clients:{}\r\n",
+                st.blocked_clients()
+            ));
             if let Some(persist) = cx.persist {
                 let config = persist.config();
                 info.push_str(&format!(
@@ -768,6 +1079,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 None => "none",
                 Some(ValueType::String) => "string",
                 Some(ValueType::Hash) => "hash",
+                Some(ValueType::List) => "list",
             };
             resp::simple(out, kind);
         }
@@ -827,6 +1139,132 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
             )
             .map_err(store_err)?;
             resp::simple(out, "OK");
+        }
+        b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" => {
+            arity(a, a.len() >= 3)?;
+            let side = if name == b"LPUSH" || name == b"LPUSHX" {
+                ListSide::Left
+            } else {
+                ListSide::Right
+            };
+            let only_existing = name == b"LPUSHX" || name == b"RPUSHX";
+            let len = st
+                .list_push(a[1].clone(), a[2..].to_vec(), side, only_existing, now)
+                .map_err(store_err)?
+                .unwrap_or(0);
+            resp::int(out, len as i64);
+        }
+        b"LPOP" | b"RPOP" => {
+            arity(a, a.len() == 2 || a.len() == 3)?;
+            let count = if a.len() == 3 { list_count(&a[2])? } else { 1 };
+            let side = if name == b"LPOP" {
+                ListSide::Left
+            } else {
+                ListSide::Right
+            };
+            match st.list_pop(&a[1], count, side, now).map_err(store_err)? {
+                None if a.len() == 3 => resp::null_array(out),
+                None => resp::null(out),
+                Some(values) if a.len() == 3 => {
+                    resp::array_len(out, values.len());
+                    for value in values {
+                        resp::bulk(out, &value);
+                    }
+                }
+                Some(values) => match values.first() {
+                    Some(value) => resp::bulk(out, value),
+                    None => resp::null(out),
+                },
+            }
+        }
+        b"LLEN" => {
+            arity(a, a.len() == 2)?;
+            resp::int(out, st.list_len(&a[1], now).map_err(store_err)? as i64);
+        }
+        b"LRANGE" => {
+            arity(a, a.len() == 4)?;
+            let values = st
+                .list_range(&a[1], int_arg(&a[2])?, int_arg(&a[3])?, now)
+                .map_err(store_err)?;
+            resp::array_len(out, values.len());
+            for value in values {
+                resp::bulk(out, &value);
+            }
+        }
+        b"LINDEX" => {
+            arity(a, a.len() == 3)?;
+            match st
+                .list_index(&a[1], int_arg(&a[2])?, now)
+                .map_err(store_err)?
+            {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        b"LSET" => {
+            arity(a, a.len() == 4)?;
+            st.list_set(&a[1], int_arg(&a[2])?, a[3].clone(), now)
+                .map_err(store_err)?;
+            resp::simple(out, "OK");
+        }
+        b"LTRIM" => {
+            arity(a, a.len() == 4)?;
+            st.list_trim(&a[1], int_arg(&a[2])?, int_arg(&a[3])?, now)
+                .map_err(store_err)?;
+            resp::simple(out, "OK");
+        }
+        b"LREM" => {
+            arity(a, a.len() == 4)?;
+            resp::int(
+                out,
+                st.list_rem(&a[1], int_arg(&a[2])?, &a[3], now)
+                    .map_err(store_err)? as i64,
+            );
+        }
+        b"LMOVE" | b"BLMOVE" => {
+            arity(a, a.len() == if name == b"LMOVE" { 5 } else { 6 })?;
+            if name == b"BLMOVE" {
+                validate_block_timeout(&a[5])?;
+            }
+            match st
+                .list_move(
+                    a[1].clone(),
+                    a[2].clone(),
+                    list_side(&a[3])?,
+                    list_side(&a[4])?,
+                    now,
+                )
+                .map_err(store_err)?
+            {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        b"BLPOP" | b"BRPOP" => {
+            arity(a, a.len() >= 3)?;
+            validate_block_timeout(&a[a.len() - 1])?;
+            let side = if name == b"BLPOP" {
+                ListSide::Left
+            } else {
+                ListSide::Right
+            };
+            let mut found = None;
+            for key in &a[1..a.len() - 1] {
+                if let Some(values) = st.list_pop(key, 1, side, now).map_err(store_err)? {
+                    if let Some(value) = values.into_iter().next() {
+                        found = Some((key, value));
+                        break;
+                    }
+                }
+            }
+            match found {
+                Some((key, value)) => {
+                    resp::array_len(out, 2);
+                    resp::bulk(out, key);
+                    resp::bulk(out, &value);
+                }
+                None => resp::null_array(out),
+            }
         }
         b"HSET" => {
             arity(a, a.len() >= 4 && a.len() % 2 == 0)?;
@@ -986,6 +1424,10 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 st.len(),
                 st.expired_total()
             );
+            s.push_str(&format!(
+                "# Clients\r\nblocked_clients:{}\r\n",
+                st.blocked_clients()
+            ));
             if let Some(p) = cx.persist {
                 let c = p.config();
                 s.push_str(&format!(

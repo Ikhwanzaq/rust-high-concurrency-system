@@ -31,6 +31,9 @@ Logging: `RUST_LOG=debug` (default `info`).
 |---|---|---|
 | `kv_connections_rejected_total` | rate > 0 | Hitting `--max-clients`: raise it or find the leaking client |
 | `kv_connections_active` | near max-clients | Same, earlier warning |
+| `kv_blocked_clients` | sustained unexpected growth | Connections waiting on `BLPOP`, `BRPOP`, or `BLMOVE`; check producers, key names, and timeout behavior |
+| `rate(kv_blocked_timeouts_total[5m])` | unexpectedly high | Blocking timeouts are frequent; check producer health and list-key routing |
+| `rate(kv_blocked_served_total[5m])` | — | Number of blocked clients served by list writes |
 | `kv_protocol_errors_total` | rate spike | Non-RESP traffic or oversized frames; check client versions |
 | `kv_command_errors_total` / `kv_commands_total` | ratio > 1% | Clients sending wrong types/arity |
 | `(kv_maxmemory_bytes > 0) and (kv_used_memory_bytes / kv_maxmemory_bytes > 0.9)` | sustained > 5 min | A leader is near its per-shard limits; increase memory or reduce key/value sizes. Replicas intentionally ignore local maxmemory and may exceed it. |
@@ -57,8 +60,15 @@ Logging: `RUST_LOG=debug` (default `info`).
   one eviction victim; field storage is included in the shard budget. String and hash commands
   against the wrong value type return `WRONGTYPE`. `HGETALL` is O(n) and holds the shard lock
   while it copies the fields, so use it with care for very large hashes.
-- **Snapshot compatibility**: new snapshots use `KVDSNAP2` type tags for strings and hashes.
-  Recovery still accepts `KVDSNAP1` snapshots as string-only data.
+- **Lists**: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`,
+  `LSET`, `LTRIM`, `LREM`, and `LMOVE` operate on one list key (two for `LMOVE`). Blocking
+  `BLPOP`, `BRPOP`, and `BLMOVE` timeouts are seconds; zero waits forever. Watch
+  `kv_blocked_clients` and `INFO blocked_clients` when diagnosing consumers that are waiting longer
+  than expected.
+- **Snapshot compatibility**: `KVDSNAP3` includes the source shard count and per-shard AOF
+  watermarks along with string, hash, and list tags. Recovery still accepts `KVDSNAP1` and
+  `KVDSNAP2`, assigning them zero watermarks. Full replication resync remains RESP-based and
+  carries `SYNCSHARD` markers so streamed effects can be filtered per key.
 - **Transactions**: `MULTI`/`EXEC` makes the queued commands atomic to readers and commits their
   effects as one AOF/replication record. Queue-time errors dirty the transaction; runtime errors
   are returned per command and do not roll back successful effects. `WATCH` aborts `EXEC` with a

@@ -644,6 +644,9 @@ async fn metrics_endpoint() {
         "kv_used_memory_bytes ",
         "kv_maxmemory_bytes 0",
         "kv_evicted_keys_total 0",
+        "kv_blocked_clients 0",
+        "kv_blocked_served_total 0",
+        "kv_blocked_timeouts_total 0",
     ] {
         assert!(body.contains(m), "missing {m} in\n{body}");
     }
@@ -696,5 +699,451 @@ async fn noeviction_oom_keeps_tcp_connection_open() {
         Reply::Error("OOM command not allowed when used memory > 'maxmemory'.".into())
     );
     assert_eq!(cl.cmd(&["PING"]).await, Reply::Simple("PONG".into()));
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn blocking_list_fifo_surplus_multikey_and_timeout_cleanup() {
+    let srv = start(cfg()).await;
+    let mut waiters = Vec::new();
+    for index in 0..3 {
+        let addr = srv.addr;
+        waiters.push(tokio::spawn(async move {
+            let mut client = Client::connect(addr).await;
+            client.send(&[c(&["BLPOP", "fifo", "3"])]).await;
+            client.read().await.unwrap()
+        }));
+        eventually("FIFO waiter registration", || {
+            srv.shared.store.blocked_clients() == index + 1
+        })
+        .await;
+    }
+
+    let mut writer = Client::connect(srv.addr).await;
+    let Reply::Bulk(Some(info)) = writer.cmd(&["INFO"]).await else {
+        panic!("INFO did not return a bulk reply");
+    };
+    assert!(
+        String::from_utf8_lossy(&info).contains("blocked_clients:3\r\n"),
+        "INFO omitted blocked client count"
+    );
+    assert_eq!(
+        writer
+            .cmd(&["RPUSH", "fifo", "a", "b", "c", "d", "e"])
+            .await,
+        Reply::Int(5)
+    );
+    for (waiter, value) in waiters.into_iter().zip(["a", "b", "c"]) {
+        assert_eq!(
+            waiter.await.unwrap(),
+            Reply::Array(Some(vec![Reply::bulk("fifo"), Reply::bulk(value)]))
+        );
+    }
+    assert_eq!(writer.cmd(&["LLEN", "fifo"]).await, Reply::Int(2));
+
+    let multi_key = tokio::spawn({
+        let addr = srv.addr;
+        async move {
+            let mut client = Client::connect(addr).await;
+            client.cmd(&["BLPOP", "first", "second", "1"]).await
+        }
+    });
+    eventually("multi-key waiter registration", || {
+        srv.shared.store.blocked_clients() == 1
+    })
+    .await;
+    assert_eq!(
+        writer.cmd(&["RPUSH", "second", "value"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        multi_key.await.unwrap(),
+        Reply::Array(Some(vec![Reply::bulk("second"), Reply::bulk("value")]))
+    );
+
+    let exec_waiter = tokio::spawn({
+        let addr = srv.addr;
+        async move {
+            let mut client = Client::connect(addr).await;
+            client.cmd(&["BLPOP", "exec-ready", "1"]).await
+        }
+    });
+    eventually("EXEC waiter registration", || {
+        srv.shared.store.blocked_clients() == 1
+    })
+    .await;
+    writer
+        .send(&[
+            c(&["MULTI"]),
+            c(&["RPUSH", "exec-ready", "from-exec"]),
+            c(&["EXEC"]),
+        ])
+        .await;
+    assert_eq!(writer.read().await, Some(Reply::ok()));
+    assert_eq!(writer.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(
+        writer.read().await,
+        Some(Reply::Array(Some(vec![Reply::Int(1)])))
+    );
+    assert_eq!(
+        exec_waiter.await.unwrap(),
+        Reply::Array(Some(vec![
+            Reply::bulk("exec-ready"),
+            Reply::bulk("from-exec")
+        ]))
+    );
+
+    let move_waiter = tokio::spawn({
+        let addr = srv.addr;
+        async move {
+            let mut client = Client::connect(addr).await;
+            client.cmd(&["BLPOP", "move-ready", "1"]).await
+        }
+    });
+    eventually("LMOVE destination waiter registration", || {
+        srv.shared.store.blocked_clients() == 1
+    })
+    .await;
+    assert_eq!(
+        writer.cmd(&["RPUSH", "move-source", "job"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        writer
+            .cmd(&["LMOVE", "move-source", "move-ready", "RIGHT", "LEFT"])
+            .await,
+        Reply::bulk("job")
+    );
+    assert_eq!(
+        move_waiter.await.unwrap(),
+        Reply::Array(Some(vec![Reply::bulk("move-ready"), Reply::bulk("job")]))
+    );
+
+    let timeouts_before = srv.shared.store.blocked_timeouts_total();
+    assert_eq!(
+        writer.cmd(&["BLPOP", "empty", "0.01"]).await,
+        Reply::Array(None)
+    );
+    eventually("blocked timeout cleanup", || {
+        srv.shared.store.blocked_clients() == 0
+    })
+    .await;
+    assert_eq!(
+        srv.shared.store.blocked_timeouts_total(),
+        timeouts_before + 1
+    );
+    assert_eq!(srv.shared.store.blocked_served_total(), 6);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn blocking_move_across_shards_preserves_queue_order_and_values() {
+    const WAITERS: usize = 8;
+    let srv = start(Config { shards: 4, ..cfg() }).await;
+    let src = "reliable-source".to_string();
+    let dst = (0..100)
+        .map(|i| format!("reliable-destination-{i}"))
+        .find(|key| {
+            srv.shared.store.shard_of(key.as_bytes()) != srv.shared.store.shard_of(src.as_bytes())
+        })
+        .unwrap();
+
+    let mut waiters = tokio::task::JoinSet::new();
+    for id in 0..WAITERS {
+        let addr = srv.addr;
+        let src = src.clone();
+        let dst = dst.clone();
+        waiters.spawn(async move {
+            let mut client = Client::connect(addr).await;
+            let value = match client
+                .cmd(&["BLMOVE", &src, &dst, "LEFT", "RIGHT", "0"])
+                .await
+            {
+                Reply::Bulk(Some(value)) => String::from_utf8(value.to_vec()).unwrap(),
+                reply => panic!("BLMOVE returned unexpected reply: {reply:?}"),
+            };
+            (id, value)
+        });
+        eventually("ordered BLMOVE waiter registration", || {
+            srv.shared.store.blocked_clients() == id as u64 + 1
+        })
+        .await;
+    }
+
+    let values: Vec<_> = (0..WAITERS).map(|i| format!("job-{i}")).collect();
+    let mut push = vec!["RPUSH".to_string(), src.clone()];
+    push.extend(values.clone());
+    let push: Vec<_> = push.iter().map(String::as_str).collect();
+    let mut writer = Client::connect(srv.addr).await;
+    assert_eq!(writer.cmd(&push).await, Reply::Int(WAITERS as i64));
+
+    let mut moved = Vec::with_capacity(WAITERS);
+    while let Some(result) = waiters.join_next().await {
+        moved.push(result.unwrap());
+    }
+    moved.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!(
+        moved
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>(),
+        values
+    );
+    assert_eq!(writer.cmd(&["LLEN", &src]).await, Reply::Int(0));
+    assert_eq!(
+        writer.cmd(&["LRANGE", &dst, "0", "-1"]).await,
+        Reply::Array(Some(
+            values.iter().map(|v| Reply::bulk(v.as_str())).collect()
+        ))
+    );
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn blocking_list_shutdown_wakes_connection() {
+    let srv = start(cfg()).await;
+    let blocked = tokio::spawn({
+        let addr = srv.addr;
+        async move {
+            let mut client = Client::connect(addr).await;
+            client.send(&[c(&["BLPOP", "shutdown", "0"])]).await;
+            client.read().await
+        }
+    });
+    eventually("shutdown waiter registration", || {
+        srv.shared.store.blocked_clients() == 1
+    })
+    .await;
+    srv.stop().await;
+    assert_eq!(blocked.await.unwrap(), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn blocking_list_conservation_32_producers_32_consumers() {
+    const CLIENTS: usize = 32;
+    const ITEMS_PER_CLIENT: usize = 32;
+    let srv = start(Config { shards: 4, ..cfg() }).await;
+    let mut consumers = tokio::task::JoinSet::new();
+    for consumer in 0..CLIENTS {
+        let addr = srv.addr;
+        consumers.spawn(async move {
+            let mut client = Client::connect(addr).await;
+            let mut values = Vec::with_capacity(ITEMS_PER_CLIENT);
+            let mut attempt = 0u64;
+            while values.len() < ITEMS_PER_CLIENT {
+                let mixed = (consumer as u64 + 1)
+                    .wrapping_mul(0x9e37_79b9)
+                    .wrapping_add(attempt.wrapping_mul(0x85eb_ca6b));
+                let timeout = format!("0.00{}", 1 + mixed % 5);
+                attempt += 1;
+                match client
+                    .cmd(&["BLPOP", "k0", "k1", "k2", "k3", &timeout])
+                    .await
+                {
+                    Reply::Array(None) => {}
+                    Reply::Array(Some(mut pair)) if pair.len() == 2 => {
+                        let Some(Reply::Bulk(Some(value))) = pair.pop() else {
+                            panic!("BLPOP returned invalid value: {pair:?}");
+                        };
+                        values.push(String::from_utf8(value.to_vec()).unwrap());
+                    }
+                    reply => panic!("BLPOP returned unexpected reply: {reply:?}"),
+                }
+            }
+            values
+        });
+    }
+    eventually("all conservation consumers blocked", || {
+        srv.shared.store.blocked_clients() == CLIENTS as u64
+    })
+    .await;
+
+    let mut producers = tokio::task::JoinSet::new();
+    for producer in 0..CLIENTS {
+        let addr = srv.addr;
+        producers.spawn(async move {
+            let mut client = Client::connect(addr).await;
+            for item in 0..ITEMS_PER_CLIENT {
+                let key = format!("k{}", (producer + item) % 4);
+                let value = format!("v{producer}-{item}");
+                assert!(matches!(
+                    client.cmd(&["RPUSH", &key, &value]).await,
+                    Reply::Int(_)
+                ));
+            }
+        });
+    }
+    while let Some(result) = producers.join_next().await {
+        result.unwrap();
+    }
+
+    let mut consumed = HashSet::with_capacity(CLIENTS * ITEMS_PER_CLIENT);
+    while let Some(result) = consumers.join_next().await {
+        for value in result.unwrap() {
+            assert!(consumed.insert(value), "value consumed more than once");
+        }
+    }
+    let expected: HashSet<_> = (0..CLIENTS)
+        .flat_map(|producer| (0..ITEMS_PER_CLIENT).map(move |item| format!("v{producer}-{item}")))
+        .collect();
+    assert_eq!(consumed, expected);
+    assert_eq!(consumed.len(), 1_024);
+
+    let mut client = Client::connect(srv.addr).await;
+    for key in ["k0", "k1", "k2", "k3"] {
+        assert_eq!(client.cmd(&["LLEN", key]).await, Reply::Int(0));
+    }
+    assert_eq!(srv.shared.store.blocked_clients(), 0);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_commands_and_blocking_multi_semantics() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    assert_eq!(
+        client.cmd(&["TYPE", "missing"]).await,
+        Reply::Simple("none".into())
+    );
+    assert_eq!(
+        client.cmd(&["LPUSH", "list", "a", "b", "c"]).await,
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client.cmd(&["LRANGE", "list", "-2", "-1"]).await,
+        Reply::Array(Some(vec![Reply::bulk("b"), Reply::bulk("a")]))
+    );
+    assert_eq!(
+        client.cmd(&["LINDEX", "list", "-1"]).await,
+        Reply::bulk("a")
+    );
+    assert_eq!(client.cmd(&["LSET", "list", "-1", "z"]).await, Reply::ok());
+    assert_eq!(client.cmd(&["LREM", "list", "1", "b"]).await, Reply::Int(1));
+    assert_eq!(
+        client.cmd(&["LREM", "list", "-1", "c"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(client.cmd(&["LPUSHX", "missing", "x"]).await, Reply::Int(0));
+    assert_eq!(
+        client.cmd(&["RPOP", "list", "2"]).await,
+        Reply::Array(Some(vec![Reply::bulk("z")]))
+    );
+    assert_eq!(
+        client.cmd(&["LPOP", "missing", "1"]).await,
+        Reply::Array(None)
+    );
+    assert_eq!(
+        client.cmd(&["LSET", "missing", "0", "x"]).await,
+        Reply::Error("ERR no such key".into())
+    );
+    assert_eq!(client.cmd(&["RPUSH", "list", "value"]).await, Reply::Int(1));
+    assert_eq!(
+        client.cmd(&["LSET", "list", "1", "x"]).await,
+        Reply::Error("ERR index out of range".into())
+    );
+
+    assert_eq!(
+        client.cmd(&["RPUSH", "rotate", "a", "b", "c"]).await,
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client
+            .cmd(&["LMOVE", "rotate", "rotate", "LEFT", "RIGHT"])
+            .await,
+        Reply::bulk("a")
+    );
+    assert_eq!(
+        client.cmd(&["LRANGE", "rotate", "0", "-1"]).await,
+        Reply::Array(Some(vec![
+            Reply::bulk("b"),
+            Reply::bulk("c"),
+            Reply::bulk("a")
+        ]))
+    );
+
+    assert_eq!(client.cmd(&["SET", "string", "v"]).await, Reply::ok());
+    assert!(matches!(
+        client.cmd(&["LLEN", "string"]).await,
+        Reply::Error(message) if message.starts_with("WRONGTYPE")
+    ));
+
+    client
+        .send(&[c(&["MULTI"]), c(&["BLPOP", "empty", "0"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(
+        client.read().await,
+        Some(Reply::Array(Some(vec![Reply::Array(None)])))
+    );
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_command_edges_and_blocking_moves() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    assert_eq!(client.cmd(&["RPUSHX", "missing", "x"]).await, Reply::Int(0));
+    assert_eq!(
+        client.cmd(&["RPUSH", "trim", "a", "b", "c"]).await,
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client.cmd(&["TYPE", "trim"]).await,
+        Reply::Simple("list".into())
+    );
+    assert_eq!(
+        client.cmd(&["LPUSHX", "trim", "front"]).await,
+        Reply::Int(4)
+    );
+    assert_eq!(
+        client.cmd(&["LTRIM", "trim", "-2", "-1"]).await,
+        Reply::ok()
+    );
+    assert_eq!(
+        client.cmd(&["LRANGE", "trim", "0", "-1"]).await,
+        Reply::Array(Some(vec![Reply::bulk("b"), Reply::bulk("c")]))
+    );
+    assert_eq!(client.cmd(&["LTRIM", "trim", "2", "1"]).await, Reply::ok());
+    assert_eq!(client.cmd(&["LLEN", "trim"]).await, Reply::Int(0));
+
+    assert_eq!(
+        client.cmd(&["RPUSH", "right", "a", "b"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["BRPOP", "right", "1"]).await,
+        Reply::Array(Some(vec![Reply::bulk("right"), Reply::bulk("b")]))
+    );
+    assert_eq!(client.cmd(&["LPOP", "right"]).await, Reply::bulk("a"));
+    assert_eq!(
+        client
+            .cmd(&["BLMOVE", "empty", "destination", "LEFT", "RIGHT", "0.01"])
+            .await,
+        Reply::Bulk(None)
+    );
+    assert_eq!(client.cmd(&["RPUSH", "source", "job"]).await, Reply::Int(1));
+    assert_eq!(
+        client
+            .cmd(&["BLMOVE", "source", "destination", "LEFT", "RIGHT", "0",])
+            .await,
+        Reply::bulk("job")
+    );
+    assert_eq!(
+        client.cmd(&["LRANGE", "destination", "0", "-1"]).await,
+        Reply::Array(Some(vec![Reply::bulk("job")]))
+    );
+    assert_eq!(
+        client.cmd(&["LPUSH", "destination", "wrongtype"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["LSET", "destination", "0", "x"]).await,
+        Reply::ok()
+    );
+    assert_eq!(
+        client.cmd(&["RPUSHX", "destination", "tail"]).await,
+        Reply::Int(3)
+    );
     srv.stop().await;
 }
