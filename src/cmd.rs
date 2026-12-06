@@ -1898,7 +1898,7 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
     }
     match name {
         b"SUBSCRIBE" | b"PSUBSCRIBE" => return arity(a, a.len() >= 2),
-        b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" => return arity(a, a.len() >= 1),
+        b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" => return arity(a, !a.is_empty()),
         b"PUBLISH" => return arity(a, a.len() == 3),
         b"PUBSUB" => return arity(a, a.len() >= 2),
         _ => {}
@@ -5436,7 +5436,7 @@ mod tests {
         .unwrap();
         execute(
             &[Bytes::from_static(b"EXEC")],
-            &cx,
+            &mut cx,
             &mut out,
             &mut tally,
             &mut state,
@@ -5474,7 +5474,7 @@ mod tests {
         .unwrap();
         execute(
             &[Bytes::from_static(b"EXEC")],
-            &cx,
+            &mut cx,
             &mut out,
             &mut tally,
             &mut state,

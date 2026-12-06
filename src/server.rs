@@ -423,7 +423,6 @@ async fn connection(
         }
         m.commands_total.fetch_add(tally.commands, Relaxed);
         m.command_errors_total.fetch_add(tally.errors, Relaxed);
-        drop(cx);
 
         // Nothing above yields, so the mark is this batch's last record.
         if let Some(mark) = journal::take_mark() {
@@ -581,7 +580,6 @@ async fn subscribed_connection(
                 }
             }
         }
-        drop(cx);
         m.commands_total.fetch_add(tally.commands, Relaxed);
         m.command_errors_total.fetch_add(tally.errors, Relaxed);
         if let Some(mark) = journal::take_mark() {
