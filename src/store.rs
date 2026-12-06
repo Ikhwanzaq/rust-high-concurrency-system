@@ -60,6 +60,8 @@ impl fmt::Display for Eviction {
 
 const ENTRY_OVERHEAD: usize = 64;
 const EVICTION_SAMPLES: usize = 5;
+const EVICTION_POOL: usize = 16;
+const EVICTION_SAMPLE_ROUNDS: usize = 2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Cond {
@@ -105,6 +107,7 @@ struct Shard {
     deadlines: BinaryHeap<Reverse<(Instant, Bytes)>>,
     used: usize,
     rng: u64,
+    eviction_pool: Vec<(Bytes, Instant)>,
 }
 
 impl Shard {
@@ -115,6 +118,7 @@ impl Shard {
             deadlines: BinaryHeap::new(),
             used: 0,
             rng: if rng == 0 { 0x9e37_79b9_7f4a_7c15 } else { rng },
+            eviction_pool: Vec::new(),
         }
     }
 
@@ -143,6 +147,7 @@ impl Shard {
                 .expect("key vector and map stay in sync")
                 .slot = slot as u32;
         }
+        self.eviction_pool.retain(|(candidate, _)| candidate != key);
         Some(entry)
     }
 
@@ -178,18 +183,59 @@ impl Shard {
         self.keys.clear();
         self.deadlines.clear();
         self.used = 0;
+        self.eviction_pool.clear();
+    }
+
+    fn eligible_access(
+        &self,
+        key: &Bytes,
+        protected: &[Bytes],
+        victims: &[Bytes],
+        policy: Eviction,
+    ) -> Option<Instant> {
+        if protected.iter().any(|protected| protected == key)
+            || victims.iter().any(|victim| victim == key)
+        {
+            return None;
+        }
+        let entry = self.map.get(key)?;
+        if policy == Eviction::VolatileLru && entry.exp.is_none() {
+            return None;
+        }
+        Some(entry.last_access)
+    }
+
+    fn oldest_eligible(
+        &self,
+        protected: &[Bytes],
+        victims: &[Bytes],
+        policy: Eviction,
+    ) -> Option<(Bytes, Instant)> {
+        let mut oldest = None;
+        for key in &self.keys {
+            let Some(last_access) = self.eligible_access(key, protected, victims, policy) else {
+                continue;
+            };
+            if policy == Eviction::AllKeysRandom {
+                return Some((key.clone(), last_access));
+            }
+            if oldest
+                .as_ref()
+                .map_or(true, |(_, access)| last_access < *access)
+            {
+                oldest = Some((key.clone(), last_access));
+            }
+        }
+        oldest
     }
 
     fn eviction_plan(
         &mut self,
         target_used: usize,
         protected: &[Bytes],
-        budget: Option<usize>,
+        budget: usize,
         policy: Eviction,
     ) -> Option<Vec<Bytes>> {
-        let Some(budget) = budget else {
-            return Some(Vec::new());
-        };
         if target_used <= budget {
             return Some(Vec::new());
         }
@@ -199,38 +245,79 @@ impl Shard {
 
         let mut victims = Vec::new();
         let mut freed = 0usize;
-        while target_used.saturating_sub(freed) > budget {
-            let mut candidates = Vec::with_capacity(EVICTION_SAMPLES);
-            for _ in 0..(EVICTION_SAMPLES * 4) {
-                if candidates.len() == EVICTION_SAMPLES || self.keys.is_empty() {
-                    break;
-                }
-                let index = self.next_random() as usize % self.keys.len();
-                let key = self.keys[index].clone();
-                if protected.iter().any(|p| p == &key)
-                    || victims.iter().any(|p| p == &key)
-                    || candidates.iter().any(|p| p == &key)
-                {
-                    continue;
-                }
-                let Some(entry) = self.map.get(&key) else {
-                    continue;
-                };
-                if policy == Eviction::VolatileLru && entry.exp.is_none() {
-                    continue;
-                }
-                candidates.push(key);
+        'evict: while target_used.saturating_sub(freed) > budget {
+            if policy != Eviction::AllKeysRandom {
+                let mut pool = std::mem::take(&mut self.eviction_pool);
+                pool.retain(|(key, last_access)| {
+                    self.eligible_access(key, protected, &victims, policy) == Some(*last_access)
+                });
+                self.eviction_pool = pool;
             }
-            if candidates.is_empty() {
-                return None;
-            }
-            let victim = if policy == Eviction::AllKeysRandom {
-                candidates.remove(0)
+            let sample_rounds = if policy == Eviction::AllKeysRandom {
+                1
             } else {
-                candidates
-                    .into_iter()
-                    .min_by_key(|key| self.map.get(key).expect("sampled key").last_access)
-                    .expect("at least one candidate")
+                EVICTION_SAMPLE_ROUNDS
+            };
+            for _ in 0..sample_rounds {
+                let mut candidates = Vec::with_capacity(EVICTION_SAMPLES);
+                for _ in 0..(EVICTION_SAMPLES * 4) {
+                    if candidates.len() == EVICTION_SAMPLES || self.keys.is_empty() {
+                        break;
+                    }
+                    let index = self.next_random() as usize % self.keys.len();
+                    let key = self.keys[index].clone();
+                    let Some(last_access) = self.eligible_access(&key, protected, &victims, policy)
+                    else {
+                        continue;
+                    };
+                    if policy != Eviction::AllKeysRandom
+                        && self.eviction_pool.iter().any(|(pooled, _)| pooled == &key)
+                    {
+                        continue;
+                    }
+                    if candidates.iter().any(|(sampled, _)| sampled == &key) {
+                        continue;
+                    }
+                    candidates.push((key, last_access));
+                }
+
+                if policy == Eviction::AllKeysRandom {
+                    let victim = candidates
+                        .into_iter()
+                        .next()
+                        .or_else(|| {
+                            (self.keys.len() > protected.len() + victims.len())
+                                .then(|| self.oldest_eligible(protected, &victims, policy))
+                                .flatten()
+                        })?
+                        .0;
+                    let entry = self.map.get(&victim).expect("sampled key");
+                    freed += Self::entry_size(&victim, &entry.val);
+                    victims.push(victim);
+                    continue 'evict;
+                }
+                for candidate in candidates {
+                    if !self
+                        .eviction_pool
+                        .iter()
+                        .any(|(key, _)| key == &candidate.0)
+                    {
+                        self.eviction_pool.push(candidate);
+                    }
+                }
+                self.eviction_pool
+                    .sort_by_key(|(_, last_access)| *last_access);
+                self.eviction_pool.truncate(EVICTION_POOL);
+            }
+
+            let victim = if self.eviction_pool.is_empty() {
+                if self.keys.len() > protected.len() + victims.len() {
+                    self.oldest_eligible(protected, &victims, policy)?.0
+                } else {
+                    return None;
+                }
+            } else {
+                self.eviction_pool.remove(0).0
             };
             let entry = self.map.get(&victim).expect("sampled key");
             freed += Self::entry_size(&victim, &entry.val);
@@ -382,7 +469,7 @@ impl Store {
         let mut s = self.lock(&key);
         let old = s.live(&key, now, &self.expired).map(|e| {
             e.last_access = now;
-            (e.val.clone(), e.exp, Shard::entry_size(&key, &e.val))
+            (e.val.clone(), e.exp)
         });
         let ok = match opts.cond {
             Cond::Always => true,
@@ -391,29 +478,33 @@ impl Store {
         };
         if ok {
             let exp = match (opts.keep_ttl, &old) {
-                (true, Some((_, exp, _))) => *exp,
+                (true, Some((_, exp))) => *exp,
                 (true, None) => None,
                 (false, _) => opts.expires_at,
             };
-            let old_size = old.as_ref().map_or(0, |(_, _, size)| *size);
-            let target_used = s
-                .used
-                .checked_sub(old_size)
-                .and_then(|used| used.checked_add(Shard::entry_size(&key, &val)))
-                .ok_or(StoreError::Oom)?;
-            let protected = [key.clone()];
-            let victims = s
-                .eviction_plan(target_used, &protected, self.budget, self.eviction)
-                .ok_or(StoreError::Oom)?;
-            for victim in &victims {
-                s.remove(victim);
-            }
-            if !victims.is_empty() {
-                self.evicted.fetch_add(victims.len() as u64, Relaxed);
+            if let Some(budget) = self.budget {
+                let old_size = old
+                    .as_ref()
+                    .map_or(0, |(old_val, _)| Shard::entry_size(&key, old_val));
+                let target_used = s
+                    .used
+                    .checked_sub(old_size)
+                    .and_then(|used| used.checked_add(Shard::entry_size(&key, &val)))
+                    .ok_or(StoreError::Oom)?;
+                let protected = [key.clone()];
+                let victims = s
+                    .eviction_plan(target_used, &protected, budget, self.eviction)
+                    .ok_or(StoreError::Oom)?;
+                for victim in &victims {
+                    s.remove(victim);
+                }
+                if !victims.is_empty() {
+                    self.evicted.fetch_add(victims.len() as u64, Relaxed);
+                }
             }
             s.insert(key, val, exp, now);
         }
-        Ok((ok, old.map(|(v, _, _)| v)))
+        Ok((ok, old.map(|(v, _)| v)))
     }
 
     /// `INCRBY`. Keeps any existing TTL, like Redis.
@@ -428,21 +519,23 @@ impl Store {
         };
         let next = cur.checked_add(delta).ok_or(StoreError::Overflow)?;
         let val = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
-        let old_size = s.map.get(key).map_or(0, |e| Shard::entry_size(key, &e.val));
-        let target_used = s
-            .used
-            .checked_sub(old_size)
-            .and_then(|used| used.checked_add(Shard::entry_size(key, &val)))
-            .ok_or(StoreError::Oom)?;
-        let protected = [Bytes::copy_from_slice(key)];
-        let victims = s
-            .eviction_plan(target_used, &protected, self.budget, self.eviction)
-            .ok_or(StoreError::Oom)?;
-        for victim in &victims {
-            s.remove(victim);
-        }
-        if !victims.is_empty() {
-            self.evicted.fetch_add(victims.len() as u64, Relaxed);
+        if let Some(budget) = self.budget {
+            let old_size = s.map.get(key).map_or(0, |e| Shard::entry_size(key, &e.val));
+            let target_used = s
+                .used
+                .checked_sub(old_size)
+                .and_then(|used| used.checked_add(Shard::entry_size(key, &val)))
+                .ok_or(StoreError::Oom)?;
+            let protected = [Bytes::copy_from_slice(key)];
+            let victims = s
+                .eviction_plan(target_used, &protected, budget, self.eviction)
+                .ok_or(StoreError::Oom)?;
+            for victim in &victims {
+                s.remove(victim);
+            }
+            if !victims.is_empty() {
+                self.evicted.fetch_add(victims.len() as u64, Relaxed);
+            }
         }
         match s.map.get(key) {
             Some(_) => s.replace_value(key, val, now),
@@ -496,6 +589,16 @@ impl Store {
     pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>, now: Instant) -> Result<(), StoreError> {
         let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| &k[..]).collect();
         let mut m = self.lock_many(&keys);
+        drop(keys);
+        let Some(budget) = self.budget else {
+            for (i, (key, val)) in pairs.into_iter().enumerate() {
+                let shard = m.shard(i);
+                shard.live(&key, now, &self.expired);
+                shard.insert(key, val, None, now);
+            }
+            return Ok(());
+        };
+
         let mut by_shard: HashMap<usize, Vec<(Bytes, Bytes)>> = HashMap::new();
         for (i, (key, val)) in pairs.into_iter().enumerate() {
             let entries = by_shard.entry(m.idx[i]).or_default();
@@ -527,7 +630,7 @@ impl Store {
                     .ok_or(StoreError::Oom)?;
             }
             let victims = shard
-                .eviction_plan(target_used, &protected, self.budget, self.eviction)
+                .eviction_plan(target_used, &protected, budget, self.eviction)
                 .ok_or(StoreError::Oom)?;
             plans.insert(*shard_id, victims);
         }
@@ -987,17 +1090,20 @@ mod tests {
         for _ in 0..5 {
             for i in 0..500 {
                 let key = format!("k{i:04}");
-                st.get(key.as_bytes(), base + Duration::from_secs(10 + access));
+                st.get(
+                    key.as_bytes(),
+                    base + Duration::from_secs(10) + Duration::from_millis(access),
+                );
                 access += 1;
             }
         }
-        for i in 0..1000 {
+        for i in 0..500 {
             let key = b(&format!("n{i:04}"));
             st.set(
                 key,
                 b("v"),
                 SetOpts::default(),
-                base + Duration::from_millis(i),
+                base + Duration::from_secs(20) + Duration::from_millis(i),
             )
             .unwrap();
         }
@@ -1023,6 +1129,44 @@ mod tests {
             "cold LRU survivors: {cold_survivors}/500 ({:.1}%)",
             cold_survivors as f64 / 5.0
         );
+        st.check_invariants();
+    }
+
+    #[test]
+    fn sampled_lru_falls_back_when_draws_miss_the_only_eligible_key() {
+        let now = Instant::now();
+        let mut shard = Shard::new(6);
+        for i in 0..10 {
+            shard.insert(b(&format!("k{i:02}")), b("v"), None, now);
+        }
+        let protected: Vec<Bytes> = (0..9).map(|i| b(&format!("k{i:02}"))).collect();
+        let budget = shard.used;
+        let victims = shard
+            .eviction_plan(budget + 1, &protected, budget, Eviction::AllKeysLru)
+            .unwrap();
+        assert_eq!(victims, vec![b("k09")]);
+    }
+
+    #[test]
+    fn allkeys_lru_allows_a_large_write_that_needs_nine_evictions() {
+        let small_size = Shard::entry_size(b"k000", b"v");
+        let budget = 10 * small_size;
+        let st = Store::with_limits(1, budget, Eviction::AllKeysLru);
+        let now = Instant::now();
+        for i in 0..10 {
+            st.set(b(&format!("k{i:03}")), b("v"), SetOpts::default(), now)
+                .unwrap();
+        }
+
+        let large_key = b("large");
+        let large_value_len = 9 * small_size - large_key.len() - ENTRY_OVERHEAD;
+        let large_value = Bytes::from(vec![b'x'; large_value_len]);
+        assert_eq!(Shard::entry_size(&large_key, &large_value), 9 * small_size);
+        st.set(large_key.clone(), large_value, SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(st.used_memory(), budget);
+        assert_eq!(st.len(), 2);
+        assert_eq!(st.evicted_total(), 9);
         st.check_invariants();
     }
 

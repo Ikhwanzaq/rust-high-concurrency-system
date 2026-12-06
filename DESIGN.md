@@ -65,11 +65,15 @@ Accounting sums key bytes, value bytes and a fixed 64-byte entry allowance; this
 logical budget, not a measure of allocator-resident memory. Each shard maintains an O(1) random
 key index, exact accounting, and its own sampled RNG state.
 
-When a write exceeds its shard budget, `allkeys-lru` samples five entries and evicts the least
-recently accessed sample; `volatile-lru` samples only entries with an expiry, and
-`allkeys-random` evicts the first sample. GET, MGET, INCR and SET update recency. With
-`noeviction`, or when a policy cannot find enough eligible victims, a memory-requiring write
-returns OOM. Reads, deletion, expiry operations and FLUSHALL remain available.
+When a write exceeds its shard budget, `allkeys-lru` and `volatile-lru` merge two rounds of five
+random candidates into a per-shard pool of the 16 oldest `(key, last_access)` entries, then evict
+the oldest still-valid candidate. The pool drops missing, protected, already-selected, recently
+accessed, and (for `volatile-lru`) non-expiring entries; FLUSHALL clears it. `allkeys-random`
+evicts the first of five sampled keys. If sampling finds no candidate despite there being eligible
+keys, the shard scans for a victim rather than returning a spurious OOM. GET, MGET, INCR and SET
+update recency. With `noeviction`, or when a policy cannot find enough eligible victims, a
+memory-requiring write returns OOM. Reads, deletion, expiry operations and FLUSHALL remain
+available.
 
 MSET locks every involved shard in ascending order, plans each shard's capacity and victims, then
 applies the whole batch only if every shard can fit. This preserves atomic visibility and avoids

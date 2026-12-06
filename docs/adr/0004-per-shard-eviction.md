@@ -12,9 +12,13 @@ Eviction also needs an efficient way to choose candidates without scanning the f
 
 Split configured `maxmemory` evenly across shards and enforce each budget under its shard lock.
 Track each shard's logical key/value size and maintain a dense key vector with entry slots for
-constant-time random sampling. Use five-key sampled LRU for `allkeys-lru` and `volatile-lru`, and
-the first sampled key for `allkeys-random`. `noeviction` is the default. Multi-shard MSET holds
-all involved locks, preflights capacity and victims, then applies only if all shards can fit.
+constant-time random sampling. For `allkeys-lru` and `volatile-lru`, maintain a 16-entry
+per-shard pool of the oldest sampled `(key, last_access)` candidates. Two rounds of five samples
+refresh the pool before each victim selection; stale, protected, already-selected, or
+non-expiring volatile entries are discarded. `allkeys-random` chooses the first of five samples.
+If sampling finds no candidate while eligible keys remain, scan the shard to avoid a spurious
+OOM. `noeviction` is the default. Multi-shard MSET holds all involved locks, preflights capacity
+and victims, then applies only if all shards can fit.
 
 ## Consequences
 
@@ -23,6 +27,6 @@ all involved locks, preflights capacity and victims, then applies only if all sh
   shards balanced in expectation, but the budget is not a single global pool.
 - Accounted bytes are key length + value length + a fixed 64-byte entry allowance, not a precise
   allocator or process RSS measurement.
-- Sampled LRU approximates global LRU; an access-order list would cost more synchronization and
-  writes on every read.
+- The small sampled LRU pool improves candidate quality without maintaining a read-updated global
+  order; it remains an approximation of global LRU.
 - MSET remains atomic and can return OOM without applying any key from the batch.
