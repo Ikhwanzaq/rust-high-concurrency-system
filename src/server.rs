@@ -28,8 +28,9 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::cmd::{execute, Ctx, Outcome, Tally};
+use crate::cmd::{execute, Ctx, Outcome, SaveKind, Tally};
 use crate::metrics::Metrics;
+use crate::persist::{BeginError, Persistence};
 use crate::resp::{self, Limits};
 use crate::store::{Eviction, Store};
 
@@ -40,6 +41,9 @@ pub struct Config {
     pub shards: usize,
     pub maxmemory: usize,
     pub eviction: Eviction,
+    pub dir: Option<std::path::PathBuf>,
+    pub save_interval: Duration,
+    pub ignore_corrupt_dump: bool,
     pub max_clients: usize,
     pub limits: Limits,
     /// Unparsed input allowed per connection before it is closed.
@@ -64,6 +68,9 @@ impl Default for Config {
             shards: (cores * 16).next_power_of_two(),
             maxmemory: 0,
             eviction: Eviction::NoEviction,
+            dir: None,
+            save_interval: Duration::from_secs(60),
+            ignore_corrupt_dump: false,
             max_clients: 10_000,
             limits: Limits::default(),
             max_query_buffer: 64 << 20,
@@ -78,8 +85,9 @@ impl Default for Config {
 }
 
 pub struct Shared {
-    pub store: Store,
+    pub store: Arc<Store>,
     pub metrics: Metrics,
+    pub persistence: Arc<Persistence>,
 }
 
 pub struct Server {
@@ -96,9 +104,24 @@ impl Server {
             Some(a) => Some(TcpListener::bind(a).await?),
             None => None,
         };
+        let store = Arc::new(Store::with_limits(cfg.shards, cfg.maxmemory, cfg.eviction));
+        let persistence = Arc::new(match cfg.dir.clone() {
+            Some(dir) => {
+                Persistence::open(dir, &store, cfg.ignore_corrupt_dump).map_err(io::Error::other)?
+            }
+            None => Persistence::disabled(),
+        });
+        if cfg.maxmemory > 0 && store.used_memory() > cfg.maxmemory {
+            warn!(
+                used_memory = store.used_memory(),
+                maxmemory = cfg.maxmemory,
+                "loaded snapshot exceeds maxmemory"
+            );
+        }
         let shared = Arc::new(Shared {
-            store: Store::with_limits(cfg.shards, cfg.maxmemory, cfg.eviction),
+            store,
             metrics: Metrics::default(),
+            persistence,
         });
         Ok(Server {
             listener,
@@ -137,6 +160,13 @@ impl Server {
         let mut conns = JoinSet::new();
         let mut background = JoinSet::new();
         background.spawn(sweeper(shared.clone(), cfg.clone(), stop_rx.clone()));
+        if shared.persistence.enabled() && !cfg.save_interval.is_zero() {
+            background.spawn(periodic_saver(
+                shared.clone(),
+                cfg.save_interval,
+                stop_rx.clone(),
+            ));
+        }
         if let Some(l) = metrics_listener {
             background.spawn(serve_metrics(l, shared.clone(), stop_rx.clone()));
         }
@@ -187,6 +217,12 @@ impl Server {
             conns.shutdown().await;
         }
         while background.join_next().await.is_some() {}
+        if shared.persistence.enabled() {
+            if let Err(error) = shared.persistence.save_final(shared.store.clone()).await {
+                warn!(error = %error, "final snapshot failed");
+                return Err(io::Error::other(error));
+            }
+        }
         info!("shutdown complete");
         Ok(())
     }
@@ -226,6 +262,7 @@ async fn connection(
         let cx = Ctx {
             store: &sh.store,
             metrics: m,
+            persistence: &sh.persistence,
             now: Instant::now(),
         };
         let mut tally = Tally::default();
@@ -234,9 +271,15 @@ async fn connection(
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
                 Ok(Some(args)) => {
-                    if execute(&args, &cx, &mut wbuf, &mut tally) == Outcome::Close {
-                        close = true;
-                        break;
+                    match execute(&args, &cx, &mut wbuf, &mut tally) {
+                        Outcome::Close => {
+                            close = true;
+                            break;
+                        }
+                        Outcome::Persistence(kind) => {
+                            execute_save(kind, sh, &mut wbuf, &mut tally).await;
+                        }
+                        Outcome::Continue => {}
                     }
                     if wbuf.len() >= cfg.output_flush {
                         more = true;
@@ -364,7 +407,7 @@ async fn serve_metrics(listener: TcpListener, sh: Arc<Shared>, mut stop: watch::
             }
             let path = buf.split(|&b| b == b' ').nth(1).unwrap_or_default();
             let (status, body) = match path {
-                b"/metrics" => ("200 OK", sh.metrics.render(&sh.store)),
+                b"/metrics" => ("200 OK", sh.metrics.render(&sh.store, &sh.persistence)),
                 b"/healthz" => ("200 OK", "ok\n".to_string()),
                 _ => ("404 Not Found", "not found\n".to_string()),
             };
@@ -375,5 +418,72 @@ async fn serve_metrics(listener: TcpListener, sh: Arc<Shared>, mut stop: watch::
             let _ = sock.write_all(resp.as_bytes()).await;
             let _ = sock.shutdown().await;
         });
+    }
+}
+
+async fn execute_save(kind: SaveKind, shared: &Shared, out: &mut BytesMut, tally: &mut Tally) {
+    let handle = match kind {
+        SaveKind::Background => match shared.persistence.begin(shared.store.clone()) {
+            Ok(handle) => handle,
+            Err(BeginError::InProgress) => {
+                tally.errors += 1;
+                resp::error(out, "ERR Background save already in progress");
+                return;
+            }
+            Err(BeginError::Disabled) => {
+                tally.errors += 1;
+                resp::error(out, "ERR persistence disabled (start kvd with --dir)");
+                return;
+            }
+        },
+        SaveKind::Synchronous => loop {
+            if let Ok(handle) = shared.persistence.begin(shared.store.clone()) {
+                break handle;
+            }
+            shared.persistence.wait_until_idle().await;
+        },
+    };
+    match kind {
+        SaveKind::Background => {
+            drop(handle);
+            resp::simple(out, "Background saving started");
+        }
+        SaveKind::Synchronous => match handle.await {
+            Ok(Ok(())) => resp::simple(out, "OK"),
+            Ok(Err(error)) => {
+                tally.errors += 1;
+                resp::error(out, &format!("ERR Background save failed: {error}"));
+            }
+            Err(error) => {
+                shared.persistence.record_failure();
+                tally.errors += 1;
+                resp::error(out, &format!("ERR Background save failed: {error}"));
+            }
+        },
+    }
+}
+
+async fn periodic_saver(shared: Arc<Shared>, interval: Duration, mut stop: watch::Receiver<bool>) {
+    let mut tick = tokio::time::interval(interval);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = tick.tick() => {
+                if shared.store.changes_since_last_save() == 0 {
+                    continue;
+                }
+                if let Ok(handle) = shared.persistence.begin(shared.store.clone()) {
+                    match handle.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => warn!(error = %error, "periodic snapshot failed"),
+                        Err(error) => {
+                            shared.persistence.record_failure();
+                            warn!(error = %error, "periodic snapshot task failed");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

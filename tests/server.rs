@@ -1,8 +1,10 @@
 //! End-to-end tests over real TCP against an in-process server.
 
 use std::collections::HashSet;
+use std::fs;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering::Relaxed;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,6 +16,25 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
+
+static NEXT_TEMP_DIR: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let id = NEXT_TEMP_DIR.fetch_add(1, Relaxed);
+        let path = std::env::temp_dir().join(format!("rhcs-test-{}-{id}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 struct Running {
     addr: SocketAddr,
@@ -436,6 +457,13 @@ async fn metrics_endpoint() {
         "kv_used_memory_bytes ",
         "kv_maxmemory_bytes 0",
         "kv_evicted_keys_total 0",
+        "kv_snapshot_in_progress 0",
+        "kv_snapshot_last_success_unixtime 0",
+        "kv_snapshot_last_duration_seconds ",
+        "kv_snapshot_last_pause_seconds ",
+        "kv_snapshot_last_bytes 0",
+        "kv_snapshot_failures_total 0",
+        "kv_changes_since_last_save 1",
     ] {
         assert!(body.contains(m), "missing {m} in\n{body}");
     }
@@ -489,4 +517,235 @@ async fn noeviction_oom_keeps_tcp_connection_open() {
     );
     assert_eq!(cl.cmd(&["PING"]).await, Reply::Simple("PONG".into()));
     srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn snapshot_survives_restart_and_preserves_ttls() {
+    let dir = TempDir::new();
+    let persistent_cfg = Config {
+        dir: Some(dir.0.clone()),
+        save_interval: Duration::ZERO,
+        ..cfg()
+    };
+    let first = start(persistent_cfg.clone()).await;
+    let mut client = Client::connect(first.addr).await;
+    for start_at in (0..10_000).step_by(500) {
+        let commands: Vec<_> = (start_at..start_at + 500)
+            .map(|i| {
+                if i % 10 == 0 {
+                    c(&[
+                        "SET",
+                        &format!("snap:{i}"),
+                        &format!("value:{i}"),
+                        "PX",
+                        "120000",
+                    ])
+                } else {
+                    c(&["SET", &format!("snap:{i}"), &format!("value:{i}")])
+                }
+            })
+            .collect();
+        client.send(&commands).await;
+        for _ in 0..commands.len() {
+            assert_eq!(client.read().await, Some(Reply::ok()));
+        }
+    }
+    first.stop().await;
+
+    let second = start(persistent_cfg).await;
+    let mut client = Client::connect(second.addr).await;
+    assert_eq!(client.cmd(&["DBSIZE"]).await, Reply::Int(10_000));
+    for start_at in (0..10_000).step_by(500) {
+        let commands: Vec<_> = (start_at..start_at + 500)
+            .map(|i| c(&["GET", &format!("snap:{i}")]))
+            .collect();
+        client.send(&commands).await;
+        for i in start_at..start_at + 500 {
+            assert_eq!(
+                client.read().await,
+                Some(Reply::bulk(&format!("value:{i}")))
+            );
+        }
+    }
+    let ttl_keys: Vec<_> = (0..10_000)
+        .step_by(10)
+        .map(|i| c(&["PTTL", &format!("snap:{i}")]))
+        .collect();
+    client.send(&ttl_keys).await;
+    for _ in ttl_keys {
+        let Some(Reply::Int(ttl)) = client.read().await else {
+            panic!("missing TTL reply");
+        };
+        assert!(ttl > 0 && ttl <= 120_000, "unexpected restored TTL {ttl}");
+    }
+    assert!(matches!(client.cmd(&["LASTSAVE"]).await, Reply::Int(n) if n > 0));
+    let Reply::Bulk(Some(info)) = client.cmd(&["INFO"]).await else {
+        panic!("INFO did not return a bulk reply");
+    };
+    let info = String::from_utf8_lossy(&info);
+    for field in [
+        "rdb_changes_since_last_save:",
+        "rdb_bgsave_in_progress:0",
+        "rdb_last_save_time:",
+        "rdb_last_bgsave_status:ok",
+        "rdb_last_save_keys:",
+        "rdb_last_save_pause_us:",
+    ] {
+        assert!(info.contains(field), "INFO omitted {field}");
+    }
+    second.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn persistence_commands_are_disabled_without_a_directory() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    let disabled = Reply::Error("ERR persistence disabled (start kvd with --dir)".into());
+    assert_eq!(client.cmd(&["SAVE"]).await, disabled);
+    assert_eq!(client.cmd(&["BGSAVE"]).await, disabled);
+    assert_eq!(client.cmd(&["LASTSAVE"]).await, Reply::Int(0));
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn periodic_snapshot_runs_only_after_mutations() {
+    let dir = TempDir::new();
+    let srv = start(Config {
+        dir: Some(dir.0.clone()),
+        save_interval: Duration::from_millis(20),
+        ..cfg()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(srv.shared.persistence.last_save_time(), 0);
+    let mut client = Client::connect(srv.addr).await;
+    assert_eq!(client.cmd(&["SET", "periodic", "value"]).await, Reply::ok());
+    eventually("periodic snapshot", || {
+        srv.shared.persistence.last_save_time() > 0
+    })
+    .await;
+    assert_eq!(srv.shared.store.changes_since_last_save(), 0);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bgsave_is_background_and_rejects_a_second_save() {
+    let dir = TempDir::new();
+    let srv = start(Config {
+        dir: Some(dir.0.clone()),
+        save_interval: Duration::ZERO,
+        ..cfg()
+    })
+    .await;
+    let mut seed = Client::connect(srv.addr).await;
+    let value = "v".repeat(100);
+    for start_at in (0..150_000).step_by(1000) {
+        let commands: Vec<_> = (start_at..start_at + 1000)
+            .map(|i| c(&["SET", &format!("bulk:{i}"), &value]))
+            .collect();
+        seed.send(&commands).await;
+        for _ in 0..commands.len() {
+            assert_eq!(seed.read().await, Some(Reply::ok()));
+        }
+    }
+
+    let mut saver = Client::connect(srv.addr).await;
+    saver.send(&[c(&["BGSAVE"]), c(&["BGSAVE"])]).await;
+    assert_eq!(
+        saver.read().await,
+        Some(Reply::Simple("Background saving started".into()))
+    );
+    assert_eq!(
+        saver.read().await,
+        Some(Reply::Error(
+            "ERR Background save already in progress".into()
+        ))
+    );
+    assert!(
+        srv.shared.persistence.in_progress(),
+        "large snapshot completed before the command reply"
+    );
+
+    let mut writer = Client::connect(srv.addr).await;
+    let (started_tx, started_rx) = oneshot::channel();
+    let load = tokio::spawn(async move {
+        let mut started_tx = Some(started_tx);
+        let mut commands = Vec::new();
+        for i in 0..30_000 {
+            commands.push(c(&["SET", &format!("write:{i}"), "during-save"]));
+            if commands.len() == 500 {
+                writer.send(&commands).await;
+                for _ in 0..commands.len() {
+                    assert_eq!(writer.read().await, Some(Reply::ok()));
+                }
+                commands.clear();
+                if i == 499 {
+                    if let Some(started_tx) = started_tx.take() {
+                        let _ = started_tx.send(());
+                    }
+                }
+            }
+        }
+    });
+    started_rx.await.unwrap();
+    assert!(
+        srv.shared.persistence.in_progress(),
+        "snapshot finished before pipelined writes began"
+    );
+    let mut ping = Client::connect(srv.addr).await;
+    let started = Instant::now();
+    assert_eq!(ping.cmd(&["PING"]).await, Reply::Simple("PONG".into()));
+    assert!(
+        started.elapsed() < Duration::from_millis(100),
+        "PING took {:?} while snapshotting",
+        started.elapsed()
+    );
+    load.await.unwrap();
+    eventually("snapshot completion", || {
+        !srv.shared.persistence.in_progress()
+    })
+    .await;
+    assert_eq!(ping.cmd(&["SAVE"]).await, Reply::Simple("OK".into()));
+    assert!(matches!(ping.cmd(&["LASTSAVE"]).await, Reply::Int(n) if n > 0));
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn corrupt_dump_can_be_quarantined_and_stray_temp_is_removed() {
+    let corrupt_dir = TempDir::new();
+    fs::write(corrupt_dir.0.join("dump.kvd"), b"not a snapshot").unwrap();
+    let bad_config = Config {
+        dir: Some(corrupt_dir.0.clone()),
+        save_interval: Duration::ZERO,
+        ..cfg()
+    };
+    assert!(Server::bind(bad_config.clone()).await.is_err());
+    let ignored = start(Config {
+        ignore_corrupt_dump: true,
+        ..bad_config
+    })
+    .await;
+    assert_eq!(
+        Client::connect(ignored.addr).await.cmd(&["DBSIZE"]).await,
+        Reply::Int(0)
+    );
+    assert!(fs::read_dir(&corrupt_dir.0).unwrap().any(|entry| {
+        entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with("dump.kvd.corrupt-")
+    }));
+    ignored.stop().await;
+
+    let temp_dir = TempDir::new();
+    fs::write(temp_dir.0.join("dump.kvd.tmp"), b"ignored").unwrap();
+    let clean = start(Config {
+        dir: Some(temp_dir.0.clone()),
+        save_interval: Duration::ZERO,
+        ..cfg()
+    })
+    .await;
+    assert!(!temp_dir.0.join("dump.kvd.tmp").exists());
+    clean.stop().await;
 }

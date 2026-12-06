@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 
 use crate::metrics::Metrics;
+use crate::persist::Persistence;
 use crate::resp;
 use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl};
 
@@ -13,11 +14,19 @@ pub enum Outcome {
     Continue,
     /// Reply was written; close the connection after flushing (`QUIT`).
     Close,
+    Persistence(SaveKind),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveKind {
+    Synchronous,
+    Background,
 }
 
 pub struct Ctx<'a> {
     pub store: &'a Store,
     pub metrics: &'a Metrics,
+    pub persistence: &'a Persistence,
     pub now: Instant,
 }
 
@@ -42,6 +51,26 @@ pub fn execute(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, tally: &mut Tal
     } else {
         &b"\0"[..]
     };
+    let save_kind = match name {
+        b"SAVE" => Some(SaveKind::Synchronous),
+        b"BGSAVE" => Some(SaveKind::Background),
+        _ => None,
+    };
+    if let Some(kind) = save_kind {
+        let result = arity(args, args.len() == 1).and_then(|()| {
+            if cx.persistence.enabled() {
+                Ok(())
+            } else {
+                Err("ERR persistence disabled (start kvd with --dir)".into())
+            }
+        });
+        if let Err(e) = result {
+            tally.errors += 1;
+            resp::error(out, &e);
+            return Outcome::Continue;
+        }
+        return Outcome::Persistence(kind);
+    }
     let r = dispatch(name, args, cx, out);
     if let Err(e) = r {
         tally.errors += 1;
@@ -239,9 +268,13 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
             }
             resp::simple(out, "OK");
         }
+        b"LASTSAVE" => {
+            arity(a, a.len() == 1)?;
+            resp::int(out, cx.persistence.last_save_time() as i64);
+        }
         b"INFO" => {
             let mut s = format!(
-                "# Server\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                "# Server\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n# Persistence\r\nrdb_changes_since_last_save:{}\r\nrdb_bgsave_in_progress:{}\r\nrdb_last_save_time:{}\r\nrdb_last_bgsave_status:{}\r\nrdb_last_save_keys:{}\r\nrdb_last_save_pause_us:{}\r\n",
                 env!("CARGO_PKG_VERSION"),
                 st.shard_count(),
                 st.used_memory(),
@@ -249,12 +282,18 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 st.eviction_policy(),
                 st.evicted_total(),
                 st.len(),
-                st.expired_total()
+                st.expired_total(),
+                st.changes_since_last_save(),
+                cx.persistence.in_progress() as u8,
+                cx.persistence.last_save_time(),
+                cx.persistence.last_status(),
+                cx.persistence.last_save_keys(),
+                cx.persistence.last_pause_us()
             );
             s.push_str("# Metrics\r\n");
             for l in cx
                 .metrics
-                .render(st)
+                .render(st, cx.persistence)
                 .lines()
                 .filter(|l| !l.starts_with('#'))
             {
@@ -284,9 +323,11 @@ mod tests {
 
     fn run(st: &Store, cmds: &[&[&str]]) -> Vec<Reply> {
         let m = Metrics::default();
+        let persistence = Persistence::disabled();
         let cx = Ctx {
             store: st,
             metrics: &m,
+            persistence: &persistence,
             now: Instant::now(),
         };
         let mut out = BytesMut::new();

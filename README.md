@@ -13,6 +13,7 @@ clients ─TCP─▶ accept loop ─(semaphore: max-clients)─▶ 1 task per co
                                                        ▼
                        Store: 2^k shards × Mutex<HashMap + expiry heap>
                        multi-key ops lock shards in ascending order (atomic, deadlock-free)
+                       snapshots briefly lock all shards, then serialize off-thread
 ```
 
 ## Results
@@ -47,6 +48,8 @@ competes for the same 8 cores, which caps both servers.
 | Expired keys are reclaimed without being read | [`active_expiry_reclaims_untouched_keys`](tests/server.rs) |
 | Max-clients rejects with a Redis error and recovers | [`max_clients_rejects_then_recovers`](tests/server.rs) |
 | Oversized/malformed frames close the connection with an error | [`protocol_errors_and_limits_close_the_connection`](tests/server.rs) |
+| Snapshot codec rejects corruption/truncation; restart preserves values and TTLs | [`persist.rs`](src/persist.rs), [`server.rs`](tests/server.rs) |
+| Cross-shard MSET snapshots are consistent; BGSAVE remains responsive | [`store.rs`](src/store.rs), [`server.rs`](tests/server.rs) |
 
 ## Quick start
 
@@ -54,33 +57,59 @@ competes for the same 8 cores, which caps both servers.
 cargo run --release -- --bind 127.0.0.1:6379      # metrics on 127.0.0.1:9121
 redis-cli SET k v EX 10 && redis-cli TTL k
 cargo run --release -- --maxmemory 256mb --maxmemory-policy allkeys-lru
+cargo run --release -- --dir ./data --save-interval 60
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
-./ci/local.sh            # merge gate: fmt, clippy, tests, docker build + SIGTERM smoke, links
+./ci/local.sh            # merge gate: fmt, clippy, tests, Docker persistence smoke, links
 ./ci/local.sh --bench    # also the kvd vs Redis comparison
 ```
 
-Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
+Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 -v kvd-data:/data kvd`.
 
 | Memory flag | Default | Notes |
 |---|---|---|
 | `--maxmemory` | `0` (unlimited) | Bytes, or a `kb`, `mb` or `gb` suffix (1024-based) |
 | `--maxmemory-policy` | `noeviction` | `noeviction`, `allkeys-lru`, `volatile-lru` or `allkeys-random` |
+| `--dir` | unset | Enable snapshots in this directory; disabled when omitted |
+| `--save-interval` | `60` seconds | Periodic save interval; `0` disables periodic saves |
+| `--ignore-corrupt-dump` | off | Quarantine an invalid `dump.kvd` and start empty |
 
 With `noeviction`, memory-requiring writes that exceed the per-shard budget return an OOM error.
 LRU and random policies evict keys when needed; `volatile-lru` only selects keys with a TTL.
 
+## Persistence
+
+With `--dir`, `SAVE` writes a synchronous snapshot, `BGSAVE` starts one in the background,
+`LASTSAVE` returns the last successful save time, and `INFO`/`/metrics` expose save status and
+duration. Periodic saves run only while there are unsaved mutations; graceful shutdown writes a
+final snapshot. A missing `dump.kvd` starts empty. Corrupt dumps fail startup unless
+`--ignore-corrupt-dump` is set. The Docker image stores snapshots under `/data`; mount a persistent
+volume there.
+
+The snapshot is a globally consistent point-in-time view. Shards are locked in order while
+`Bytes` entries are cloned and expired keys are skipped, then locks are released before encoding
+and durable file replacement. See [DESIGN.md](DESIGN.md#persistence) and the
+[snapshot ADR](docs/adr/0005-snapshot-persistence.md) for durability and recovery details.
+
+Release measurements on this host:
+
+| Workload | Result |
+|---|---|
+| Snapshot 1M keys (16-byte keys, 100-byte values) | 316,426 µs shard-lock pause; 1.581 s total save; 133,000,029-byte file |
+| `kvbench`, 5M requests, 50 conns, P16, no `--dir` (3-run median) | 2,337,786 ops/s, p99 0.885 ms |
+| Same `kvbench` workload, `--dir` + 1-second periodic saves (3-run median) | 2,279,078 ops/s, p99 0.882 ms; each run observed a periodic save in progress |
+
 ## Commands
 
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
-EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO QUIT`, plus `COMMAND`,
+EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO SAVE BGSAVE LASTSAVE QUIT`, plus `COMMAND`,
 `CONFIG` and `CLIENT` stubs for client handshakes. `SET`, `MSET`, and new/growing increments
 respect the configured memory limit; reads and deletion commands remain available after OOM.
 Replies and error strings match Redis.
 
 ## Docs
 
-- [DESIGN.md](DESIGN.md) — connection model, store, expiry, limits, shutdown
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure, lingering close, per-shard eviction
+- [DESIGN.md](DESIGN.md) — connection model, store, expiry, limits, shutdown, persistence
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure, lingering close, eviction, persistence
 - [Runbook](docs/runbook.md) — flags, metrics, alerts
 
 ## CI

@@ -1,4 +1,5 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
@@ -25,6 +26,15 @@ struct Args {
     /// Eviction policy used when the per-shard memory budget is reached.
     #[arg(long = "maxmemory-policy", value_enum, default_value_t = Eviction::NoEviction)]
     maxmemory_policy: Eviction,
+    /// Directory containing dump.kvd; persistence is disabled when omitted.
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Periodic snapshot interval in seconds (0 disables periodic saves).
+    #[arg(long, default_value_t = 60)]
+    save_interval: u64,
+    /// Start with an empty store and quarantine an invalid dump.
+    #[arg(long)]
+    ignore_corrupt_dump: bool,
     /// Runtime worker threads; default one per core.
     #[arg(long)]
     threads: Option<usize>,
@@ -58,6 +68,9 @@ fn main() -> std::io::Result<()> {
             max_clients: a.max_clients,
             maxmemory: a.maxmemory,
             eviction: a.maxmemory_policy,
+            dir: a.dir,
+            save_interval: Duration::from_secs(a.save_interval),
+            ignore_corrupt_dump: a.ignore_corrupt_dump,
             limits: Limits {
                 max_bulk: a.max_bulk,
                 ..Limits::default()
@@ -139,5 +152,21 @@ mod tests {
         .unwrap();
         assert_eq!(args.maxmemory, 2 << 20);
         assert_eq!(args.maxmemory_policy, Eviction::VolatileLru);
+    }
+
+    #[test]
+    fn parses_persistence_flags() {
+        let args = Args::try_parse_from([
+            "kvd",
+            "--dir",
+            "/data",
+            "--save-interval",
+            "0",
+            "--ignore-corrupt-dump",
+        ])
+        .unwrap();
+        assert_eq!(args.dir, Some(PathBuf::from("/data")));
+        assert_eq!(args.save_interval, 0);
+        assert!(args.ignore_corrupt_dump);
     }
 }

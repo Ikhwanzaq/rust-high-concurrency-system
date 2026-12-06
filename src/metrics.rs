@@ -7,6 +7,7 @@
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+use crate::persist::Persistence;
 use crate::store::Store;
 
 #[derive(Default)]
@@ -23,7 +24,7 @@ pub struct Metrics {
 }
 
 impl Metrics {
-    pub fn render(&self, store: &Store) -> String {
+    pub fn render(&self, store: &Store, persistence: &Persistence) -> String {
         let mut out = String::with_capacity(2048);
         let mut put = |name: &str, kind: &str, help: &str, v: u64| {
             let _ = writeln!(
@@ -121,6 +122,51 @@ impl Metrics {
             "gauge",
             "Keyspace shards.",
             store.shard_count() as u64,
+        );
+        put(
+            "snapshot_in_progress",
+            "gauge",
+            "Whether a snapshot save is currently running.",
+            persistence.in_progress() as u64,
+        );
+        put(
+            "snapshot_last_success_unixtime",
+            "gauge",
+            "Unix time of the last successful snapshot.",
+            persistence.last_save_time(),
+        );
+        put(
+            "snapshot_last_bytes",
+            "gauge",
+            "Bytes in the last successfully written snapshot.",
+            persistence.last_bytes(),
+        );
+        put(
+            "snapshot_failures_total",
+            "counter",
+            "Failed snapshot save attempts.",
+            persistence.failures_total(),
+        );
+        put(
+            "changes_since_last_save",
+            "gauge",
+            "Successful mutations since the last completed snapshot.",
+            store.changes_since_last_save(),
+        );
+        drop(put);
+        let _ = writeln!(
+            out,
+            "# HELP kv_snapshot_last_duration_seconds Duration of the last snapshot save.\n\
+             # TYPE kv_snapshot_last_duration_seconds gauge\n\
+             kv_snapshot_last_duration_seconds {:.6}",
+            persistence.last_duration_seconds()
+        );
+        let _ = writeln!(
+            out,
+            "# HELP kv_snapshot_last_pause_seconds Time shard locks were held for the last snapshot.\n\
+             # TYPE kv_snapshot_last_pause_seconds gauge\n\
+             kv_snapshot_last_pause_seconds {:.6}",
+            persistence.last_pause_seconds()
         );
         out
     }

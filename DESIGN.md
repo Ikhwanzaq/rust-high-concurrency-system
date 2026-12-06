@@ -6,7 +6,7 @@
 2. Bounded memory and fair service under hostile clients (slow readers, huge frames, floods).
 3. Clean shutdown: no executed command loses its reply.
 
-Out of scope: persistence, replication, data types other than strings, RESP3, auth.
+Out of scope: AOF, replication, data types other than strings, RESP3, auth.
 
 ## Connection model ([server.rs](src/server.rs))
 
@@ -83,6 +83,40 @@ The per-shard budget avoids a contended global counter or lock on the write path
 memory unused when hashes are imbalanced: a full shard may evict while another shard has spare
 capacity. SipHash distribution makes that trade-off acceptable for the expected keyspace.
 
+## Persistence
+
+Persistence is opt-in with `--dir`; snapshots are stored as `dump.kvd`. `SAVE` waits for a
+synchronous save, `BGSAVE` starts one background save, and `LASTSAVE` reports the last successful
+save time. Periodic saves default to 60 seconds, run only when the dirty counter is nonzero, and
+are disabled by `--save-interval 0`. Shutdown drains connections and background work before a
+final save.
+
+A snapshot is a global point-in-time view. The store locks every shard in ascending order, clones
+the `Bytes` handles, skips expired entries, and captures the dirty count while all locks are held.
+It then releases the locks before converting TTL deadlines and serializing on a blocking worker.
+The pause is therefore the all-shard lock acquisition and clone time, not file I/O. Successful
+saves subtract only the captured dirty count, so mutations during serialization remain dirty.
+
+The writer creates `dump.kvd.tmp`, writes the versioned records and CRC32 trailer, calls
+`sync_all`, atomically renames the temporary file, then fsyncs the directory. A single-save guard
+prevents concurrent snapshots. Startup removes a stale temporary file and loads `dump.kvd`;
+expired records are dropped, while a malformed file fails startup unless
+`--ignore-corrupt-dump` quarantines it and starts empty. Loaded data bypasses eviction, and a
+maxmemory overage is warned rather than treated as a load failure.
+
+Fork/COW is intentionally not used. Forking a multithreaded Tokio process risks inheriting
+mutexes/runtime state held by vanished threads, and COW makes memory use and pause behavior
+dependent on later writes. Cloning immutable `Bytes` under ordered shard locks keeps the
+consistency boundary explicit and moves encoding and disk I/O off the async runtime. An AOF is
+deferred because it requires a separate ordered mutation log and replay/recovery semantics; the
+current durability contract is periodic and explicit snapshots.
+
+The release measurement with 1M keys (16-byte keys, 100-byte values) held shard locks for
+316,426 µs and completed the durable save in 1.581 s; the file was 133,000,029 bytes. The
+P16 `kvbench` comparison measured a three-run median of 2,337,786 ops/s without `--dir` and
+2,279,078 ops/s with a one-second periodic save observed in progress during each run. The
+corresponding median p99 latencies were 0.885 ms and 0.882 ms.
+
 ## Limits
 
 | Limit | Default | On violation |
@@ -107,4 +141,3 @@ connection; this is asserted while a client is mid-way through a 200k-command pi
 ## Next steps
 
 - Shard-per-core with message passing for `MSET` across cores (see [ADR-0001](docs/adr/0001-lock-striping.md)).
-- Snapshot persistence.

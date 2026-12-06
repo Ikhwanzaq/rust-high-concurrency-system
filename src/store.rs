@@ -338,9 +338,16 @@ pub struct Store {
     hasher: RandomState,
     expired: AtomicU64,
     evicted: AtomicU64,
+    dirty: AtomicU64,
     maxmemory: usize,
     budget: Option<usize>,
     eviction: Eviction,
+}
+
+pub(crate) struct Snapshot {
+    pub(crate) entries: Vec<(Bytes, Bytes, Option<Instant>)>,
+    pub(crate) captured_dirty: u64,
+    pub(crate) pause: Duration,
 }
 
 impl Shard {
@@ -389,6 +396,7 @@ impl Store {
             hasher,
             expired: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
+            dirty: AtomicU64::new(0),
             maxmemory,
             budget,
             eviction,
@@ -409,6 +417,58 @@ impl Store {
 
     pub fn evicted_total(&self) -> u64 {
         self.evicted.load(Relaxed)
+    }
+
+    pub fn changes_since_last_save(&self) -> u64 {
+        self.dirty.load(Relaxed)
+    }
+
+    pub(crate) fn saved_changes(&self, captured: u64) {
+        let mut current = self.dirty.load(Relaxed);
+        loop {
+            match self.dirty.compare_exchange_weak(
+                current,
+                current.saturating_sub(captured),
+                Relaxed,
+                Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// Clones the live keyspace while holding all shard locks in ascending order.
+    pub fn snapshot(&self) -> Vec<(Bytes, Bytes, Option<Instant>)> {
+        self.snapshot_for_save().entries
+    }
+
+    pub(crate) fn snapshot_for_save(&self) -> Snapshot {
+        let started = Instant::now();
+        let guards: Vec<_> = self.shards.iter().map(|shard| shard.0.lock()).collect();
+        let now = Instant::now();
+        let entries = guards
+            .iter()
+            .flat_map(|shard| shard.map.iter())
+            .filter(|(_, entry)| !entry.dead(now))
+            .map(|(key, entry)| (key.clone(), entry.val.clone(), entry.exp))
+            .collect();
+        let dirty = self.dirty.load(Relaxed);
+        drop(guards);
+        let pause = started.elapsed();
+        Snapshot {
+            entries,
+            captured_dirty: dirty,
+            pause,
+        }
+    }
+
+    /// Installs already-validated snapshot entries without applying eviction.
+    pub fn load_entries(&self, entries: Vec<(Bytes, Bytes, Option<Instant>)>) {
+        let now = Instant::now();
+        for (key, value, expires_at) in entries {
+            self.lock(&key).insert(key, value, expires_at, now);
+        }
     }
 
     pub fn used_memory(&self) -> usize {
@@ -440,6 +500,10 @@ impl Store {
     /// Keys expired so far, lazily or by `sweep`.
     pub fn expired_total(&self) -> u64 {
         self.expired.load(Relaxed)
+    }
+
+    pub(crate) fn record_expired(&self, count: u64) {
+        self.expired.fetch_add(count, Relaxed);
     }
 
     /// Number of stored keys, including expired keys not yet reclaimed.
@@ -503,6 +567,7 @@ impl Store {
                 }
             }
             s.insert(key, val, exp, now);
+            self.dirty.fetch_add(1, Relaxed);
         }
         Ok((ok, old.map(|(v, _)| v)))
     }
@@ -541,6 +606,7 @@ impl Store {
             Some(_) => s.replace_value(key, val, now),
             None => s.insert(Bytes::copy_from_slice(key), val, exp, now),
         }
+        self.dirty.fetch_add(1, Relaxed);
         Ok(next)
     }
 
@@ -555,6 +621,7 @@ impl Store {
                 n += 1;
             }
         }
+        self.dirty.fetch_add(n as u64, Relaxed);
         n
     }
 
@@ -587,6 +654,7 @@ impl Store {
 
     /// `MSET`: all pairs become visible at once. Clears TTLs, like Redis.
     pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>, now: Instant) -> Result<(), StoreError> {
+        let mutation_count = pairs.len() as u64;
         let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| &k[..]).collect();
         let mut m = self.lock_many(&keys);
         drop(keys);
@@ -596,6 +664,7 @@ impl Store {
                 shard.live(&key, now, &self.expired);
                 shard.insert(key, val, None, now);
             }
+            self.dirty.fetch_add(mutation_count, Relaxed);
             return Ok(());
         };
 
@@ -652,6 +721,7 @@ impl Store {
         if evicted > 0 {
             self.evicted.fetch_add(evicted as u64, Relaxed);
         }
+        self.dirty.fetch_add(mutation_count, Relaxed);
         Ok(())
     }
 
@@ -665,10 +735,12 @@ impl Store {
         if at <= now {
             s.remove(key);
             self.expired.fetch_add(1, Relaxed);
+            self.dirty.fetch_add(1, Relaxed);
             return true;
         }
         s.map.get_mut(key).expect("live").exp = Some(at);
         s.push_deadline(at, Bytes::copy_from_slice(key));
+        self.dirty.fetch_add(1, Relaxed);
         true
     }
 
@@ -678,6 +750,7 @@ impl Store {
         match s.live(key, now, &self.expired) {
             Some(e) if e.exp.is_some() => {
                 e.exp = None;
+                self.dirty.fetch_add(1, Relaxed);
                 true
             }
             _ => false,
@@ -693,9 +766,11 @@ impl Store {
     }
 
     pub fn flush(&self) {
-        for s in self.shards.iter() {
-            s.0.lock().clear();
+        let mut guards: Vec<_> = self.shards.iter().map(|shard| shard.0.lock()).collect();
+        for shard in &mut guards {
+            shard.clear();
         }
+        self.dirty.fetch_add(1, Relaxed);
     }
 
     /// Active expiry: removes up to `budget` due keys per shard. Each shard is
@@ -1013,6 +1088,87 @@ mod tests {
         }
         stop.store(true, Relaxed);
         writers.into_iter().for_each(|h| h.join().unwrap());
+    }
+
+    #[test]
+    fn snapshots_are_consistent_with_cross_shard_msets() {
+        use std::collections::{HashMap, HashSet};
+        use std::sync::{Arc, Barrier};
+
+        let st = Arc::new(Store::new(64));
+        let mut groups = Vec::new();
+        for group in 0..4 {
+            let mut shards = HashSet::new();
+            let mut keys = Vec::new();
+            for candidate in 0..100_000 {
+                let key = b(&format!("snapshot:{group}:{candidate}"));
+                if shards.insert(st.shard_of(&key)) {
+                    keys.push(key);
+                    if keys.len() == 4 {
+                        break;
+                    }
+                }
+            }
+            assert_eq!(keys.len(), 4);
+            groups.push(keys);
+        }
+        for keys in &groups {
+            st.mset(
+                keys.iter().map(|key| (key.clone(), b("initial"))).collect(),
+                Instant::now(),
+            )
+            .unwrap();
+        }
+
+        let barrier = Arc::new(Barrier::new(5));
+        let writers: Vec<_> = groups
+            .iter()
+            .enumerate()
+            .map(|(group, keys)| {
+                let (st, keys, barrier) = (st.clone(), keys.clone(), barrier.clone());
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    for value_id in 0..1000 {
+                        let value = b(&format!("{group}:{value_id}"));
+                        st.mset(
+                            keys.iter()
+                                .map(|key| (key.clone(), value.clone()))
+                                .collect(),
+                            Instant::now(),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        barrier.wait();
+        for _ in 0..1000 {
+            let snapshot: HashMap<_, _> = st
+                .snapshot()
+                .into_iter()
+                .map(|(key, value, _)| (key, value))
+                .collect();
+            for keys in &groups {
+                let values: Vec<_> = keys.iter().map(|key| snapshot.get(key).unwrap()).collect();
+                assert!(values.windows(2).all(|pair| pair[0] == pair[1]));
+            }
+        }
+        writers
+            .into_iter()
+            .for_each(|writer| writer.join().unwrap());
+    }
+
+    #[test]
+    fn saved_dirty_count_preserves_changes_after_snapshot_capture() {
+        let st = Store::new(4);
+        let now = Instant::now();
+        st.set(b("a"), b("1"), SetOpts::default(), now).unwrap();
+        st.set(b("b"), b("2"), SetOpts::default(), now).unwrap();
+        let snapshot = st.snapshot_for_save();
+        assert_eq!(snapshot.captured_dirty, 2);
+        st.set(b("c"), b("3"), SetOpts::default(), now).unwrap();
+        st.saved_changes(snapshot.captured_dirty);
+        assert_eq!(st.changes_since_last_save(), 1);
     }
 
     proptest! {

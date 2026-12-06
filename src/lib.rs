@@ -8,6 +8,7 @@
 
 pub mod cmd;
 pub mod metrics;
+pub mod persist;
 pub mod resp;
 pub mod server;
 pub mod store;
