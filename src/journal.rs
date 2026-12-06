@@ -11,13 +11,10 @@
 //! Effects are encoded as RESP commands that real Redis also understands
 //! (`SET k v [PXAT ms]`, `MSET`, `DEL`, `PEXPIREAT`, `PERSIST`, `FLUSHALL`).
 //!
-//! **Replay rule.** Every effect either overwrites the whole state of its keys
-//! (`SET`, `MSET`, `DEL`, `FLUSHALL`) or only changes the deadline of a key
-//! that exists (`PEXPIREAT`, `PERSIST`). Applying a suffix of the journal on
-//! top of a state that already contains some of that suffix therefore
-//! converges to the same state. Snapshots rely on this: they copy one shard at
-//! a time while writes continue, and recovery replays the journal from a point
-//! before the first shard was copied.
+//! Snapshot replay uses generation-local record offsets and per-shard
+//! watermarks captured under each shard lock. This is required for destructive
+//! effects such as list pops, which are not safe to replay over data already
+//! included in a snapshot.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -96,10 +93,36 @@ pub enum Effect {
         key: Bytes,
         fields: Vec<Bytes>,
     },
+    ListPush {
+        key: Bytes,
+        values: Vec<Bytes>,
+        left: bool,
+    },
+    ListPop {
+        key: Bytes,
+        count: usize,
+        left: bool,
+    },
+    ListSet {
+        key: Bytes,
+        index: i64,
+        value: Bytes,
+    },
+    ListTrim {
+        key: Bytes,
+        start: i64,
+        stop: i64,
+    },
+    ListRem {
+        key: Bytes,
+        count: i64,
+        value: Bytes,
+    },
     Del(Vec<Bytes>),
     ExpireAt(Bytes, u64),
     Persist(Bytes),
     Flush,
+    FlushShards(Vec<usize>),
     Txn(Vec<Effect>),
 }
 
@@ -111,10 +134,14 @@ impl Effect {
             Effect::MSet(pairs) => 1 + 2 * pairs.len(),
             Effect::HSet { fields, .. } => 2 + 2 * fields.len(),
             Effect::HDel { fields, .. } => 2 + fields.len(),
+            Effect::ListPush { values, .. } => 2 + values.len(),
+            Effect::ListPop { .. } => 3,
+            Effect::ListSet { .. } | Effect::ListTrim { .. } | Effect::ListRem { .. } => 4,
             Effect::Del(keys) => 1 + keys.len(),
             Effect::ExpireAt(_, _) => 3,
             Effect::Persist(_) => 2,
             Effect::Flush => 1,
+            Effect::FlushShards(_) => unreachable!("internal replay effect"),
             Effect::Txn(_) => unreachable!("nested transaction effect"),
         }
     }
@@ -153,6 +180,41 @@ impl Effect {
                     resp::bulk(out, field);
                 }
             }
+            Effect::ListPush { key, values, left } => {
+                resp::bulk(out, if *left { b"LPUSH" } else { b"RPUSH" });
+                resp::bulk(out, key);
+                for value in values {
+                    resp::bulk(out, value);
+                }
+            }
+            Effect::ListPop { key, count, left } => {
+                resp::bulk(out, if *left { b"LPOP" } else { b"RPOP" });
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*count).as_bytes());
+            }
+            Effect::ListSet { key, index, value } => {
+                resp::bulk(out, b"LSET");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*index).as_bytes());
+                resp::bulk(out, value);
+            }
+            Effect::ListTrim { key, start, stop } => {
+                resp::bulk(out, b"LTRIM");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*start).as_bytes());
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*stop).as_bytes());
+            }
+            Effect::ListRem { key, count, value } => {
+                resp::bulk(out, b"LREM");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*count).as_bytes());
+                resp::bulk(out, value);
+            }
             Effect::Del(keys) => {
                 resp::bulk(out, b"DEL");
                 for key in keys {
@@ -170,6 +232,7 @@ impl Effect {
                 resp::bulk(out, key);
             }
             Effect::Flush => resp::bulk(out, b"FLUSHALL"),
+            Effect::FlushShards(_) => unreachable!("internal replay effect"),
             Effect::Txn(_) => unreachable!("nested transaction effect"),
         }
     }
@@ -178,6 +241,7 @@ impl Effect {
     /// else in an AOF or a replication stream is corruption, not input.
     pub fn parse(a: &[Bytes]) -> Option<Effect> {
         let ms = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
+        let signed = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<i64>().ok();
         Some(match (&a.first()?[..], a.len()) {
             (b"SET", 3) => Effect::Set {
                 key: a[1].clone(),
@@ -205,6 +269,33 @@ impl Effect {
             (b"HDEL", n) if n >= 3 => Effect::HDel {
                 key: a[1].clone(),
                 fields: a[2..].to_vec(),
+            },
+            (b"LPUSH" | b"RPUSH", n) if n >= 3 => Effect::ListPush {
+                key: a[1].clone(),
+                values: a[2..].to_vec(),
+                left: &a[0][..] == b"LPUSH",
+            },
+            (b"LPOP" | b"RPOP", 3) => Effect::ListPop {
+                key: a[1].clone(),
+                count: usize::try_from(signed(&a[2])?)
+                    .ok()
+                    .filter(|count| *count > 0)?,
+                left: &a[0][..] == b"LPOP",
+            },
+            (b"LSET", 4) => Effect::ListSet {
+                key: a[1].clone(),
+                index: signed(&a[2])?,
+                value: a[3].clone(),
+            },
+            (b"LTRIM", 4) => Effect::ListTrim {
+                key: a[1].clone(),
+                start: signed(&a[2])?,
+                stop: signed(&a[3])?,
+            },
+            (b"LREM", 4) => Effect::ListRem {
+                key: a[1].clone(),
+                count: signed(&a[2])?,
+                value: a[3].clone(),
             },
             (b"DEL", n) if n >= 2 => Effect::Del(a[1..].to_vec()),
             (b"PEXPIREAT", 3) => Effect::ExpireAt(a[1].clone(), ms(&a[2])?),
@@ -257,6 +348,8 @@ pub fn take_mark() -> Option<u64> {
 struct Inner {
     /// Bytes appended since the journal was created.
     offset: u64,
+    /// Bytes appended to the current AOF generation.
+    aof_position: u64,
     scratch: BytesMut,
     /// Records not yet taken by the AOF writer; `None` while there is no AOF.
     aof: Option<BytesMut>,
@@ -289,6 +382,8 @@ pub struct Journal {
     /// wait on it.
     tick: watch::Sender<()>,
     has_backlog: AtomicBool,
+    #[cfg(test)]
+    append_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for Journal {
@@ -299,6 +394,8 @@ impl Default for Journal {
             wake: Condvar::new(),
             tick: watch::channel(()).0,
             has_backlog: AtomicBool::new(false),
+            #[cfg(test)]
+            append_hook: Mutex::new(None),
         }
     }
 }
@@ -306,6 +403,11 @@ impl Default for Journal {
 impl Journal {
     pub fn new() -> Journal {
         Journal::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_append_hook(&self, hook: Option<Box<dyn Fn() + Send + Sync>>) {
+        *self.append_hook.lock() = hook;
     }
 
     /// Starts keeping the last `cap` bytes of records for replicas. A no-op
@@ -368,6 +470,17 @@ impl Journal {
         self.inner.lock().offset
     }
 
+    /// Current byte position in the active AOF generation.
+    pub fn position(&self) -> u64 {
+        self.inner.lock().aof_position
+    }
+
+    pub fn set_aof_position(&self, position: u64) {
+        let mut inner = self.inner.lock();
+        debug_assert!(inner.aof.as_ref().map_or(true, BytesMut::is_empty));
+        inner.aof_position = position;
+    }
+
     /// Starts buffering records for the AOF writer.
     pub fn enable_aof(&self) {
         self.inner.lock().aof.get_or_insert_with(BytesMut::new);
@@ -395,6 +508,17 @@ impl Journal {
         )
     }
 
+    /// Drains the current generation and starts counting positions from zero.
+    /// The generation boundary and the position reset are atomic with appends.
+    pub fn rotate_aof(&self) -> (BytesMut, u64) {
+        let mut inner = self.inner.lock();
+        inner.interrupted = false;
+        let offset = inner.offset;
+        let bytes = inner.aof.as_mut().map(std::mem::take).unwrap_or_default();
+        inner.aof_position = 0;
+        (bytes, offset)
+    }
+
     /// Wakes the AOF writer. Called once per batch, not per record.
     pub fn kick(&self) {
         self.wake.notify_all();
@@ -418,9 +542,11 @@ impl Journal {
         let g = &mut *g;
         g.scratch.clear();
         encode(&mut g.scratch);
-        g.offset += g.scratch.len() as u64;
+        let len = g.scratch.len() as u64;
+        g.offset += len;
         if let Some(aof) = &mut g.aof {
             aof.extend_from_slice(&g.scratch);
+            g.aof_position += len;
         }
         if let Some(b) = &mut g.backlog {
             b.buf.extend(&g.scratch[..]);
@@ -431,6 +557,57 @@ impl Journal {
             }
         }
         MARK.set(g.offset);
+        #[cfg(test)]
+        if let Some(hook) = self.append_hook.lock().as_ref() {
+            hook();
+        }
+    }
+
+    fn effect(&self, effect: Effect) {
+        self.append(|out| {
+            resp::array_len(out, effect.arg_count());
+            effect.encode_args(out);
+        });
+    }
+
+    pub fn list_push(&self, key: &[u8], values: &[Bytes], left: bool) {
+        self.effect(Effect::ListPush {
+            key: Bytes::copy_from_slice(key),
+            values: values.to_vec(),
+            left,
+        });
+    }
+
+    pub fn list_pop(&self, key: &[u8], count: usize, left: bool) {
+        self.effect(Effect::ListPop {
+            key: Bytes::copy_from_slice(key),
+            count,
+            left,
+        });
+    }
+
+    pub fn list_set(&self, key: &[u8], index: i64, value: &Bytes) {
+        self.effect(Effect::ListSet {
+            key: Bytes::copy_from_slice(key),
+            index,
+            value: value.clone(),
+        });
+    }
+
+    pub fn list_trim(&self, key: &[u8], start: i64, stop: i64) {
+        self.effect(Effect::ListTrim {
+            key: Bytes::copy_from_slice(key),
+            start,
+            stop,
+        });
+    }
+
+    pub fn list_rem(&self, key: &[u8], count: i64, value: &[u8]) {
+        self.effect(Effect::ListRem {
+            key: Bytes::copy_from_slice(key),
+            count,
+            value: Bytes::copy_from_slice(value),
+        });
     }
 
     pub fn set(&self, key: &[u8], val: &[u8], exp: Option<Instant>) {

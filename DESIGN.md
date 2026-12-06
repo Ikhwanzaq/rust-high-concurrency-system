@@ -44,8 +44,9 @@ lingering_close()                            // FIN, then drain input, bounded t
 
 `2^k` shards (default 16 × cores), each `#[repr(align(128))]` around a
 `parking_lot::Mutex<{ HashMap<Bytes, Entry>, Vec<Bytes>, BinaryHeap<(deadline, key)> }>`. The
-shard index comes from the high bits of a SipHash (`RandomState`, so keys cannot be crafted to
-collide).
+shard index comes from a fixed-seed FNV-1a hash, making recovery and replication shard selection
+identical across processes. Each shard's inner `HashMap` keeps its randomized state: an attacker
+may concentrate keys on one shard lock, causing contention, but cannot target its bucket layout.
 
 - Single-key commands lock one shard for a few hundred ns. With 128 shards on 8 cores the chance
   that two random keys contend is under 1%.
@@ -53,9 +54,10 @@ collide).
   A global order means no deadlock; holding all locks means the operation is atomic (tested).
 - Locks are never held across `.await`, so a slow client cannot hold a shard.
 
-An entry stores either a string or a hash (`HashMap<Bytes, Bytes>`). A hash is one key for expiry,
-WATCH, replication and eviction. `HSET` growth uses the same shard-local budget and protected-key
-OOM path as `SET`; replay and snapshot loading update accounting without evicting.
+An entry stores a string, a hash (`HashMap<Bytes, Bytes>`), or a list (`VecDeque<Bytes>`). Each
+collection is one key for expiry, WATCH, replication and eviction. Hash and list growth use the same
+shard-local budget and protected-key OOM path as `SET`; replay and snapshot loading update
+accounting without evicting.
 
 ### Transactions and WATCH
 
@@ -78,6 +80,24 @@ key's version on writes, expiry, eviction, flush, replay, and replication apply.
 watched-key shards in its lock set and compares versions before running the queue; a changed key
 returns a null array, while an unrelated key in the same shard does not abort it. `EXEC`,
 `DISCARD`, `UNWATCH`, and connection close release the watch references.
+
+### Lists and blocking clients
+
+Lists use `VecDeque<Bytes>` and account for key bytes, the entry allowance, and each element's
+payload plus a 16-byte allowance. Empty lists are deleted. `LPUSH`/`RPUSH` growth follows the
+ordinary per-shard eviction/OOM path; list journal replay never evicts. The digest hashes each list
+element in sequence, so rotations and order changes affect it.
+
+`BLPOP`, `BRPOP`, and `BLMOVE` wait through a oneshot inside the connection task, selected against
+the server stop signal. A waiter is registered on each requested pop key while the relevant shard
+locks are held, then the keys are rechecked before sleeping. Pushes and transaction writes collect
+ready keys and call `serve_blocked` only after releasing their mutation locks. The serving path
+locks all source/destination shards in ascending order, claims waiters atomically, and walks each
+key's queue in FIFO order. If a timeout closes the receiver after an element was popped, the
+element is restored to the same end under the lock. Shutdown cancels the wait and uses the normal
+lingering-close path. Inside `MULTI`, blocking commands execute once without waiting; followers
+reject list writes with `READONLY`. `kv_blocked_clients`, `kv_blocked_served_total`, and
+`kv_blocked_timeouts_total` expose waiter activity.
 
 ### Expiry
 
@@ -124,7 +144,8 @@ policy (eviction or OOM under `noeviction`).
 
 The per-shard budget avoids a contended global counter or lock on the write path, but it can leave
 memory unused when hashes are imbalanced: a full shard may evict while another shard has spare
-capacity. SipHash distribution makes that trade-off acceptable for the expected keyspace.
+capacity. Stable shard hashing distributes typical keyspaces, but a caller can deliberately
+concentrate keys on one shard and create lock contention.
 
 ## Persistence ([journal.rs](src/journal.rs), [persist.rs](src/persist.rs))
 
@@ -144,14 +165,17 @@ multi-key command is one record. Records are effects, not client commands:
 | `INCR`, `DECRBY`, ... | `SET k <result> [PXAT ..]` |
 | `HSET`, `HSETNX`, `HINCRBY`, `HINCRBYFLOAT` | `HSET k field value ...` (`HINCR*` records the resulting value) |
 | `HDEL` | `HDEL k field ...` for fields actually removed |
+| `LPUSH`, `RPUSH`, `LPOP`, `RPOP`, `LSET`, `LTRIM`, `LREM` | the same command and its deterministic arguments |
+| `LMOVE`, `BLMOVE` | one `__TXN` with a source pop and value-bearing destination push |
 | `EXPIRE`, `PEXPIRE` | `PEXPIREAT k <unix ms>` |
 | lazy or active expiry | `DEL k` |
 | `MSET`, `DEL k1 k2`, `PERSIST`, `FLUSHALL` | themselves, once |
 | nonempty `EXEC` | one internal `__TXN` record containing its ordered effects |
 
-Each ordinary record either overwrites the whole state of its keys or changes only the deadline
-of a key that exists, so **replaying a suffix of the journal on top of a state that already
-contains part of it converges to the same state**. A transaction is one `__TXN` RESP record whose
+Every effect is appended while the locks for its keys are held. Destructive effects such as list
+pops are not idempotent, so the snapshot records each shard's AOF position under that shard's
+lock. Recovery filters each sub-effect by stable shard and record-start offset before applying it.
+A transaction is one `__TXN` RESP record whose
 length-delimited children are these same effects; its children are applied together under their
 shard locks. Snapshots and recovery rely on the replay rule; property tests check it (real
 commands with a moving clock; shard copies interleaved with writes). Ordinary records are Redis
@@ -185,25 +209,31 @@ would report success on a retry, so the only state that can be trusted is what r
 ### Snapshots and rewrite
 
 ```
-snapshot.<g>.kvs      every key, CRC32 over the whole file
-appendonly.<g>.aof    records since (slightly before) snapshot g
+snapshot.<g>.kvs      every key plus shard watermarks, CRC32 over the whole file
+appendonly.<g>.aof    records in generation g, with byte offsets
 ```
 
 `BGSAVE`, `BGREWRITEAOF`, or the AOF reaching `--aof-rewrite-min-size` (and the size of the last
 snapshot) starts a rewrite on a blocking thread:
 
 1. the writer fsyncs `appendonly.<g>.aof` and switches to `appendonly.<g+1>.aof`;
-2. the store is copied one shard at a time (lock held for a pointer copy per key) into
-   `snapshot.<g+1>.kvs.tmp`, fsynced, renamed, directory fsynced;
+2. the store is copied one shard at a time into `snapshot.<g+1>.kvs.tmp`; under each shard lock,
+   the writer records the current AOF position alongside that shard's data. The header stores the
+   source shard count and all marks, then the snapshot is fsynced, renamed, and its directory
+   fsynced;
 3. older generations are deleted.
 
-Writes are never paused. A write that lands during step 2 may be in both the snapshot and the new
-AOF, or only in the AOF; the replay rule makes both cases correct. No fork, so no copy-on-write
-memory spike.
+Writes are never paused. Recovery reads each record's starting offset and filters every sub-effect
+by the stable shard index and that shard's watermark. An effect before a shard's mark is already
+in its snapshot; an effect at or after the mark is replayed. Multi-key records and `FLUSHALL` are
+filtered per shard, and later generations replay unfiltered. Legacy v1/v2 snapshots use zero marks.
+No fork, so no copy-on-write memory spike.
 
-Snapshots use `KVDSNAP2`: each entry has a type tag (`0` for string, `1` for hash). Hash entries
-store a field count followed by length-delimited field/value pairs. The loader also accepts
-`KVDSNAP1`, treating every legacy entry as a string; unknown type tags are corruption.
+Snapshots use `KVDSNAP3`: the header stores the source shard count and each shard's AOF watermark;
+each entry has a type tag (`0` for string, `1` for hash, `2` for list).
+Hash entries store a field count followed by length-delimited field/value pairs; list entries store
+an element count and length-delimited elements in order. The loader also accepts `KVDSNAP1`
+(string-only) and `KVDSNAP2` (strings and hashes); unknown type tags are corruption.
 
 ### Recovery
 
@@ -247,12 +277,13 @@ On the client port the follower sends `PSYNC <id> <offset>` (`PSYNC ? -1` with n
 | Reply | When | Then |
 |---|---|---|
 | `+CONTINUE` | same leader id and the offset is still in the ring | journal records from that offset |
-| `+FULLRESYNC <id> <offset>` | otherwise | `FLUSHALL`, `SET` strings or `HSET` hash-field chunks (up to 1024 fields), `PEXPIREAT` for TTL hashes, `SYNCEND`, then journal records from `<offset>` |
+| `+FULLRESYNC <id> <offset>` | otherwise | `FLUSHALL`, `SET` strings, `HSET` hash-field chunks, or `RPUSH` list chunks (up to 1024 entries), `PEXPIREAT` for TTL collections, `SYNCEND`, then journal records from `<offset>` |
 
 A full resync notes the journal offset first and then copies one shard at a time while writes
-continue, exactly like a snapshot: whatever the copy missed is in the journal after the noted
-offset, and re-applying what it did not miss is harmless by the journal's replay rule. No fork,
-no pause, no file. While a follower loads the copy it answers reads with `-LOADING`.
+continue. After each shard's RESP dump, the leader sends `SYNCSHARD` with its shard count, index,
+and journal offset sampled under that shard lock. The follower flushes before the copy, loads the
+dump, and filters streamed effects per key using those marks until the stream offset passes all of
+them. No fork, no pause, no file. While a follower loads the copy it answers reads with `-LOADING`.
 
 The follower answers every batch with `REPLCONF ACK <offset>` after applying it **and** committing
 it under its own `--appendfsync` policy. A `__TXN` is one top-level RESP command in the same raw

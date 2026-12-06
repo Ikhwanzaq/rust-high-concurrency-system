@@ -15,15 +15,16 @@
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
+use tokio::sync::oneshot;
 
 use crate::journal::{clock, Effect, Journal};
 
@@ -36,6 +37,8 @@ pub enum StoreError {
     HashNotInteger,
     HashNotFloat,
     HashFloatNonFinite,
+    NoSuchKey,
+    IndexOutOfRange,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -70,6 +73,35 @@ impl fmt::Display for Eviction {
 
 const ENTRY_OVERHEAD: usize = 64;
 const FIELD_OVERHEAD: usize = 48;
+const LIST_ELEMENT_OVERHEAD: usize = 16;
+
+struct StableShardHasher(u64);
+
+impl Default for StableShardHasher {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for StableShardHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+}
+
+type StableShardBuildHasher = BuildHasherDefault<StableShardHasher>;
+
+fn stable_shard_hash(key: &[u8]) -> u64 {
+    let mut hasher = StableShardBuildHasher::default().build_hasher();
+    hasher.write(key);
+    hasher.finish()
+}
 const EVICTION_SAMPLES: usize = 5;
 const EVICTION_POOL: usize = 16;
 const EVICTION_SAMPLE_ROUNDS: usize = 2;
@@ -103,12 +135,20 @@ pub enum Ttl {
 pub enum Value {
     Str(Bytes),
     Hash(HashMap<Bytes, Bytes>),
+    List(VecDeque<Bytes>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueType {
     String,
     Hash,
+    List,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListSide {
+    Left,
+    Right,
 }
 
 struct Entry {
@@ -137,6 +177,13 @@ fn digest_entry(key: &Bytes, value: &Value, exp: Option<u64>) -> u64 {
                 fields_hash ^= item.finish();
             }
             fields_hash.hash(&mut entry);
+        }
+        Value::List(elements) => {
+            2u8.hash(&mut entry);
+            elements.len().hash(&mut entry);
+            for element in elements {
+                element.hash(&mut entry);
+            }
         }
     }
     exp.hash(&mut entry);
@@ -175,6 +222,7 @@ struct Shard {
     rng: u64,
     eviction_pool: Vec<(Bytes, Instant)>,
     watches: HashMap<Bytes, WatchSlot>,
+    blocked: HashMap<Bytes, VecDeque<Arc<ListWaiter>>>,
 }
 
 impl Shard {
@@ -187,6 +235,7 @@ impl Shard {
             rng: if rng == 0 { 0x9e37_79b9_7f4a_7c15 } else { rng },
             eviction_pool: Vec::new(),
             watches: HashMap::new(),
+            blocked: HashMap::new(),
         }
     }
 
@@ -227,6 +276,10 @@ impl Shard {
             Value::Hash(fields) => fields
                 .iter()
                 .map(|(field, val)| field.len() + val.len() + FIELD_OVERHEAD)
+                .sum(),
+            Value::List(elements) => elements
+                .iter()
+                .map(|element| element.len() + LIST_ELEMENT_OVERHEAD)
                 .sum(),
         }
     }
@@ -443,7 +496,6 @@ struct Padded(Mutex<Shard>);
 pub struct Store {
     shards: Box<[Padded]>,
     mask: usize,
-    hasher: RandomState,
     expired: AtomicU64,
     evicted: AtomicU64,
     maxmemory: usize,
@@ -452,6 +504,48 @@ pub struct Store {
     journal: Option<Arc<Journal>>,
     /// A replica never expires keys itself; see [`Store::set_replica`].
     replica: AtomicBool,
+    blocked_clients: AtomicU64,
+    blocked_served_total: AtomicU64,
+    blocked_timeouts_total: AtomicU64,
+}
+
+#[derive(Clone)]
+enum BlockedOp {
+    Pop {
+        keys: Vec<Bytes>,
+        side: ListSide,
+    },
+    Move {
+        src: Bytes,
+        dst: Bytes,
+        from: ListSide,
+        to: ListSide,
+    },
+}
+
+#[derive(Clone)]
+pub enum BlockedReply {
+    Pop(Bytes, Bytes),
+    Move(Bytes),
+}
+
+struct ListWaiter {
+    op: BlockedOp,
+    keys: Vec<Bytes>,
+    claimed: AtomicBool,
+    registered: AtomicBool,
+    sender: Mutex<Option<oneshot::Sender<Result<BlockedReply, StoreError>>>>,
+}
+
+struct WaiterGuard<'a> {
+    store: &'a Store,
+    waiter: Arc<ListWaiter>,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.store.unregister_waiter(&self.waiter);
+    }
 }
 
 enum EffectSink<'a> {
@@ -515,6 +609,100 @@ impl EffectSink<'_> {
         }
     }
 
+    fn list_push(&mut self, store: &Store, key: &[u8], values: &[Bytes], side: ListSide) {
+        if values.is_empty() {
+            return;
+        }
+        let left = side == ListSide::Left;
+        match self {
+            Self::Journal => store.log(|journal| journal.list_push(key, values, left)),
+            Self::Buffer(effects) => effects.push(Effect::ListPush {
+                key: Bytes::copy_from_slice(key),
+                values: values.to_vec(),
+                left,
+            }),
+        }
+    }
+
+    fn list_pop(&mut self, store: &Store, key: &[u8], count: usize, side: ListSide) {
+        let left = side == ListSide::Left;
+        match self {
+            Self::Journal => store.log(|journal| journal.list_pop(key, count, left)),
+            Self::Buffer(effects) => effects.push(Effect::ListPop {
+                key: Bytes::copy_from_slice(key),
+                count,
+                left,
+            }),
+        }
+    }
+
+    fn list_set(&mut self, store: &Store, key: &[u8], index: i64, value: &Bytes) {
+        match self {
+            Self::Journal => store.log(|journal| journal.list_set(key, index, value)),
+            Self::Buffer(effects) => effects.push(Effect::ListSet {
+                key: Bytes::copy_from_slice(key),
+                index,
+                value: value.clone(),
+            }),
+        }
+    }
+
+    fn list_trim(&mut self, store: &Store, key: &[u8], start: i64, stop: i64) {
+        match self {
+            Self::Journal => store.log(|journal| journal.list_trim(key, start, stop)),
+            Self::Buffer(effects) => effects.push(Effect::ListTrim {
+                key: Bytes::copy_from_slice(key),
+                start,
+                stop,
+            }),
+        }
+    }
+
+    fn list_rem(&mut self, store: &Store, key: &[u8], count: i64, value: &[u8]) {
+        match self {
+            Self::Journal => store.log(|journal| journal.list_rem(key, count, value)),
+            Self::Buffer(effects) => effects.push(Effect::ListRem {
+                key: Bytes::copy_from_slice(key),
+                count,
+                value: Bytes::copy_from_slice(value),
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_move(
+        &mut self,
+        store: &Store,
+        src: &[u8],
+        dst: &[u8],
+        from: ListSide,
+        to: ListSide,
+        value: &Bytes,
+        restore_exp: Option<u64>,
+    ) {
+        let from_left = from == ListSide::Left;
+        let to_left = to == ListSide::Left;
+        let mut effects = vec![
+            Effect::ListPop {
+                key: Bytes::copy_from_slice(src),
+                count: 1,
+                left: from_left,
+            },
+            Effect::ListPush {
+                key: Bytes::copy_from_slice(dst),
+                values: vec![value.clone()],
+                left: to_left,
+            },
+        ];
+        if let Some(exp) = restore_exp {
+            effects.push(Effect::ExpireAt(Bytes::copy_from_slice(dst), exp));
+        }
+        match self {
+            Self::Journal => store.log(|journal| journal.txn(&effects)),
+            Self::Buffer(buffer) => buffer.extend(effects),
+        }
+    }
+
     fn expire_at(&mut self, store: &Store, key: &[u8], at: Instant) {
         match self {
             Self::Journal => store.log(|journal| journal.expire_at(key, at)),
@@ -574,7 +762,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Str(val) => Ok(Some(val.clone())),
-            Value::Hash(_) => Err(StoreError::WrongType),
+            Value::Hash(_) | Value::List(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -592,7 +780,7 @@ impl Shard {
                 entry.last_access = now;
                 let val = match &entry.val {
                     Value::Str(val) => val.clone(),
-                    Value::Hash(_) => return Err(StoreError::WrongType),
+                    Value::Hash(_) | Value::List(_) => return Err(StoreError::WrongType),
                 };
                 Some((val, entry.exp))
             }
@@ -652,7 +840,7 @@ impl Shard {
                 (
                     parse_i64(match &entry.val {
                         Value::Str(val) => val,
-                        Value::Hash(_) => return Err(StoreError::WrongType),
+                        Value::Hash(_) | Value::List(_) => return Err(StoreError::WrongType),
                     })
                     .ok_or(StoreError::NotInteger)?,
                     entry.exp,
@@ -704,6 +892,7 @@ impl Shard {
         Some(match &entry.val {
             Value::Str(_) => ValueType::String,
             Value::Hash(_) => ValueType::Hash,
+            Value::List(_) => ValueType::List,
         })
     }
 
@@ -721,7 +910,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.get(field).cloned()),
-            Value::Str(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -742,7 +931,7 @@ impl Shard {
                 .iter()
                 .map(|field| fields.get(field).cloned())
                 .collect()),
-            Value::Str(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -762,7 +951,7 @@ impl Shard {
                 .iter()
                 .map(|(field, val)| (field.clone(), val.clone()))
                 .collect()),
-            Value::Str(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -779,7 +968,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.len()),
-            Value::Str(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -797,7 +986,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.contains_key(field)),
-            Value::Str(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -944,6 +1133,407 @@ impl Shard {
         Ok(removed.len() as i64)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn list_push(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        values: Vec<Bytes>,
+        side: ListSide,
+        only_existing: bool,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<usize>, StoreError> {
+        let extra = values.iter().try_fold(0usize, |size, value| {
+            size.checked_add(value.len())?
+                .checked_add(LIST_ELEMENT_OVERHEAD)
+        });
+        let extra = extra.ok_or(StoreError::Oom)?;
+        let exists = match self.live(&key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                if !matches!(&entry.val, Value::List(_)) {
+                    return Err(StoreError::WrongType);
+                }
+                true
+            }
+            None if only_existing => return Ok(None),
+            None => false,
+        };
+        if values.is_empty() {
+            return Ok(Some(self.map.get(&key).map_or(
+                0,
+                |entry| match &entry.val {
+                    Value::List(elements) => elements.len(),
+                    _ => 0,
+                },
+            )));
+        }
+        let add = if exists {
+            extra
+        } else {
+            key.len()
+                .checked_add(ENTRY_OVERHEAD)
+                .and_then(|size| size.checked_add(extra))
+                .ok_or(StoreError::Oom)?
+        };
+        let target_used = self.used.checked_add(add).ok_or(StoreError::Oom)?;
+        let victims = if let Some(budget) = st.budget {
+            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
+                .ok_or(StoreError::Oom)?
+        } else {
+            Vec::new()
+        };
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.list_push(st, &key, &values, side);
+        let len = if exists {
+            let entry = self.map.get_mut(&key).expect("live list");
+            let Value::List(elements) = &mut entry.val else {
+                unreachable!("list type changed while shard was locked");
+            };
+            for value in values {
+                match side {
+                    ListSide::Left => elements.push_front(value),
+                    ListSide::Right => elements.push_back(value),
+                }
+            }
+            entry.last_access = now;
+            self.used += extra;
+            elements.len()
+        } else {
+            let mut elements = VecDeque::with_capacity(values.len());
+            for value in values {
+                match side {
+                    ListSide::Left => elements.push_front(value),
+                    ListSide::Right => elements.push_back(value),
+                }
+            }
+            let len = elements.len();
+            self.insert(key.clone(), Value::List(elements), None, now);
+            len
+        };
+        if exists {
+            self.bump_watch(&key);
+        }
+        Ok(Some(len))
+    }
+
+    fn list_pop(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        count: usize,
+        side: ListSide,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<Vec<Bytes>>, StoreError> {
+        let (len, values, removed_size) = {
+            let Some(entry) = self.live(key, now, st, sink) else {
+                return Ok(None);
+            };
+            entry.last_access = now;
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            let actual = count.min(elements.len());
+            let values = match side {
+                ListSide::Left => elements.iter().take(actual).cloned().collect::<Vec<_>>(),
+                ListSide::Right => elements
+                    .iter()
+                    .rev()
+                    .take(actual)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            };
+            let removed_size: usize = values
+                .iter()
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum();
+            (elements.len(), values, removed_size)
+        };
+        if values.is_empty() {
+            return Ok(Some(values));
+        }
+        sink.list_pop(st, key, count, side);
+        if values.len() == len {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("live list");
+            let Value::List(elements) = &mut entry.val else {
+                unreachable!("list type changed while shard was locked");
+            };
+            for _ in 0..values.len() {
+                match side {
+                    ListSide::Left => {
+                        elements.pop_front();
+                    }
+                    ListSide::Right => {
+                        elements.pop_back();
+                    }
+                }
+            }
+            entry.last_access = now;
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+        Ok(Some(values))
+    }
+
+    fn list_len(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<usize, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::List(elements) => Ok(elements.len()),
+            _ => Err(StoreError::WrongType),
+        }
+    }
+
+    fn list_range(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Vec<Bytes>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(Vec::new());
+        };
+        entry.last_access = now;
+        let Value::List(elements) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some((first, last)) = list_range_bounds(start, stop, elements.len()) else {
+            return Ok(Vec::new());
+        };
+        Ok(elements
+            .iter()
+            .skip(first)
+            .take(last - first + 1)
+            .cloned()
+            .collect())
+    }
+
+    fn list_index(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        index: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        let Value::List(elements) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        Ok(normalize_list_index(index, elements.len()).and_then(|i| elements.get(i).cloned()))
+    }
+
+    fn list_set(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        index: i64,
+        value: Bytes,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
+        let position = {
+            let Some(entry) = self.live(key, now, st, sink) else {
+                return Err(StoreError::NoSuchKey);
+            };
+            entry.last_access = now;
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            normalize_list_index(index, elements.len()).ok_or(StoreError::IndexOutOfRange)?
+        };
+        let old_size = match &self.map.get(key).expect("live list").val {
+            Value::List(elements) => elements[position].len(),
+            _ => unreachable!("list type changed while shard was locked"),
+        };
+        let new_size = value.len();
+        let target_used = self
+            .used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+            .ok_or(StoreError::Oom)?;
+        let victims = if new_size > old_size {
+            if let Some(budget) = st.budget {
+                self.eviction_plan(
+                    target_used,
+                    &[Bytes::copy_from_slice(key)],
+                    budget,
+                    st.eviction,
+                )
+                .ok_or(StoreError::Oom)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.list_set(st, key, index, &value);
+        let entry = self.map.get_mut(key).expect("live list");
+        let Value::List(elements) = &mut entry.val else {
+            unreachable!("list type changed while shard was locked");
+        };
+        elements[position] = value;
+        entry.last_access = now;
+        self.used = self
+            .used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+            .expect("validated list size");
+        self.bump_watch(key);
+        Ok(())
+    }
+
+    fn list_trim(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
+        let keep = {
+            let Some(entry) = self.live(key, now, st, sink) else {
+                return Ok(());
+            };
+            entry.last_access = now;
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            match list_range_bounds(start, stop, elements.len()) {
+                None => (0, 0, true),
+                Some((first, last)) if first == 0 && last + 1 == elements.len() => return Ok(()),
+                Some((first, last)) => (first, last + 1, false),
+            }
+        };
+        sink.list_trim(st, key, start, stop);
+        let (first, end, empty) = keep;
+        if empty {
+            self.remove(key);
+            return Ok(());
+        }
+        let entry = self.map.get_mut(key).expect("live list");
+        let Value::List(elements) = &mut entry.val else {
+            unreachable!("list type changed while shard was locked");
+        };
+        let kept = elements
+            .iter()
+            .skip(first)
+            .take(end - first)
+            .cloned()
+            .collect::<VecDeque<_>>();
+        let removed_size = elements
+            .iter()
+            .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+            .sum::<usize>()
+            - kept
+                .iter()
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum::<usize>();
+        if kept.is_empty() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("live list");
+            entry.val = Value::List(kept);
+            entry.last_access = now;
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+        Ok(())
+    }
+
+    fn list_rem(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        count: i64,
+        value: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<usize, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::List(elements) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let limit = if count == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX)
+        };
+        let mut removed = 0usize;
+        let mut removed_size = 0usize;
+        let mut kept = VecDeque::with_capacity(elements.len());
+        if count < 0 {
+            let mut reverse = VecDeque::with_capacity(elements.len());
+            for element in elements.iter().rev() {
+                if element.as_ref() == value && removed < limit {
+                    removed += 1;
+                    removed_size += element.len() + LIST_ELEMENT_OVERHEAD;
+                } else {
+                    reverse.push_back(element.clone());
+                }
+            }
+            kept.extend(reverse.into_iter().rev());
+        } else {
+            for element in elements {
+                if element.as_ref() == value && removed < limit {
+                    removed += 1;
+                    removed_size += element.len() + LIST_ELEMENT_OVERHEAD;
+                } else {
+                    kept.push_back(element.clone());
+                }
+            }
+        }
+        if removed == 0 {
+            return Ok(0);
+        }
+        sink.list_rem(st, key, count, value);
+        if kept.is_empty() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("live list");
+            entry.val = Value::List(kept);
+            entry.last_access = now;
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+        Ok(removed)
+    }
+
     fn hincrby(
         &mut self,
         st: &Store,
@@ -1053,6 +1643,186 @@ impl Shard {
         }
     }
 
+    fn apply_list_push(&mut self, key: Bytes, values: &[Bytes], left: bool, now: Instant) {
+        match self.map.get_mut(&key) {
+            Some(entry) => {
+                let Value::List(elements) = &mut entry.val else {
+                    panic!("LPUSH/RPUSH journal record applied to a non-list key");
+                };
+                for value in values {
+                    if left {
+                        elements.push_front(value.clone());
+                    } else {
+                        elements.push_back(value.clone());
+                    }
+                    self.used += value.len() + LIST_ELEMENT_OVERHEAD;
+                }
+                entry.last_access = now;
+                self.bump_watch(&key);
+            }
+            None => {
+                let mut elements = VecDeque::with_capacity(values.len());
+                for value in values {
+                    if left {
+                        elements.push_front(value.clone());
+                    } else {
+                        elements.push_back(value.clone());
+                    }
+                }
+                self.insert(key, Value::List(elements), None, now);
+            }
+        }
+    }
+
+    fn apply_list_pop(&mut self, key: &[u8], count: usize, left: bool) {
+        let Some(entry) = self.map.get(key) else {
+            self.bump_watch(key);
+            return;
+        };
+        let Value::List(elements) = &entry.val else {
+            panic!("LPOP/RPOP journal record applied to a non-list key");
+        };
+        let count = count.min(elements.len());
+        if count == 0 {
+            return;
+        }
+        let removed_size = match left {
+            true => elements
+                .iter()
+                .take(count)
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum::<usize>(),
+            false => elements
+                .iter()
+                .rev()
+                .take(count)
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum::<usize>(),
+        };
+        if count == elements.len() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("list exists");
+            let Value::List(elements) = &mut entry.val else {
+                unreachable!("list type changed while shard was locked");
+            };
+            for _ in 0..count {
+                if left {
+                    elements.pop_front();
+                } else {
+                    elements.pop_back();
+                }
+            }
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_list_set(&mut self, key: &[u8], index: i64, value: &Bytes) {
+        let Some(entry) = self.map.get_mut(key) else {
+            panic!("LSET journal record applied to a missing key");
+        };
+        let Value::List(elements) = &mut entry.val else {
+            panic!("LSET journal record applied to a non-list key");
+        };
+        let index = normalize_list_index(index, elements.len())
+            .expect("valid LSET index in journal record");
+        let old_size = elements[index].len();
+        elements[index] = value.clone();
+        self.used = self.used - old_size + value.len();
+        self.bump_watch(key);
+    }
+
+    fn apply_list_trim(&mut self, key: &[u8], start: i64, stop: i64) {
+        let Some(entry) = self.map.get(key) else {
+            return;
+        };
+        let Value::List(elements) = &entry.val else {
+            panic!("LTRIM journal record applied to a non-list key");
+        };
+        let Some((first, last)) = list_range_bounds(start, stop, elements.len()) else {
+            self.remove(key);
+            return;
+        };
+        if first == 0 && last + 1 == elements.len() {
+            return;
+        }
+        let kept = elements
+            .iter()
+            .skip(first)
+            .take(last - first + 1)
+            .cloned()
+            .collect::<VecDeque<_>>();
+        let old_size = elements
+            .iter()
+            .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+            .sum::<usize>();
+        if kept.is_empty() {
+            self.remove(key);
+        } else {
+            let new_size = kept
+                .iter()
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum::<usize>();
+            let entry = self.map.get_mut(key).expect("list exists");
+            entry.val = Value::List(kept);
+            self.used -= old_size - new_size;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_list_rem(&mut self, key: &[u8], count: i64, value: &[u8]) {
+        let Some(entry) = self.map.get(key) else {
+            return;
+        };
+        let Value::List(elements) = &entry.val else {
+            panic!("LREM journal record applied to a non-list key");
+        };
+        let limit = if count == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX)
+        };
+        let mut removed = 0usize;
+        let mut kept = VecDeque::with_capacity(elements.len());
+        if count < 0 {
+            let mut reverse = VecDeque::with_capacity(elements.len());
+            for element in elements.iter().rev() {
+                if element.as_ref() == value && removed < limit {
+                    removed += 1;
+                } else {
+                    reverse.push_back(element.clone());
+                }
+            }
+            kept.extend(reverse.into_iter().rev());
+        } else {
+            for element in elements {
+                if element.as_ref() == value && removed < limit {
+                    removed += 1;
+                } else {
+                    kept.push_back(element.clone());
+                }
+            }
+        }
+        if removed == 0 {
+            return;
+        }
+        let removed_size = elements
+            .iter()
+            .filter(|element| element.as_ref() == value)
+            .take(removed)
+            .map(|element| element.len() + LIST_ELEMENT_OVERHEAD)
+            .sum::<usize>();
+        if kept.is_empty() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("list exists");
+            entry.val = Value::List(kept);
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+    }
+
     fn del_key(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> bool {
         if self.live(key, now, st, sink).is_some() {
             self.remove(key);
@@ -1079,7 +1849,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Str(val) => Ok(Some(val.clone())),
-            Value::Hash(_) => Err(StoreError::WrongType),
+            Value::Hash(_) | Value::List(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -1185,7 +1955,6 @@ impl Store {
                 .map(|i| Padded(Mutex::new(Shard::new(hasher.hash_one(i)))))
                 .collect(),
             mask: n - 1,
-            hasher,
             expired: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             maxmemory,
@@ -1193,6 +1962,9 @@ impl Store {
             eviction,
             journal,
             replica: AtomicBool::new(false),
+            blocked_clients: AtomicU64::new(0),
+            blocked_served_total: AtomicU64::new(0),
+            blocked_timeouts_total: AtomicU64::new(0),
         }
     }
 
@@ -1227,8 +1999,83 @@ impl Store {
     }
 
     pub fn shard_of(&self, key: &[u8]) -> usize {
-        // High bits: HashMap uses the low bits of its own (different) hash.
-        (self.hasher.hash_one(key) >> 32) as usize & self.mask
+        stable_shard_hash(key) as usize & self.mask
+    }
+
+    pub fn shard_for_count(key: &[u8], shard_count: usize) -> usize {
+        assert!(shard_count.is_power_of_two());
+        stable_shard_hash(key) as usize & (shard_count - 1)
+    }
+
+    pub fn filter_effect_by_watermark(
+        &self,
+        effect: Effect,
+        offset: u64,
+        shard_count: usize,
+        marks: &[u64],
+    ) -> Option<Effect> {
+        assert_eq!(marks.len(), shard_count);
+        let keep = |key: &[u8]| offset >= marks[Self::shard_for_count(key, shard_count)];
+        match effect {
+            Effect::Set { key, val, exp } => keep(&key).then_some(Effect::Set { key, val, exp }),
+            Effect::HSet { key, fields } => keep(&key).then_some(Effect::HSet { key, fields }),
+            Effect::HDel { key, fields } => keep(&key).then_some(Effect::HDel { key, fields }),
+            Effect::ListPush { key, values, left } => {
+                keep(&key).then_some(Effect::ListPush { key, values, left })
+            }
+            Effect::ListPop { key, count, left } => {
+                keep(&key).then_some(Effect::ListPop { key, count, left })
+            }
+            Effect::ListSet { key, index, value } => {
+                keep(&key).then_some(Effect::ListSet { key, index, value })
+            }
+            Effect::ListTrim { key, start, stop } => {
+                keep(&key).then_some(Effect::ListTrim { key, start, stop })
+            }
+            Effect::ListRem { key, count, value } => {
+                keep(&key).then_some(Effect::ListRem { key, count, value })
+            }
+            Effect::ExpireAt(key, ms) => keep(&key).then_some(Effect::ExpireAt(key, ms)),
+            Effect::Persist(key) => keep(&key).then_some(Effect::Persist(key)),
+            Effect::MSet(pairs) => {
+                let pairs: Vec<_> = pairs.into_iter().filter(|(key, _)| keep(key)).collect();
+                if pairs.is_empty() {
+                    return None;
+                }
+                Some(Effect::MSet(pairs))
+            }
+            Effect::Del(keys) => {
+                let keys: Vec<_> = keys.into_iter().filter(|key| keep(key)).collect();
+                if keys.is_empty() {
+                    return None;
+                }
+                Some(Effect::Del(keys))
+            }
+            Effect::Flush => {
+                let shards: Vec<_> = marks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(shard, mark)| (offset >= *mark).then_some(shard))
+                    .collect();
+                if shards.is_empty() {
+                    return None;
+                }
+                Some(Effect::FlushShards(shards))
+            }
+            Effect::Txn(effects) => {
+                let effects: Vec<_> = effects
+                    .into_iter()
+                    .filter_map(|effect| {
+                        self.filter_effect_by_watermark(effect, offset, shard_count, marks)
+                    })
+                    .collect();
+                if effects.is_empty() {
+                    return None;
+                }
+                Some(Effect::Txn(effects))
+            }
+            Effect::FlushShards(_) => None,
+        }
     }
 
     fn lock(&self, key: &[u8]) -> MutexGuard<'_, Shard> {
@@ -1408,6 +2255,384 @@ impl Store {
     }
 
     /// `SET`. Returns whether the value was written and the previous value.
+    pub fn blocked_clients(&self) -> u64 {
+        self.blocked_clients.load(Relaxed)
+    }
+
+    pub fn blocked_served_total(&self) -> u64 {
+        self.blocked_served_total.load(Relaxed)
+    }
+
+    pub fn blocked_timeouts_total(&self) -> u64 {
+        self.blocked_timeouts_total.load(Relaxed)
+    }
+
+    pub async fn blocking_pop(
+        &self,
+        keys: Vec<Bytes>,
+        side: ListSide,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, Bytes)>, StoreError> {
+        match self.block(BlockedOp::Pop { keys, side }, timeout).await? {
+            Some(BlockedReply::Pop(key, value)) => Ok(Some((key, value))),
+            None => Ok(None),
+            Some(BlockedReply::Move(_)) => unreachable!("blocking pop waiter received move"),
+        }
+    }
+
+    pub async fn blocking_move(
+        &self,
+        src: Bytes,
+        dst: Bytes,
+        from: ListSide,
+        to: ListSide,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Bytes>, StoreError> {
+        match self
+            .block(BlockedOp::Move { src, dst, from, to }, timeout)
+            .await?
+        {
+            Some(BlockedReply::Move(value)) => Ok(Some(value)),
+            None => Ok(None),
+            Some(BlockedReply::Pop(_, _)) => unreachable!("blocking move waiter received pop"),
+        }
+    }
+
+    async fn block(
+        &self,
+        op: BlockedOp,
+        timeout: Option<Duration>,
+    ) -> Result<Option<BlockedReply>, StoreError> {
+        let lock_keys = match &op {
+            BlockedOp::Pop { keys, .. } => keys.clone(),
+            BlockedOp::Move { src, dst, .. } => vec![src.clone(), dst.clone()],
+        };
+        let queue_keys = match &op {
+            BlockedOp::Pop { keys, .. } => keys.iter().fold(Vec::new(), |mut unique, key| {
+                if !unique.contains(key) {
+                    unique.push(key.clone());
+                }
+                unique
+            }),
+            BlockedOp::Move { src, .. } => vec![src.clone()],
+        };
+        let (waiter, mut receiver) = {
+            let mut txn = self.txn(&lock_keys, false);
+            let now = Instant::now();
+            let has_waiters = queue_keys.iter().any(|key| {
+                txn.locked
+                    .shard_id(self.shard_of(key))
+                    .blocked
+                    .get(key)
+                    .is_some_and(|queue| !queue.is_empty())
+            });
+            let immediate = if has_waiters {
+                None
+            } else {
+                match &op {
+                    BlockedOp::Pop { keys, side } => {
+                        let mut result = None;
+                        for key in keys {
+                            if let Some(values) = txn.list_pop(key, 1, *side, now)? {
+                                if let Some(value) = values.into_iter().next() {
+                                    result = Some(BlockedReply::Pop(key.clone(), value));
+                                    break;
+                                }
+                            }
+                        }
+                        result
+                    }
+                    BlockedOp::Move { src, dst, from, to } => txn
+                        .list_move(src, dst, *from, *to, now)?
+                        .map(BlockedReply::Move),
+                }
+            };
+            if immediate.is_some() {
+                return Ok(immediate);
+            }
+
+            let (sender, receiver) = oneshot::channel();
+            let waiter = Arc::new(ListWaiter {
+                op,
+                keys: queue_keys,
+                claimed: AtomicBool::new(false),
+                registered: AtomicBool::new(true),
+                sender: Mutex::new(Some(sender)),
+            });
+            for key in &waiter.keys {
+                txn.locked
+                    .shard_id(self.shard_of(key))
+                    .blocked
+                    .entry(key.clone())
+                    .or_default()
+                    .push_back(waiter.clone());
+            }
+            self.blocked_clients.fetch_add(1, Relaxed);
+            (waiter, receiver)
+        };
+        let _guard = WaiterGuard {
+            store: self,
+            waiter: waiter.clone(),
+        };
+        for key in &waiter.keys {
+            self.serve_blocked(key);
+        }
+        let result = match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, &mut receiver).await {
+                Ok(result) => result.ok(),
+                Err(_) => {
+                    let mut sender = waiter.sender.lock();
+                    match receiver.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(_) => {
+                            sender.take();
+                            self.blocked_timeouts_total.fetch_add(1, Relaxed);
+                            None
+                        }
+                    }
+                }
+            },
+            None => receiver.await.ok(),
+        };
+        match result {
+            Some(result) => result.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn unregister_waiter(&self, waiter: &ListWaiter) {
+        if !waiter.registered.swap(false, Relaxed) {
+            return;
+        }
+        for key in &waiter.keys {
+            let mut shard = self.lock(key);
+            if let Some(queue) = shard.blocked.get_mut(key) {
+                queue.retain(|entry| !std::ptr::eq(Arc::as_ptr(entry), waiter));
+                if queue.is_empty() {
+                    shard.blocked.remove(key);
+                }
+            }
+        }
+        self.blocked_clients.fetch_sub(1, Relaxed);
+    }
+
+    pub(crate) fn serve_blocked(&self, key: &[u8]) {
+        loop {
+            let waiter = {
+                let shard = self.lock(key);
+                shard.blocked.get(key).and_then(VecDeque::front).cloned()
+            };
+            let Some(waiter) = waiter else { return };
+            if waiter
+                .claimed
+                .compare_exchange(false, true, Relaxed, Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            let keys = match &waiter.op {
+                BlockedOp::Pop { keys, .. } => keys.clone(),
+                BlockedOp::Move { src, dst, .. } => vec![src.clone(), dst.clone()],
+            };
+            let mut txn = self.txn(&keys, false);
+            let base = txn.effects.len();
+            let now = Instant::now();
+            let operation = match &waiter.op {
+                BlockedOp::Pop { keys, side } => {
+                    let mut result = None;
+                    for key in keys {
+                        let queue_head = txn
+                            .locked
+                            .shard_id(self.shard_of(key))
+                            .blocked
+                            .get(key)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|front| Arc::ptr_eq(front, &waiter));
+                        if !queue_head {
+                            continue;
+                        }
+                        match txn.list_pop(key, 1, *side, now) {
+                            Ok(Some(mut values)) if !values.is_empty() => {
+                                result =
+                                    Some((BlockedReply::Pop(key.clone(), values.remove(0)), 0));
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                let sender = waiter.sender.lock().take();
+                                drop(txn);
+                                if let Some(sender) = sender {
+                                    let _ = sender.send(Err(error));
+                                }
+                                self.unregister_waiter(&waiter);
+                                return;
+                            }
+                        }
+                    }
+                    result.map(|(reply, _)| reply)
+                }
+                BlockedOp::Move { src, dst, from, to } => {
+                    match txn.list_move(src, dst, *from, *to, now) {
+                        Ok(value) => value.map(BlockedReply::Move),
+                        Err(error) => {
+                            let sender = waiter.sender.lock().take();
+                            drop(txn);
+                            if let Some(sender) = sender {
+                                let _ = sender.send(Err(error));
+                            }
+                            self.unregister_waiter(&waiter);
+                            return;
+                        }
+                    }
+                }
+            };
+            let Some(reply) = operation else {
+                waiter.claimed.store(false, Relaxed);
+                return;
+            };
+            let sent = {
+                let mut sender = waiter.sender.lock();
+                sender
+                    .take()
+                    .is_some_and(|sender| sender.send(Ok(reply.clone())).is_ok())
+            };
+            if !sent {
+                match (&waiter.op, reply) {
+                    (BlockedOp::Pop { side, .. }, BlockedReply::Pop(key, value)) => {
+                        let _ = txn.list_push(key, vec![value], *side, false, now);
+                    }
+                    (BlockedOp::Move { src, dst, from, to }, BlockedReply::Move(_)) => {
+                        let _ = txn.list_move(dst, src, *to, *from, now);
+                    }
+                    _ => unreachable!("waiter reply and operation differ"),
+                }
+                txn.effects.truncate(base);
+            }
+            drop(txn);
+            if sent {
+                self.blocked_served_total.fetch_add(1, Relaxed);
+            }
+            self.unregister_waiter(&waiter);
+            if !sent {
+                return;
+            }
+        }
+    }
+
+    pub fn list_push(
+        &self,
+        key: Bytes,
+        values: Vec<Bytes>,
+        side: ListSide,
+        only_existing: bool,
+        now: Instant,
+    ) -> Result<Option<usize>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        let ready = !values.is_empty();
+        let ready_key = key.clone();
+        let result =
+            self.lock(&key)
+                .list_push(self, key, values, side, only_existing, now, &mut sink);
+        if ready && result.is_ok() {
+            self.serve_blocked(&ready_key);
+        }
+        result
+    }
+
+    pub fn list_pop(
+        &self,
+        key: &[u8],
+        count: usize,
+        side: ListSide,
+        now: Instant,
+    ) -> Result<Option<Vec<Bytes>>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_pop(self, key, count, side, now, &mut sink)
+    }
+
+    pub fn list_len(&self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).list_len(self, key, now, &mut sink)
+    }
+
+    pub fn list_range(
+        &self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+    ) -> Result<Vec<Bytes>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_range(self, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_index(
+        &self,
+        key: &[u8],
+        index: i64,
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).list_index(self, key, index, now, &mut sink)
+    }
+
+    pub fn list_set(
+        &self,
+        key: &[u8],
+        index: i64,
+        value: Bytes,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_set(self, key, index, value, now, &mut sink)
+    }
+
+    pub fn list_trim(
+        &self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_trim(self, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_rem(
+        &self,
+        key: &[u8],
+        count: i64,
+        value: &[u8],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_rem(self, key, count, value, now, &mut sink)
+    }
+
+    pub fn list_move(
+        &self,
+        src: Bytes,
+        dst: Bytes,
+        from: ListSide,
+        to: ListSide,
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let keys = [src.clone(), dst.clone()];
+        let result = {
+            let mut txn = self.txn(&keys, false);
+            txn.list_move(&src, &dst, from, to, now)
+        };
+        if result.as_ref().is_ok_and(Option::is_some) {
+            self.serve_blocked(&dst);
+        }
+        result
+    }
+
     pub fn set(
         &self,
         key: Bytes,
@@ -1489,7 +2714,7 @@ impl Store {
             let shard = m.shard_id(self.shard_of(key));
             if shard
                 .live(key, now, self, sink)
-                .is_some_and(|entry| matches!(&entry.val, Value::Hash(_)))
+                .is_some_and(|entry| matches!(&entry.val, Value::Hash(_) | Value::List(_)))
             {
                 return Err(StoreError::WrongType);
             }
@@ -1650,6 +2875,31 @@ impl Store {
                 self.log(|j| j.hdel(&key, &fields));
                 s.apply_hdel(&key, &fields);
             }
+            Effect::ListPush { key, values, left } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_push(&key, &values, left));
+                s.apply_list_push(key, &values, left, Instant::now());
+            }
+            Effect::ListPop { key, count, left } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_pop(&key, count, left));
+                s.apply_list_pop(&key, count, left);
+            }
+            Effect::ListSet { key, index, value } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_set(&key, index, &value));
+                s.apply_list_set(&key, index, &value);
+            }
+            Effect::ListTrim { key, start, stop } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_trim(&key, start, stop));
+                s.apply_list_trim(&key, start, stop);
+            }
+            Effect::ListRem { key, count, value } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_rem(&key, count, &value));
+                s.apply_list_rem(&key, count, &value);
+            }
             Effect::Del(keys) => {
                 let mut m = self.lock_many(&keys);
                 self.log(|j| j.del(&keys));
@@ -1685,6 +2935,9 @@ impl Store {
                 }
             }
             Effect::Flush => self.flush(),
+            Effect::FlushShards(shards) => {
+                self.apply_txn(vec![Effect::FlushShards(shards)]);
+            }
             Effect::Txn(effects) => self.apply_txn(effects),
         }
     }
@@ -1697,11 +2950,16 @@ impl Store {
                 Effect::Set { key, .. }
                 | Effect::HSet { key, .. }
                 | Effect::HDel { key, .. }
+                | Effect::ListPush { key, .. }
+                | Effect::ListPop { key, .. }
+                | Effect::ListSet { key, .. }
+                | Effect::ListTrim { key, .. }
+                | Effect::ListRem { key, .. }
                 | Effect::ExpireAt(key, _)
                 | Effect::Persist(key) => keys.push(key.clone()),
                 Effect::MSet(pairs) => keys.extend(pairs.iter().map(|(key, _)| key.clone())),
                 Effect::Del(del_keys) => keys.extend(del_keys.iter().cloned()),
-                Effect::Flush => global = true,
+                Effect::Flush | Effect::FlushShards(_) => global = true,
                 Effect::Txn(_) => unreachable!("nested transaction effect"),
             }
         }
@@ -1745,8 +3003,18 @@ impl Store {
     /// Values are reference-counted, so the lock is held for a pointer copy
     /// per key, and only for this shard.
     pub fn dump_shard(&self, i: usize) -> Vec<(Bytes, Value, Option<u64>)> {
+        self.dump_shard_with_marker(i, || ()).0
+    }
+
+    pub fn dump_shard_with_marker<T>(
+        &self,
+        i: usize,
+        marker: impl FnOnce() -> T,
+    ) -> (Vec<(Bytes, Value, Option<u64>)>, T) {
         let s = self.shards[i].0.lock();
-        s.map
+        let marker = marker();
+        let entries = s
+            .map
             .iter()
             .map(|(k, e)| {
                 (
@@ -1755,7 +3023,8 @@ impl Store {
                     e.exp.map(|at| clock().unix_ms(at)),
                 )
             })
-            .collect()
+            .collect();
+        (entries, marker)
     }
 
     /// Inserts a snapshot entry without journalling it.
@@ -1968,6 +3237,296 @@ impl Txn<'_> {
             .hincrbyfloat(store, key, field, delta, now, &mut sink)
     }
 
+    pub fn list_push(
+        &mut self,
+        key: Bytes,
+        values: Vec<Bytes>,
+        side: ListSide,
+        only_existing: bool,
+        now: Instant,
+    ) -> Result<Option<usize>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked.shard_id(store.shard_of(&key)).list_push(
+            store,
+            key,
+            values,
+            side,
+            only_existing,
+            now,
+            &mut sink,
+        )
+    }
+
+    pub fn list_pop(
+        &mut self,
+        key: &[u8],
+        count: usize,
+        side: ListSide,
+        now: Instant,
+    ) -> Result<Option<Vec<Bytes>>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_pop(store, key, count, side, now, &mut sink)
+    }
+
+    pub fn list_len(&mut self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_len(store, key, now, &mut sink)
+    }
+
+    pub fn list_range(
+        &mut self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+    ) -> Result<Vec<Bytes>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_range(store, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_index(
+        &mut self,
+        key: &[u8],
+        index: i64,
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_index(store, key, index, now, &mut sink)
+    }
+
+    pub fn list_set(
+        &mut self,
+        key: &[u8],
+        index: i64,
+        value: Bytes,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_set(store, key, index, value, now, &mut sink)
+    }
+
+    pub fn list_trim(
+        &mut self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_trim(store, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_rem(
+        &mut self,
+        key: &[u8],
+        count: i64,
+        value: &[u8],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_rem(store, key, count, value, now, &mut sink)
+    }
+
+    pub fn list_move(
+        &mut self,
+        src: &[u8],
+        dst: &[u8],
+        from: ListSide,
+        to: ListSide,
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let store = self.store;
+        let src_id = store.shard_of(src);
+        let dst_id = store.shard_of(dst);
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        if src == dst {
+            let shard = self.locked.shard_id(src_id);
+            let Some(entry) = shard.live(src, now, store, &mut sink) else {
+                return Ok(None);
+            };
+            let restore_exp = match &entry.val {
+                Value::List(elements) if elements.len() == 1 => {
+                    entry.exp.map(|at| clock().unix_ms(at))
+                }
+                _ => None,
+            };
+            let Value::List(elements) = &mut entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            let value = match from {
+                ListSide::Left => elements.pop_front(),
+                ListSide::Right => elements.pop_back(),
+            };
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            match to {
+                ListSide::Left => elements.push_front(value.clone()),
+                ListSide::Right => elements.push_back(value.clone()),
+            }
+            entry.last_access = now;
+            shard.bump_watch(src);
+            sink.list_move(store, src, dst, from, to, &value, restore_exp);
+            return Ok(Some(value));
+        }
+
+        let (value, source_len) = {
+            let shard = self.locked.shard_id(src_id);
+            let Some(entry) = shard.live(src, now, store, &mut sink) else {
+                return Ok(None);
+            };
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            (
+                match from {
+                    ListSide::Left => elements.front().cloned(),
+                    ListSide::Right => elements.back().cloned(),
+                },
+                elements.len(),
+            )
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let dest_exists = {
+            let shard = self.locked.shard_id(dst_id);
+            if let Some(entry) = shard.live(dst, now, store, &mut sink) {
+                if !matches!(&entry.val, Value::List(_)) {
+                    return Err(StoreError::WrongType);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        let target_used = {
+            let shard = self.locked.shard_id(dst_id);
+            let add = value
+                .len()
+                .checked_add(LIST_ELEMENT_OVERHEAD)
+                .and_then(|size| {
+                    if dest_exists {
+                        Some(size)
+                    } else {
+                        dst.len()
+                            .checked_add(ENTRY_OVERHEAD)
+                            .and_then(|entry| entry.checked_add(size))
+                    }
+                })
+                .ok_or(StoreError::Oom)?;
+            let reduction = if src_id == dst_id {
+                value
+                    .len()
+                    .checked_add(LIST_ELEMENT_OVERHEAD)
+                    .and_then(|size| {
+                        if source_len == 1 {
+                            src.len()
+                                .checked_add(ENTRY_OVERHEAD)
+                                .and_then(|entry| size.checked_add(entry))
+                        } else {
+                            Some(size)
+                        }
+                    })
+                    .ok_or(StoreError::Oom)?
+            } else {
+                0
+            };
+            shard
+                .used
+                .checked_add(add)
+                .and_then(|used| used.checked_sub(reduction))
+                .ok_or(StoreError::Oom)?
+        };
+        let protected = [Bytes::copy_from_slice(src), Bytes::copy_from_slice(dst)];
+        let victims = {
+            let shard = self.locked.shard_id(dst_id);
+            if let Some(budget) = store.budget {
+                shard
+                    .eviction_plan(target_used, &protected, budget, store.eviction)
+                    .ok_or(StoreError::Oom)?
+            } else {
+                Vec::new()
+            }
+        };
+        if !victims.is_empty() {
+            sink.del(store, &victims);
+            let shard = self.locked.shard_id(dst_id);
+            for victim in &victims {
+                shard.remove(victim);
+            }
+            store.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.list_move(store, src, dst, from, to, &value, None);
+        {
+            let shard = self.locked.shard_id(src_id);
+            if source_len == 1 {
+                shard.remove(src);
+            } else {
+                let entry = shard.map.get_mut(src).expect("source list remained live");
+                let Value::List(elements) = &mut entry.val else {
+                    unreachable!("source list type changed while shards were locked");
+                };
+                match from {
+                    ListSide::Left => {
+                        elements.pop_front();
+                    }
+                    ListSide::Right => {
+                        elements.pop_back();
+                    }
+                }
+                entry.last_access = now;
+                shard.used -= value.len() + LIST_ELEMENT_OVERHEAD;
+                shard.bump_watch(src);
+            }
+        }
+        {
+            let shard = self.locked.shard_id(dst_id);
+            match shard.map.get_mut(dst) {
+                Some(entry) => {
+                    let Value::List(elements) = &mut entry.val else {
+                        unreachable!("destination list type changed while shards were locked");
+                    };
+                    match to {
+                        ListSide::Left => elements.push_front(value.clone()),
+                        ListSide::Right => elements.push_back(value.clone()),
+                    }
+                    entry.last_access = now;
+                    shard.used += value.len() + LIST_ELEMENT_OVERHEAD;
+                    shard.bump_watch(dst);
+                }
+                None => {
+                    let mut elements = VecDeque::new();
+                    elements.push_back(value.clone());
+                    shard.insert(dst.to_vec().into(), Value::List(elements), None, now);
+                }
+            }
+        }
+        Ok(Some(value))
+    }
+
     pub fn set(
         &mut self,
         key: Bytes,
@@ -2137,6 +3696,7 @@ impl Txn<'_> {
 
     fn apply_record(&mut self, effects: &[Effect]) {
         let now = Instant::now();
+        let mut journal_effects = Vec::with_capacity(effects.len());
         for effect in effects {
             match effect {
                 Effect::Set { key, val, exp } => {
@@ -2165,6 +3725,26 @@ impl Txn<'_> {
                     .locked
                     .shard_id(self.store.shard_of(key))
                     .apply_hdel(key, fields),
+                Effect::ListPush { key, values, left } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_push(key.clone(), values, *left, now),
+                Effect::ListPop { key, count, left } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_pop(key, *count, *left),
+                Effect::ListSet { key, index, value } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_set(key, *index, value),
+                Effect::ListTrim { key, start, stop } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_trim(key, *start, *stop),
+                Effect::ListRem { key, count, value } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_rem(key, *count, value),
                 Effect::Del(keys) => {
                     for key in keys {
                         let shard = self.locked.shard_id(self.store.shard_of(key));
@@ -2200,10 +3780,25 @@ impl Txn<'_> {
                         shard.clear();
                     }
                 }
+                Effect::FlushShards(indices) => {
+                    let mut keys = Vec::new();
+                    for (index, shard) in &mut self.locked.guards {
+                        if indices.contains(index) {
+                            keys.extend(shard.map.keys().cloned());
+                            shard.clear();
+                        }
+                    }
+                    if !keys.is_empty() {
+                        journal_effects.push(Effect::Del(keys));
+                    }
+                }
                 Effect::Txn(_) => unreachable!("nested transaction effect"),
             }
+            if !matches!(effect, Effect::FlushShards(_)) {
+                journal_effects.push(effect.clone());
+            }
         }
-        self.effects.extend_from_slice(effects);
+        self.effects.extend(journal_effects);
     }
 }
 
@@ -2213,6 +3808,36 @@ impl Drop for Txn<'_> {
             self.store.log(|journal| journal.txn(&self.effects));
         }
     }
+}
+
+fn normalize_list_index(index: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let index = if index < 0 {
+        len.checked_add(index)?
+    } else {
+        index
+    };
+    (0 <= index && index < len).then_some(index as usize)
+}
+
+fn list_range_bounds(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
+    let len = i64::try_from(len).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let start = if start < 0 {
+        len.saturating_add(start)
+    } else {
+        start
+    }
+    .max(0);
+    let stop = if stop < 0 {
+        len.saturating_add(stop)
+    } else {
+        stop
+    }
+    .min(len - 1);
+    (start < len && start <= stop).then_some((start as usize, stop as usize))
 }
 
 pub fn parse_i64(b: &[u8]) -> Option<i64> {
@@ -2244,6 +3869,96 @@ mod tests {
         Shard::entry_size(key, &Value::Str(Bytes::copy_from_slice(val)))
     }
     const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn journal_append_runs_while_the_touched_shard_is_locked() {
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let store = Arc::new(Store::with_journal(4, journal.clone()));
+        let key = b("journal-lock");
+        let shard = store.shard_of(&key);
+        let observed = Arc::new(AtomicBool::new(false));
+        let hook_store = store.clone();
+        let hook_observed = observed.clone();
+        journal.set_append_hook(Some(Box::new(move || {
+            assert!(hook_store.shards[shard].0.try_lock().is_none());
+            hook_observed.store(true, Relaxed);
+        })));
+
+        store
+            .set(key, b("value"), SetOpts::default(), Instant::now())
+            .unwrap();
+
+        assert!(observed.load(Relaxed));
+        journal.set_append_hook(None);
+    }
+
+    #[test]
+    fn shard_assignment_is_stable_across_store_instances() {
+        let left = Store::new(16);
+        let right = Store::new(16);
+        for i in 0..10_000 {
+            let key = format!("key-{i}");
+            assert_eq!(
+                left.shard_of(key.as_bytes()),
+                right.shard_of(key.as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn list_move_is_one_value_carrying_transaction_for_same_or_distinct_keys() {
+        for same_key in [false, true] {
+            let journal = Arc::new(Journal::new());
+            journal.enable_aof();
+            let store = Store::with_journal(4, journal.clone());
+            let src = b("move-src");
+            let dst = if same_key { src.clone() } else { b("move-dst") };
+            store.apply(Effect::ListPush {
+                key: src.clone(),
+                values: vec![b("first"), b("second")],
+                left: false,
+            });
+            let _ = journal.take_aof(Duration::ZERO);
+
+            assert_eq!(
+                store
+                    .list_move(
+                        src.clone(),
+                        dst.clone(),
+                        ListSide::Left,
+                        ListSide::Right,
+                        Instant::now(),
+                    )
+                    .unwrap(),
+                Some(b("first"))
+            );
+            let (mut aof, _) = journal.take_aof(Duration::ZERO);
+            let args = parse_command(&mut aof, &Limits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(&args[0][..], b"__TXN");
+            assert_eq!(
+                Effect::parse(&args),
+                Some(Effect::Txn(vec![
+                    Effect::ListPop {
+                        key: src.clone(),
+                        count: 1,
+                        left: true,
+                    },
+                    Effect::ListPush {
+                        key: dst,
+                        values: vec![b("first")],
+                        left: false,
+                    },
+                ]))
+            );
+            assert!(parse_command(&mut aof, &Limits::default())
+                .unwrap()
+                .is_none());
+        }
+        assert!(Effect::parse(&[b("LMOVE"), b("a"), b("b"), b("LEFT"), b("RIGHT")]).is_none());
+    }
 
     #[test]
     fn set_conditions_and_get_old() {
@@ -3035,8 +4750,8 @@ mod tests {
 
     proptest! {
         #[test]
-        fn random_string_and_hash_operations_preserve_accounting(
-            ops in prop::collection::vec((0u8..8, 0u8..16, 0u8..8, 0u8..32), 0..256)
+        fn random_string_hash_and_list_operations_preserve_accounting(
+            ops in prop::collection::vec((0u8..12, 0u8..16, 0u8..8, 0u8..32), 0..256)
         ) {
             let store = Store::with_limits(4, 512, Eviction::AllKeysLru);
             let base = Instant::now();
@@ -3053,7 +4768,17 @@ mod tests {
                     4 => { let _ = store.incr_by(&key, i as i64 % 5, now); }
                     5 => { let _ = store.hincrby(key, field, i as i64 % 5, now); }
                     6 => { let _ = store.expire_at(&key, now + S, now); }
-                    _ => { let _ = store.del(&[key], now); }
+                    7 => { let _ = store.del(&[key], now); }
+                    8 => {
+                        let side = if field_id % 2 == 0 { ListSide::Left } else { ListSide::Right };
+                        let _ = store.list_push(key, vec![value], side, false, now);
+                    }
+                    9 => {
+                        let side = if field_id % 2 == 0 { ListSide::Left } else { ListSide::Right };
+                        let _ = store.list_pop(&key, 1, side, now);
+                    }
+                    10 => { let _ = store.list_set(&key, i as i64 % 5 - 2, value, now); }
+                    _ => { let _ = store.list_trim(&key, -3, 4, now); }
                 }
                 store.check_invariants();
                 store.check_budget();
@@ -3107,5 +4832,108 @@ mod tests {
         );
         assert_eq!(journal.offset(), offset);
         st.check_invariants();
+    }
+
+    #[test]
+    fn list_operations_keep_accounting_and_obey_budget() {
+        let now = Instant::now();
+        let store = Store::with_limits(1, 100, Eviction::NoEviction);
+        assert_eq!(
+            store
+                .list_push(b("l"), vec![b("a")], ListSide::Right, false, now)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(store.used_memory(), 82);
+        assert_eq!(
+            store.list_push(
+                b("l"),
+                vec![b("12345678901234567890")],
+                ListSide::Right,
+                false,
+                now
+            ),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(store.list_range(b"l", 0, -1, now).unwrap(), vec![b("a")]);
+        assert_eq!(
+            store.list_set(b"missing", 0, b("v"), now),
+            Err(StoreError::NoSuchKey)
+        );
+        assert_eq!(
+            store.list_set(b"l", 4, b("v"), now),
+            Err(StoreError::IndexOutOfRange)
+        );
+        assert_eq!(store.list_rem(b"l", 0, b"a", now).unwrap(), 1);
+        assert_eq!(store.list_len(b"l", now).unwrap(), 0);
+        assert_eq!(store.key_type(b"l", now), None);
+        store.check_invariants();
+        store.check_budget();
+
+        let store = Store::with_limits(1, 100, Eviction::AllKeysLru);
+        store
+            .list_push(b("first"), vec![b("a")], ListSide::Right, false, now)
+            .unwrap();
+        store
+            .list_push(b("second"), vec![b("b")], ListSide::Right, false, now)
+            .unwrap();
+        assert_eq!(store.key_type(b"first", now), None);
+        assert_eq!(store.list_len(b"second", now).unwrap(), 1);
+        assert_eq!(store.evicted_total(), 1);
+        store.check_invariants();
+    }
+
+    #[tokio::test]
+    async fn cross_shard_blocking_move_preserves_reliable_queue() {
+        let store = Arc::new(Store::new(4));
+        let src = b("source");
+        let dst = (0..)
+            .map(|n| b(&format!("queue-{n}")))
+            .find(|key| store.shard_of(key) != store.shard_of(&src))
+            .expect("found destination on another shard");
+        assert_ne!(store.shard_of(&src), store.shard_of(&dst));
+
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            let (src, dst) = (src.clone(), dst.clone());
+            async move {
+                store
+                    .blocking_move(
+                        src,
+                        dst,
+                        ListSide::Left,
+                        ListSide::Right,
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.blocked_clients() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("BLMOVE waiter was not registered");
+
+        assert_eq!(
+            store
+                .list_push(
+                    src.clone(),
+                    vec![b("job-1")],
+                    ListSide::Right,
+                    false,
+                    Instant::now()
+                )
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(waiting.await.unwrap().unwrap(), Some(b("job-1")));
+        assert_eq!(store.list_len(&src, Instant::now()).unwrap(), 0);
+        assert_eq!(
+            store.list_range(&dst, 0, -1, Instant::now()).unwrap(),
+            vec![b("job-1")]
+        );
+        store.check_invariants();
     }
 }

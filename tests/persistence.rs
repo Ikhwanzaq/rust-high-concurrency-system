@@ -416,3 +416,83 @@ fn hash_aof_restart_preserves_digest() {
     assert_eq!(client.cmd(&["HLEN", "hash"]), Reply::Int(2));
     restarted.stop();
 }
+
+#[test]
+fn blocking_list_conservation_aof_always_restart_digest() {
+    const CLIENTS: usize = 32;
+    const ITEMS_PER_CLIENT: usize = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut consumers = Vec::new();
+    for consumer in 0..CLIENTS {
+        let port = server.port;
+        consumers.push(thread::spawn(move || {
+            let mut client = Client::connect(port).unwrap();
+            let mut values = Vec::with_capacity(ITEMS_PER_CLIENT);
+            let mut attempt = 0usize;
+            while values.len() < ITEMS_PER_CLIENT {
+                let timeout = format!("0.00{}", 1 + (consumer * 31 + attempt * 17) % 5);
+                attempt += 1;
+                match client.cmd(&["BLPOP", "a", "b", "c", "d", &timeout]) {
+                    Reply::Array(None) => {}
+                    Reply::Array(Some(mut pair)) if pair.len() == 2 => {
+                        let Some(Reply::Bulk(Some(value))) = pair.pop() else {
+                            panic!("BLPOP returned invalid value: {pair:?}");
+                        };
+                        values.push(String::from_utf8(value.to_vec()).unwrap());
+                    }
+                    reply => panic!("BLPOP returned unexpected reply: {reply:?}"),
+                }
+            }
+            values
+        }));
+    }
+
+    let mut producers = Vec::new();
+    for producer in 0..CLIENTS {
+        let port = server.port;
+        producers.push(thread::spawn(move || {
+            let mut client = Client::connect(port).unwrap();
+            for item in 0..ITEMS_PER_CLIENT {
+                let key = ["a", "b", "c", "d"][(producer + item) % 4];
+                let value = format!("v{producer}-{item}");
+                assert!(matches!(client.cmd(&["RPUSH", key, &value]), Reply::Int(_)));
+            }
+        }));
+    }
+    for producer in producers {
+        producer.join().unwrap();
+    }
+    let mut consumed = std::collections::HashSet::with_capacity(CLIENTS * ITEMS_PER_CLIENT);
+    for consumer in consumers {
+        for value in consumer.join().unwrap() {
+            assert!(consumed.insert(value), "value consumed more than once");
+        }
+    }
+    let expected: std::collections::HashSet<_> = (0..CLIENTS)
+        .flat_map(|producer| (0..ITEMS_PER_CLIENT).map(move |item| format!("v{producer}-{item}")))
+        .collect();
+    assert_eq!(consumed, expected);
+    assert_eq!(consumed.len(), 1_024);
+
+    let mut client = server.client();
+    for key in ["a", "b", "c", "d"] {
+        assert_eq!(client.cmd(&["LLEN", key]), Reply::Int(0));
+    }
+    assert_eq!(
+        client.cmd(&["RPUSH", "persist-check", "survives"]),
+        Reply::Int(1)
+    );
+    let expected_digest = client.cmd(&["DEBUG", "DIGEST"]);
+    server.stop();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected_digest);
+    assert_eq!(
+        client.cmd(&["LRANGE", "persist-check", "0", "-1"]),
+        Reply::Array(Some(vec![Reply::bulk("survives")]))
+    );
+    restarted.stop();
+}

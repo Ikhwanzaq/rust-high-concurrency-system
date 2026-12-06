@@ -27,6 +27,11 @@ hash_reply=$(printf 'HSET rhcs:hash-smoke field value\nHGETALL rhcs:hash-smoke\n
 hash_reply=${hash_reply//$'\r'/}
 printf '%s\n' "$hash_reply"
 [[ "$hash_reply" == $'1\nfield\nvalue' ]]
+step "redis-cli list RPUSH/LRANGE/BLPOP and blocking timeout smoke"
+list_reply=$(printf 'RPUSH rhcs:list-smoke one two\nLRANGE rhcs:list-smoke 0 -1\nBLPOP rhcs:list-smoke 0.1\nBLPOP rhcs:list-smoke 0.1\nBLPOP rhcs:list-smoke 0.01\n' | docker run --rm -i --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379)
+list_reply=${list_reply//$'\r'/}
+printf '%s\n' "$list_reply"
+[[ "$list_reply" == $'2\none\ntwo\nrhcs:list-smoke\none\nrhcs:list-smoke\ntwo' ]]
 ./target/release/kvbench --addr 127.0.0.1:16379 --conns 8 --requests 20000
 docker stop -t 10 rhcs-ci >/dev/null
 docker logs rhcs-ci 2>&1 | grep -q "shutdown complete"

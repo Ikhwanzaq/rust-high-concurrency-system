@@ -4,9 +4,10 @@ Status: accepted
 
 ## Context
 A single kvd is one disk and one process away from an outage. The journal of
-[ADR-0005](0005-effect-journal.md) already is a total order of deterministic, idempotent effects,
-written under the shard locks. Replication needs to decide what is sent, how a follower that is
-behind or new catches up, who expires keys, and who decides which node leads.
+[ADR-0005](0005-effect-journal.md) already is a total order of deterministic effects written under
+the shard locks, including destructive list operations. Replication needs to decide what is sent,
+how a follower that is behind or new catches up, who expires keys, and who decides which node
+leads.
 
 ## Decision
 - **The stream is the journal.** A follower applies the same records as crash recovery, through
@@ -14,8 +15,10 @@ behind or new catches up, who expires keys, and who decides which node leads.
 - **Positions are journal byte offsets** of one leader process, named by a random id. The leader
   keeps a bounded ring of recent journal bytes; a reconnecting follower inside it continues,
   anyone else gets a full copy.
-- **A full copy is a live shard-by-shard dump** preceded by noting the journal offset, followed by
-  the journal from that offset. No consistent cut is needed, for the reason given in ADR-0005.
+- **A full copy is a live shard-by-shard dump** preceded by noting the journal offset. Each shard
+  dump has a `SYNCSHARD` marker with the source shard count and the journal offset sampled while
+  that shard is locked. The follower filters streamed effects per key until the stream passes all
+  marks; destructive effects are therefore safe without a global consistent cut.
 - **The leader never waits for a follower** unless a client asks with `WAIT`. A follower that
   falls out of the ring is disconnected.
 - **Only the leader expires and evicts**; followers hide expired keys and wait for the `DEL`.

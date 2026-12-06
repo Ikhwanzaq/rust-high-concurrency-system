@@ -32,7 +32,9 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::cmd::{execute, ConnectionState, Ctx, Outcome, Tally};
+use crate::cmd::{
+    execute, execute_blocking, is_blocking_command, ConnectionState, Ctx, Outcome, Tally,
+};
 use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
 use crate::persist::{PersistConfig, Persistence};
@@ -333,6 +335,18 @@ async fn connection(
                 }
                 Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") && !client.in_multi() => {
                     psync = Some(args);
+                    break;
+                }
+                Ok(Some(args)) if is_blocking_command(&args) && !client.in_multi() => {
+                    let stopped = tokio::select! {
+                        _ = stop.changed() => true,
+                        _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally) => false,
+                    };
+                    if stopped {
+                        close = true;
+                    } else {
+                        more = true;
+                    }
                     break;
                 }
                 Ok(Some(args)) => {

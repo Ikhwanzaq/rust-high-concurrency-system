@@ -8,9 +8,9 @@
 //! ```
 //!
 //! **Recovery** loads the newest snapshot `g` (none: start empty) and replays
-//! every `appendonly.<n>.aof` with `n >= g` in ascending order. The journal's
-//! replay rule (see [`crate::journal`]) makes replaying records the snapshot
-//! already contains harmless.
+//! every `appendonly.<n>.aof` with `n >= g` in ascending order. Generation `g`
+//! is filtered by the snapshot's per-shard byte watermarks; later generations
+//! replay unfiltered.
 //!
 //! **Rewrite** (`BGREWRITEAOF`, `BGSAVE`, or automatic) keeps the AOF bounded:
 //!
@@ -35,9 +35,9 @@
 //! the policy only decides what a crash of the machine can lose. Either way
 //! the journal buffer holds at most the batches that are waiting for it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc;
@@ -162,18 +162,17 @@ fn scan(dir: &Path) -> io::Result<(Vec<u64>, Vec<u64>)> {
 }
 
 const MAGIC_V1: &[u8; 8] = b"KVDSNAP1";
-const MAGIC: &[u8; 8] = b"KVDSNAP2";
+const MAGIC_V2: &[u8; 8] = b"KVDSNAP2";
+const MAGIC: &[u8; 8] = b"KVDSNAP3";
 const END: u32 = u32::MAX;
 
-struct Summed<W> {
-    w: W,
-    crc: crc32fast::Hasher,
+struct SnapshotOut {
+    w: BufWriter<File>,
     bytes: u64,
 }
 
-impl<W: Write> Summed<W> {
+impl SnapshotOut {
     fn put(&mut self, b: &[u8]) -> io::Result<()> {
-        self.crc.update(b);
         self.bytes += b.len() as u64;
         self.w.write_all(b)
     }
@@ -181,18 +180,45 @@ impl<W: Write> Summed<W> {
 
 /// Snapshot layout: magic, then per key `klen:u32 vlen/count:u32
 /// deadline_ms:u64 tag:u8 key payload` (little endian, deadline 0 = none).
-/// Tag 0 has a string payload; tag 1 has `count` field/value length pairs.
+/// Tag 0 has a string payload; tags 1 and 2 have `count` length-prefixed pairs
+/// or elements.
 /// The footer is `u32::MAX count:u64 crc32:u32`.
-fn write_snapshot(path: &Path, store: &Store) -> io::Result<(u64, u64)> {
-    let mut out = Summed {
-        w: BufWriter::with_capacity(1 << 20, File::create(path)?),
-        crc: crc32fast::Hasher::new(),
+fn write_snapshot(path: &Path, store: &Store, journal: &Journal) -> io::Result<(u64, u64)> {
+    write_snapshot_with_hook(path, store, journal, |_| {})
+}
+
+fn write_snapshot_with_hook(
+    path: &Path,
+    store: &Store,
+    journal: &Journal,
+    mut before_shard: impl FnMut(usize),
+) -> io::Result<(u64, u64)> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    let mut out = SnapshotOut {
+        w: BufWriter::with_capacity(1 << 20, file),
         bytes: 0,
     };
     out.put(MAGIC)?;
+    let shard_count = u32::try_from(store.shard_count())
+        .map_err(|_| bad("too many shards for a snapshot".into()))?;
+    out.put(&shard_count.to_le_bytes())?;
+    let marks_offset = out.bytes;
+    let zero = 0u64.to_le_bytes();
+    for _ in 0..shard_count {
+        out.put(&zero)?;
+    }
+    let mut marks = Vec::with_capacity(shard_count as usize);
     let mut count = 0u64;
     for i in 0..store.shard_count() {
-        for (k, value, exp) in store.dump_shard(i) {
+        before_shard(i);
+        let (entries, mark) = store.dump_shard_with_marker(i, || journal.position());
+        marks.push(mark);
+        for (k, value, exp) in entries {
             let len = |b: &[u8]| {
                 u32::try_from(b.len())
                     .ok()
@@ -213,6 +239,12 @@ fn write_snapshot(path: &Path, store: &Store) -> io::Result<(u64, u64)> {
                     head[4..8].copy_from_slice(&count.to_le_bytes());
                     head[16] = 1;
                 }
+                Value::List(elements) => {
+                    let count = u32::try_from(elements.len())
+                        .map_err(|_| bad("too many list elements for a snapshot".into()))?;
+                    head[4..8].copy_from_slice(&count.to_le_bytes());
+                    head[16] = 2;
+                }
             }
             out.put(&head)?;
             out.put(&k)?;
@@ -226,20 +258,47 @@ fn write_snapshot(path: &Path, store: &Store) -> io::Result<(u64, u64)> {
                         out.put(&val)?;
                     }
                 }
+                Value::List(elements) => {
+                    for element in elements {
+                        out.put(&len(&element)?.to_le_bytes())?;
+                        out.put(&element)?;
+                    }
+                }
             }
             count += 1;
         }
     }
     out.put(&END.to_le_bytes())?;
     out.put(&count.to_le_bytes())?;
-    let crc = out.crc.clone().finalize();
-    out.w.write_all(&crc.to_le_bytes())?;
-    let f = out.w.into_inner().map_err(|e| e.into_error())?;
+    let mut f = out.w.into_inner().map_err(|e| e.into_error())?;
+    f.seek(SeekFrom::Start(marks_offset))?;
+    for mark in marks {
+        f.write_all(&mark.to_le_bytes())?;
+    }
+    f.seek(SeekFrom::Start(0))?;
+    let mut crc = crc32fast::Hasher::new();
+    let mut remaining = out.bytes;
+    let mut chunk = [0u8; 64 << 10];
+    while remaining > 0 {
+        let n = usize::try_from(remaining.min(chunk.len() as u64)).expect("bounded chunk");
+        f.read_exact(&mut chunk[..n])?;
+        crc.update(&chunk[..n]);
+        remaining -= n as u64;
+    }
+    f.seek(SeekFrom::Start(out.bytes))?;
+    f.write_all(&crc.finalize().to_le_bytes())?;
     f.sync_all()?;
     Ok((count, out.bytes + 4))
 }
 
-fn load_snapshot(path: &Path, store: &Store) -> io::Result<u64> {
+#[derive(Debug)]
+struct SnapshotInfo {
+    keys: u64,
+    shard_count: usize,
+    marks: Vec<u64>,
+}
+
+fn load_snapshot(path: &Path, store: &Store) -> io::Result<SnapshotInfo> {
     let corrupt = |what: &str| bad(format!("{}: {what}", path.display()));
     let mut r = BufReader::with_capacity(1 << 20, File::open(path)?);
     let mut crc = crc32fast::Hasher::new();
@@ -252,10 +311,28 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<u64> {
     };
     let magic = take(&mut r, 8)?;
     let v1 = magic == MAGIC_V1;
-    if !v1 && magic != MAGIC {
+    let v2 = magic == MAGIC_V2;
+    let v3 = magic == MAGIC;
+    if !v1 && !v2 && !v3 {
         return Err(corrupt("not a kvd snapshot"));
     }
     let limit = r.get_ref().metadata()?.len();
+    let (shard_count, marks) = if v3 {
+        let n = u32::from_le_bytes(take(&mut r, 4)?.try_into().expect("4 bytes")) as usize;
+        if n == 0 || !n.is_power_of_two() || n as u64 > limit / 8 {
+            return Err(corrupt("invalid snapshot shard count"));
+        }
+        let mut marks = Vec::with_capacity(n);
+        for _ in 0..n {
+            marks.push(u64::from_le_bytes(
+                take(&mut r, 8)?.try_into().expect("8 bytes"),
+            ));
+        }
+        (n, marks)
+    } else {
+        let n = store.shard_count();
+        (n, vec![0; n])
+    };
     let mut count = 0u64;
     loop {
         let klen = u32::from_le_bytes(take(&mut r, 4)?.try_into().expect("4 bytes"));
@@ -292,6 +369,21 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<u64> {
                 }
                 Value::Hash(fields)
             }
+            2 if v3 => {
+                if u64::from(vlen) > limit / 4 {
+                    return Err(corrupt("list element count exceeds the file size"));
+                }
+                let mut elements = VecDeque::with_capacity(vlen as usize);
+                for _ in 0..vlen {
+                    let len =
+                        u32::from_le_bytes(take(&mut r, 4)?.try_into().expect("4 bytes")) as usize;
+                    if len as u64 > limit {
+                        return Err(corrupt("list element longer than the file"));
+                    }
+                    elements.push_back(take(&mut r, len)?.into());
+                }
+                Value::List(elements)
+            }
             _ => return Err(corrupt("unknown snapshot value type")),
         };
         store.load_value(key.into(), value, (exp != 0).then_some(exp));
@@ -304,13 +396,22 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<u64> {
     if tail != sum.to_le_bytes() || want != count {
         return Err(corrupt("checksum mismatch"));
     }
-    Ok(count)
+    Ok(SnapshotInfo {
+        keys: count,
+        shard_count,
+        marks,
+    })
 }
 
 /// Replays one AOF. An incomplete record at the end of the newest file is what
 /// a crash mid-`write` leaves behind: it is cut off (`last`). Anything else
 /// that does not decode is corruption and fails the start.
-fn replay_aof(path: &Path, store: &Store, last: bool) -> io::Result<(u64, u64)> {
+fn replay_aof(
+    path: &Path,
+    store: &Store,
+    last: bool,
+    filter: Option<&SnapshotInfo>,
+) -> io::Result<(u64, u64)> {
     let mut f = OpenOptions::new().read(true).write(true).open(path)?;
     let lim = Limits {
         max_bulk: usize::MAX >> 1,
@@ -331,7 +432,14 @@ fn replay_aof(path: &Path, store: &Store, last: bool) -> io::Result<(u64, u64)> 
                     if !args.is_empty() {
                         let e = Effect::parse(&args)
                             .ok_or_else(|| corrupt(good, "not a journal record".into()))?;
-                        store.apply(e);
+                        let e = if let Some(meta) = filter {
+                            store.filter_effect_by_watermark(e, good, meta.shard_count, &meta.marks)
+                        } else {
+                            Some(e)
+                        };
+                        if let Some(e) = e {
+                            store.apply(e);
+                        }
                         records += 1;
                     }
                     good += (before - buf.len()) as u64;
@@ -360,17 +468,25 @@ fn replay_aof(path: &Path, store: &Store, last: bool) -> io::Result<(u64, u64)> 
 fn recover(dir: &Path, store: &Store, stats: &PersistStats) -> io::Result<u64> {
     let (snaps, aofs) = scan(dir)?;
     let base = snaps.last().copied();
-    if let Some(g) = base {
-        let n = load_snapshot(&snapshot_path(dir, g), store)?;
-        stats.loaded_keys.store(n, Relaxed);
+    let snapshot = if let Some(g) = base {
+        let snapshot = load_snapshot(&snapshot_path(dir, g), store)?;
+        stats.loaded_keys.store(snapshot.keys, Relaxed);
         stats
             .snapshot_size
             .store(fs::metadata(snapshot_path(dir, g))?.len(), Relaxed);
-    }
+        Some(snapshot)
+    } else {
+        None
+    };
     let from = base.unwrap_or(0);
     let replay: Vec<u64> = aofs.iter().copied().filter(|&g| g >= from).collect();
     for (i, &g) in replay.iter().enumerate() {
-        let (records, torn) = replay_aof(&aof_path(dir, g), store, i + 1 == replay.len())?;
+        let filter = if Some(g) == base {
+            snapshot.as_ref()
+        } else {
+            None
+        };
+        let (records, torn) = replay_aof(&aof_path(dir, g), store, i + 1 == replay.len(), filter)?;
         stats.replayed_records.fetch_add(records, Relaxed);
         stats.truncated_bytes.fetch_add(torn, Relaxed);
     }
@@ -437,8 +553,7 @@ impl Writer {
     /// Writes everything the journal has buffered. A failed `write` (disk
     /// full) is retried from where it stopped: nothing is skipped or written
     /// twice, and connections back up behind the lag limit meanwhile.
-    fn drain(&mut self, wait: Duration) -> u64 {
-        let (buf, upto) = self.journal.take_aof(wait);
+    fn write_batch(&mut self, buf: BytesMut, upto: u64) -> u64 {
         let mut done = 0;
         while done < buf.len() {
             match (&*self.file).write(&buf[done..]) {
@@ -462,6 +577,16 @@ impl Writer {
         upto
     }
 
+    fn drain(&mut self, wait: Duration) -> u64 {
+        let (buf, upto) = self.journal.take_aof(wait);
+        self.write_batch(buf, upto)
+    }
+
+    fn rotate(&mut self) -> u64 {
+        let (buf, upto) = self.journal.rotate_aof();
+        self.write_batch(buf, upto)
+    }
+
     fn sync(&mut self, upto: u64) {
         if self.dirty {
             sync_or_abort(&self.file, &self.stats);
@@ -479,7 +604,7 @@ impl Writer {
             match ctl.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => {}
                 Ok(Ctl::Rotate(path, reply)) => {
-                    let cut = self.drain(Duration::ZERO);
+                    let cut = self.rotate();
                     self.sync(cut);
                     let opened = OpenOptions::new()
                         .create(true)
@@ -573,7 +698,9 @@ impl Persistence {
                 .append(true)
                 .open(aof_path(&cfg.dir, gen))?;
             sync_dir(&cfg.dir)?;
-            stats.aof_size.store(file.metadata()?.len(), Relaxed);
+            let position = file.metadata()?.len();
+            stats.aof_size.store(position, Relaxed);
+            journal.set_aof_position(position);
             journal.enable_aof();
             let file = Arc::new(file);
             let bg = match cfg.fsync {
@@ -686,7 +813,7 @@ impl Persistence {
             return Ok(());
         }
         let tmp = dir.join(format!("snapshot.{next}.kvs.tmp"));
-        let (keys, bytes) = write_snapshot(&tmp, store)?;
+        let (keys, bytes) = write_snapshot(&tmp, store, &self.journal)?;
         if stop == Step::TmpWritten {
             return Ok(());
         }
@@ -774,7 +901,10 @@ mod tests {
         fs::write(&path, bytes).unwrap();
 
         let store = Store::new(2);
-        assert_eq!(load_snapshot(&path, &store).unwrap(), 1);
+        let info = load_snapshot(&path, &store).unwrap();
+        assert_eq!(info.keys, 1);
+        assert_eq!(info.shard_count, store.shard_count());
+        assert_eq!(info.marks, vec![0; store.shard_count()]);
         assert_eq!(store.get(b"k", Instant::now()), Some(Bytes::from("val")));
         assert_eq!(
             store.key_type(b"k", Instant::now()),
@@ -783,7 +913,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_snapshot_round_trips_hashes_and_rejects_unknown_types() {
+    fn v3_snapshot_round_trips_hashes_and_lists_and_rejects_unknown_types() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.kvs");
         let source = Store::new(2);
@@ -799,16 +929,33 @@ mod tests {
             )
             .unwrap();
         source.expire_at(b"hash", now + Duration::from_secs(60), now);
-        write_snapshot(&path, &source).unwrap();
+        source
+            .list_push(
+                Bytes::from("list"),
+                vec![Bytes::from("left"), Bytes::from("right")],
+                crate::store::ListSide::Right,
+                false,
+                now,
+            )
+            .unwrap();
+        source.expire_at(b"list", now + Duration::from_secs(60), now);
+        write_snapshot(&path, &source, &Journal::new()).unwrap();
         assert_eq!(&fs::read(&path).unwrap()[..8], MAGIC);
 
         let restored = Store::new(2);
-        assert_eq!(load_snapshot(&path, &restored).unwrap(), 1);
+        let info = load_snapshot(&path, &restored).unwrap();
+        assert_eq!(info.keys, 2);
+        assert_eq!(info.shard_count, source.shard_count());
+        assert_eq!(info.marks.len(), source.shard_count());
         assert_eq!(restored.digest(), source.digest());
         assert_eq!(restored.hlen(b"hash", Instant::now()), Ok(2));
+        assert_eq!(
+            restored.list_range(b"list", 0, -1, Instant::now()).unwrap(),
+            vec![Bytes::from("left"), Bytes::from("right")]
+        );
 
         let mut corrupt = fs::read(&path).unwrap();
-        corrupt[24] = 2;
+        corrupt[8 + 4 + source.shard_count() * 8 + 16] = 3;
         let crc_at = corrupt.len() - 4;
         let crc = crc32fast::hash(&corrupt[..crc_at]);
         corrupt[crc_at..].copy_from_slice(&crc.to_le_bytes());
@@ -818,6 +965,37 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown snapshot value type"));
+    }
+
+    #[test]
+    fn v2_snapshot_still_loads_hashes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-v2.kvs");
+        let mut bytes = MAGIC_V2.to_vec();
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(1);
+        bytes.extend_from_slice(b"hash");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(b"f");
+        bytes.extend_from_slice(b"v");
+        bytes.extend_from_slice(&END.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        let crc = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let store = Store::new(2);
+        let info = load_snapshot(&path, &store).unwrap();
+        assert_eq!(info.keys, 1);
+        assert_eq!(info.shard_count, store.shard_count());
+        assert_eq!(info.marks, vec![0; store.shard_count()]);
+        assert_eq!(
+            store.hget(b"hash", b"f", Instant::now()),
+            Ok(Some(Bytes::from("v")))
+        );
     }
 
     struct Node {
@@ -837,6 +1015,23 @@ mod tests {
 
     fn open(dir: &Path) -> Node {
         open_with(dir, |_| {}).unwrap()
+    }
+
+    #[test]
+    fn journal_position_resets_at_the_aof_generation_boundary() {
+        let journal = Journal::new();
+        journal.enable_aof();
+        journal.set(b"before", b"rotation", None);
+        let old_position = journal.position();
+        let (old, _) = journal.rotate_aof();
+        assert_eq!(old_position, old.len() as u64);
+        assert_eq!(journal.position(), 0);
+
+        journal.set(b"after", b"rotation", None);
+        let new_position = journal.position();
+        let (new, _) = journal.take_aof(Duration::ZERO);
+        assert_eq!(new_position, new.len() as u64);
+        assert_eq!(journal.position(), new_position);
     }
 
     impl Node {
@@ -1094,10 +1289,9 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(400))]
 
-        /// The replay rule the whole design rests on: a snapshot copied shard
-        /// by shard while writes continue, plus the journal from before the
-        /// first copy, equals the live state. Writes land before, between and
-        /// after the shard copies in every order proptest finds.
+        /// Per-shard marks make a snapshot copied during writes replay to the
+        /// live state. Writes land before, between and after the shard copies
+        /// in every order proptest finds.
         #[test]
         fn fuzzy_snapshot_plus_journal_suffix_equals_live_state(
             before in prop::collection::vec(op(), 0..30),
@@ -1109,14 +1303,18 @@ mod tests {
             for o in before {
                 if let Op::Apply(e) = o { live.apply(e) }
             }
-            // The cut: everything after this is in the suffix.
-            let _ = journal.take_aof(Duration::ZERO);
+            // Start a generation for the concurrent snapshot suffix.
+            let _ = journal.rotate_aof();
             let restored = Store::new(4);
             let mut next = 0;
-            let dump = |next: &mut usize| {
-                for (k, v, e) in live.dump_shard(*next) {
+            let mut marks = vec![0; 4];
+            let mut dump = |next: &mut usize| {
+                let (entries, mark) =
+                    live.dump_shard_with_marker(*next, || journal.position());
+                for (k, v, e) in entries {
                     restored.load_value(k, v, e);
                 }
+                marks[*next] = mark;
                 *next += 1;
             };
             for o in during {
@@ -1129,10 +1327,22 @@ mod tests {
             while next < 4 {
                 dump(&mut next);
             }
+            drop(dump);
             let (mut suffix, _) = journal.take_aof(Duration::ZERO);
             let lim = Limits::default();
-            while let Some(args) = resp::parse_command(&mut suffix, &lim).unwrap() {
-                restored.apply(Effect::parse(&args).unwrap());
+            let mut offset = 0;
+            loop {
+                let before = suffix.len();
+                let Some(args) = resp::parse_command(&mut suffix, &lim).unwrap() else {
+                    break;
+                };
+                let effect = Effect::parse(&args).unwrap();
+                if let Some(effect) =
+                    restored.filter_effect_by_watermark(effect, offset, 4, &marks)
+                {
+                    restored.apply(effect);
+                }
+                offset += (before - suffix.len()) as u64;
             }
             prop_assert_eq!(state(&restored), state(&live));
         }
@@ -1181,6 +1391,155 @@ mod tests {
                 restored.apply(Effect::parse(&args).unwrap());
             }
             prop_assert_eq!(state(&restored), state(&live));
+        }
+    }
+
+    #[test]
+    fn watermarks_make_rotation_races_recover_exactly() {
+        #[derive(Clone, Copy, Debug)]
+        enum Race {
+            Pop,
+            Push,
+            SameKeyMove,
+            CrossKeyMove,
+            CrossShardTxn,
+            FlushAll,
+        }
+
+        let key_for = |shard: usize, prefix: &str| {
+            (0..10_000)
+                .map(|n| Bytes::from(format!("{prefix}{n}")))
+                .find(|key| Store::shard_for_count(key, 4) == shard)
+                .expect("find key in shard")
+        };
+
+        for race in [
+            Race::Pop,
+            Race::Push,
+            Race::SameKeyMove,
+            Race::CrossKeyMove,
+            Race::CrossShardTxn,
+            Race::FlushAll,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let journal = Arc::new(Journal::new());
+            journal.enable_aof();
+            let live = Store::with_journal(4, journal.clone());
+            let src = key_for(0, "src");
+            let dst = key_for(1, "dst");
+
+            match race {
+                Race::FlushAll => {
+                    for shard in 0..4 {
+                        live.apply(Effect::Set {
+                            key: key_for(shard, "flush"),
+                            val: Bytes::from_static(b"value"),
+                            exp: None,
+                        });
+                    }
+                }
+                Race::CrossShardTxn => {
+                    live.apply(Effect::Set {
+                        key: src.clone(),
+                        val: Bytes::from_static(b"old-src"),
+                        exp: None,
+                    });
+                    live.apply(Effect::Set {
+                        key: dst.clone(),
+                        val: Bytes::from_static(b"old-dst"),
+                        exp: None,
+                    });
+                }
+                _ => {
+                    live.apply(Effect::ListPush {
+                        key: src.clone(),
+                        values: vec![
+                            Bytes::from_static(b"a"),
+                            Bytes::from_static(b"b"),
+                            Bytes::from_static(b"c"),
+                        ],
+                        left: false,
+                    });
+                    if matches!(race, Race::CrossKeyMove) {
+                        live.apply(Effect::ListPush {
+                            key: dst.clone(),
+                            values: vec![Bytes::from_static(b"d")],
+                            left: false,
+                        });
+                    }
+                }
+            }
+
+            let _ = journal.rotate_aof();
+            let tmp = dir.path().join("snapshot.2.kvs.tmp");
+            let mut fired = false;
+            write_snapshot_with_hook(&tmp, &live, &journal, |shard| {
+                if shard != 1 || fired {
+                    return;
+                }
+                fired = true;
+                match race {
+                    Race::Pop => {
+                        live.apply(Effect::ListPop {
+                            key: src.clone(),
+                            count: 1,
+                            left: true,
+                        });
+                    }
+                    Race::Push => {
+                        live.apply(Effect::ListPush {
+                            key: src.clone(),
+                            values: vec![Bytes::from_static(b"after-cut")],
+                            left: false,
+                        });
+                    }
+                    Race::SameKeyMove => {
+                        live.list_move(
+                            src.clone(),
+                            src.clone(),
+                            crate::store::ListSide::Left,
+                            crate::store::ListSide::Right,
+                            Instant::now(),
+                        )
+                        .unwrap();
+                    }
+                    Race::CrossKeyMove => {
+                        live.list_move(
+                            src.clone(),
+                            dst.clone(),
+                            crate::store::ListSide::Left,
+                            crate::store::ListSide::Right,
+                            Instant::now(),
+                        )
+                        .unwrap();
+                    }
+                    Race::CrossShardTxn => {
+                        live.apply(Effect::Txn(vec![
+                            Effect::Set {
+                                key: src.clone(),
+                                val: Bytes::from_static(b"new-src"),
+                                exp: None,
+                            },
+                            Effect::Set {
+                                key: dst.clone(),
+                                val: Bytes::from_static(b"new-dst"),
+                                exp: None,
+                            },
+                        ]));
+                    }
+                    Race::FlushAll => live.flush(),
+                }
+            })
+            .unwrap();
+            assert!(fired, "{race:?} hook did not run");
+            fs::rename(&tmp, snapshot_path(dir.path(), 2)).unwrap();
+            let (suffix, _) = journal.take_aof(Duration::ZERO);
+            fs::write(aof_path(dir.path(), 2), suffix).unwrap();
+
+            let restored = Store::new(4);
+            recover(dir.path(), &restored, &PersistStats::default()).unwrap();
+            assert_eq!(state(&restored), state(&live), "{race:?}");
+            assert_eq!(restored.digest(), live.digest(), "{race:?}");
         }
     }
 }
