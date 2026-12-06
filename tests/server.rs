@@ -679,6 +679,69 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_key_uses_new_cluster_view_after_setslot_node() {
+    let dirs = (0..2)
+        .map(|_| tempfile::tempdir().unwrap())
+        .collect::<Vec<_>>();
+    let servers = [
+        start(cluster_cfg(dirs[0].path().to_path_buf())).await,
+        start(cluster_cfg(dirs[1].path().to_path_buf())).await,
+    ];
+    let mut clients = Vec::new();
+    for server in &servers {
+        clients.push(Client::connect(server.addr).await);
+    }
+    let mut nodes = Vec::new();
+    for (index, client) in clients.iter_mut().enumerate() {
+        let id = client.cmd(&["CLUSTER", "MYID"]).await;
+        let Reply::Bulk(Some(id)) = id else {
+            panic!("unexpected MYID reply: {id:?}");
+        };
+        nodes.push(ClusterNode {
+            id: String::from_utf8(id.to_vec()).unwrap(),
+            host: "127.0.0.1".into(),
+            port: servers[index].addr.port(),
+        });
+    }
+    let payload = ConfigPayload {
+        nodes: nodes.clone(),
+        slots: vec![SlotRange {
+            start: 0,
+            end: (SLOT_COUNT - 1) as u16,
+            node_id: nodes[0].id.clone(),
+        }],
+    };
+    let payload = serde_json::to_string(&payload).unwrap();
+    for client in &mut clients {
+        assert_eq!(
+            client.cmd(&["CLUSTER", "SETCONFIG", "1", &payload]).await,
+            Reply::ok()
+        );
+    }
+
+    let key = "cluster-cache-refresh";
+    let slot = key_slot(key.as_bytes());
+    let slot_text = slot.to_string();
+    assert_eq!(clients[0].cmd(&["SET", key, "present"]).await, Reply::ok());
+    let commands = vec![
+        c(&["CLUSTER", "SETSLOT", &slot_text, "NODE", &nodes[1].id]),
+        c(&["GET", key]),
+    ];
+    clients[0].send(&commands).await;
+    assert_eq!(clients[0].read().await, Some(Reply::ok()));
+    assert_eq!(
+        clients[0].read().await,
+        Some(Reply::Error(format!(
+            "MOVED {slot} 127.0.0.1:{}",
+            servers[1].addr.port()
+        )))
+    );
+    for server in servers {
+        server.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn migrate_resends_a_mutated_key_before_deleting_source() {
     let source = start(cfg()).await;
     let key = Bytes::from_static(b"migrate-race");

@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 
-use crate::cluster::ClusterState;
+use crate::cluster::{ClusterState, ClusterViewCache};
 use crate::journal::{clock, Journal};
 use crate::metrics::Metrics;
 use crate::persist::Persistence;
@@ -55,6 +55,7 @@ pub struct ConnectionState<'a> {
     watches: Vec<WatchToken>,
     asking: bool,
     read_only: bool,
+    cluster_view: ClusterViewCache,
 }
 
 impl<'a> ConnectionState<'a> {
@@ -65,6 +66,7 @@ impl<'a> ConnectionState<'a> {
             watches: Vec::new(),
             asking: false,
             read_only: false,
+            cluster_view: ClusterViewCache::default(),
         }
     }
 
@@ -113,7 +115,9 @@ pub fn execute(
     let asking = std::mem::replace(&mut state.asking, false);
     if cx.cluster.is_some() && !matches!(name, b"CLUSTER" | b"ASKING" | b"READONLY" | b"READWRITE")
     {
-        match cluster_command_slot(name, args, cx, asking, state.in_multi(), state.read_only) {
+        let queueing = state.in_multi();
+        let read_only = state.read_only;
+        match cluster_command_slot(name, args, cx, state, asking, queueing, read_only) {
             Ok(slot) => {
                 if let (Some(slot), Some(multi)) = (slot, state.multi.as_mut()) {
                     if multi.slot.is_some_and(|queued| queued != slot) {
@@ -262,10 +266,26 @@ fn cluster_command_slot(
     name: &[u8],
     args: &[Bytes],
     cx: &Ctx<'_>,
+    state: &mut ConnectionState<'_>,
     asking: bool,
     queueing: bool,
     read_only: bool,
 ) -> Result<Option<u16>, String> {
+    if let Some(key) = single_command_key(name, args) {
+        let slot = crate::cluster::key_slot(key);
+        if !queueing {
+            cluster_route_keys(
+                cx,
+                state,
+                std::slice::from_ref(key),
+                slot,
+                asking,
+                name,
+                read_only,
+            )?;
+        }
+        return Ok(Some(slot));
+    }
     let (keys, _) = command_keys(name, args);
     let Some(first) = keys.first() else {
         return Ok(None);
@@ -279,14 +299,96 @@ fn cluster_command_slot(
         return Err("CROSSSLOT Keys in request don't hash to the same slot".into());
     }
     if !queueing {
-        cluster_route_keys(cx, &keys, asking, name, read_only)?;
+        cluster_route_keys(cx, state, &keys, slot, asking, name, read_only)?;
     }
     Ok(Some(slot))
 }
 
+fn single_command_key<'a>(name: &[u8], args: &'a [Bytes]) -> Option<&'a Bytes> {
+    if args.len() == 2 && matches!(name, b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" | b"WATCH") {
+        return args.get(1);
+    }
+    if name == b"MSET" && args.len() == 3 {
+        return args.get(1);
+    }
+    if args.len() == 3 && matches!(name, b"BLPOP" | b"BRPOP" | b"BZPOPMIN" | b"BZPOPMAX") {
+        return args.get(1);
+    }
+    if name == b"MIGRATE" {
+        return args.get(3).filter(|key| !key.is_empty());
+    }
+    matches!(
+        name,
+        b"SET"
+            | b"GET"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"DECRBY"
+            | b"EXPIRE"
+            | b"PEXPIRE"
+            | b"PERSIST"
+            | b"TTL"
+            | b"PTTL"
+            | b"TYPE"
+            | b"HSET"
+            | b"HSETNX"
+            | b"HGET"
+            | b"HMGET"
+            | b"HDEL"
+            | b"HLEN"
+            | b"HEXISTS"
+            | b"HGETALL"
+            | b"HKEYS"
+            | b"HVALS"
+            | b"HSTRLEN"
+            | b"HINCRBY"
+            | b"HINCRBYFLOAT"
+            | b"LPUSH"
+            | b"RPUSH"
+            | b"LPUSHX"
+            | b"RPUSHX"
+            | b"LPOP"
+            | b"RPOP"
+            | b"LLEN"
+            | b"LRANGE"
+            | b"LINDEX"
+            | b"LSET"
+            | b"LTRIM"
+            | b"LREM"
+            | b"ZADD"
+            | b"ZINCRBY"
+            | b"ZREM"
+            | b"ZCARD"
+            | b"ZSCORE"
+            | b"ZMSCORE"
+            | b"ZRANK"
+            | b"ZREVRANK"
+            | b"ZCOUNT"
+            | b"ZLEXCOUNT"
+            | b"ZRANGE"
+            | b"ZRANGEBYSCORE"
+            | b"ZREVRANGEBYSCORE"
+            | b"ZRANGEBYLEX"
+            | b"ZREVRANGEBYLEX"
+            | b"ZREVRANGE"
+            | b"ZPOPMIN"
+            | b"ZPOPMAX"
+            | b"ZREMRANGEBYSCORE"
+            | b"ZREMRANGEBYRANK"
+            | b"ZREMRANGEBYLEX"
+            | b"DUMP"
+            | b"RESTORE"
+    )
+    .then(|| args.get(1))
+    .flatten()
+}
+
 fn cluster_route_keys(
     cx: &Ctx<'_>,
+    state: &mut ConnectionState<'_>,
     keys: &[Bytes],
+    slot: u16,
     asking: bool,
     command: &[u8],
     read_only: bool,
@@ -294,11 +396,11 @@ fn cluster_route_keys(
     let Some(cluster) = cx.cluster else {
         return Ok(());
     };
-    let Some(key) = keys.first() else {
+    if keys.is_empty() {
         return Ok(());
-    };
-    let slot = crate::cluster::key_slot(key);
-    let Some(owner_id) = cluster.owner_id(slot) else {
+    }
+    let view = cluster.view_for(&mut state.cluster_view);
+    let Some(owner) = view.owner(slot) else {
         return Err("CLUSTERDOWN Hash slot not served".into());
     };
     if cx.repl.is_replica() {
@@ -309,23 +411,16 @@ fn cluster_route_keys(
             return Err(format!("MOVED {slot} {host}:{port}"));
         }
     }
-    let my_id = cluster.my_id();
-    if cluster.importing_from(slot).is_some() {
+    if view.importing(slot) {
         if asking {
             return Ok(());
         }
-        let owner = cluster
-            .node(&owner_id)
-            .ok_or_else(|| "CLUSTERDOWN Hash slot not served".to_string())?;
         return Err(format!("MOVED {slot} {}", owner.addr()));
     }
-    if owner_id != my_id {
-        let owner = cluster
-            .node(&owner_id)
-            .ok_or_else(|| "CLUSTERDOWN Hash slot not served".to_string())?;
+    if owner.id != view.my_id() {
         return Err(format!("MOVED {slot} {}", owner.addr()));
     }
-    if let Some(target_id) = cluster.migrating_to(slot) {
+    if let Some(target) = view.migrating_to(slot) {
         let exists = cx.store.exists(keys, cx.now) as usize;
         if exists == keys.len() {
             return Ok(());
@@ -333,9 +428,6 @@ fn cluster_route_keys(
         if keys.len() > 1 {
             return Err("TRYAGAIN Multiple keys request during rehashing of slot".into());
         }
-        let target = cluster
-            .node(&target_id)
-            .ok_or_else(|| "CLUSTERDOWN Hash slot not served".to_string())?;
         return Err(format!("ASK {slot} {}", target.addr()));
     }
     Ok(())
@@ -521,7 +613,7 @@ pub async fn execute_blocking(
         let name = args.first().ok_or("ERR Protocol error: empty command")?;
         let normalized = name.to_ascii_uppercase();
         if cx.cluster.is_some() {
-            cluster_command_slot(&normalized, args, cx, asking, false, false)?;
+            cluster_command_slot(&normalized, args, cx, state, asking, false, false)?;
         }
         if cx.repl.is_replica() {
             return Err("READONLY You can't write against a read only replica.".into());
@@ -536,7 +628,7 @@ pub async fn execute_blocking(
             let future =
                 cx.store
                     .blocking_zpop(keys, name.eq_ignore_ascii_case(b"BZPOPMIN"), timeout);
-            match await_blocking(cx, &normalized, args, future).await? {
+            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
                 Some((key, member, score)) => {
                     resp::array_len(out, 3);
                     resp::bulk(out, &key);
@@ -555,7 +647,7 @@ pub async fn execute_blocking(
             };
             let keys = args[1..args.len() - 1].to_vec();
             let future = cx.store.blocking_pop(keys, side, timeout);
-            match await_blocking(cx, &normalized, args, future).await? {
+            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
                 Some((key, value)) => {
                     resp::array_len(out, 2);
                     resp::bulk(out, &key);
@@ -573,7 +665,7 @@ pub async fn execute_blocking(
                 list_side(&args[4])?,
                 timeout,
             );
-            match await_blocking(cx, &normalized, args, future).await? {
+            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
                 Some(value) => resp::bulk(out, &value),
                 None => resp::null(out),
             }
@@ -591,6 +683,7 @@ async fn await_blocking<T, F>(
     cx: &Ctx<'_>,
     name: &[u8],
     args: &[Bytes],
+    cache: &mut ClusterViewCache,
     future: F,
 ) -> Result<T, String>
 where
@@ -608,7 +701,7 @@ where
                 if changed.is_err() {
                     continue;
                 }
-                if let Some(error) = blocked_cluster_redirect(name, args, cx) {
+                if let Some(error) = blocked_cluster_redirect(name, args, cx, cache) {
                     return Err(error);
                 }
                 revision.borrow_and_update();
@@ -617,15 +710,39 @@ where
     }
 }
 
-fn blocked_cluster_redirect(name: &[u8], args: &[Bytes], cx: &Ctx<'_>) -> Option<String> {
+fn blocked_cluster_redirect(
+    name: &[u8],
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    cache: &mut ClusterViewCache,
+) -> Option<String> {
     let cluster = cx.cluster?;
-    let keys = command_keys(name, args).0;
-    let key = keys.first()?;
+    let key = if let Some(key) = single_command_key(name, args) {
+        key
+    } else {
+        let keys = command_keys(name, args).0;
+        let key = keys.first()?.clone();
+        let slot = crate::cluster::key_slot(&key);
+        let view = cluster.view_for(cache);
+        let Some(owner) = view.owner(slot) else {
+            return Some("CLUSTERDOWN Hash slot not served".into());
+        };
+        if owner.id == view.my_id() && !cx.repl.is_replica() {
+            return None;
+        }
+        if cx.repl.is_replica() {
+            if let Some((host, port)) = cx.repl.master_addr() {
+                return Some(format!("MOVED {slot} {host}:{port}"));
+            }
+        }
+        return Some(format!("MOVED {slot} {}", owner.addr()));
+    };
     let slot = crate::cluster::key_slot(key);
-    let Some(owner_id) = cluster.owner_id(slot) else {
+    let view = cluster.view_for(cache);
+    let Some(owner) = view.owner(slot) else {
         return Some("CLUSTERDOWN Hash slot not served".into());
     };
-    if owner_id == cluster.my_id() && !cx.repl.is_replica() {
+    if owner.id == view.my_id() && !cx.repl.is_replica() {
         return None;
     }
     if cx.repl.is_replica() {
@@ -633,10 +750,7 @@ fn blocked_cluster_redirect(name: &[u8], args: &[Bytes], cx: &Ctx<'_>) -> Option
             return Some(format!("MOVED {slot} {host}:{port}"));
         }
     }
-    cluster
-        .node(&owner_id)
-        .map(|node| format!("MOVED {slot} {}", node.addr()))
-        .or_else(|| Some("CLUSTERDOWN Hash slot not served".into()))
+    Some(format!("MOVED {slot} {}", owner.addr()))
 }
 
 async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
@@ -1760,17 +1874,22 @@ fn exec_transaction(
             args.first()
                 .is_some_and(|name| is_readonly_command(&name.to_ascii_uppercase()))
         });
-    if let Err(error) = cluster_route_keys(
-        cx,
-        &keys,
-        false,
-        if read_only_transaction {
-            b"GET"
-        } else {
-            b"EXEC"
-        },
-        read_only_transaction,
-    ) {
+    let route_result = keys.first().map_or(Ok(()), |key| {
+        cluster_route_keys(
+            cx,
+            state,
+            &keys,
+            crate::cluster::key_slot(key),
+            false,
+            if read_only_transaction {
+                b"GET"
+            } else {
+                b"EXEC"
+            },
+            read_only_transaction,
+        )
+    });
+    if let Err(error) = route_result {
         state.clear_watches();
         return Err(error);
     }

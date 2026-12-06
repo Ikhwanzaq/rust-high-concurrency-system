@@ -3,6 +3,7 @@ use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,18 +13,33 @@ use tokio::sync::watch;
 
 pub const SLOT_COUNT: usize = 16_384;
 
-pub fn key_slot(key: &[u8]) -> u16 {
-    let hash_key = hash_tag(key);
-    let mut crc = 0u16;
-    for byte in hash_key {
-        crc ^= u16::from(*byte) << 8;
-        for _ in 0..8 {
+const fn crc16_table() -> [u16; 256] {
+    let mut table = [0; 256];
+    let mut index = 0;
+    while index < table.len() {
+        let mut crc = (index as u16) << 8;
+        let mut bit = 0;
+        while bit < 8 {
             crc = if crc & 0x8000 != 0 {
                 (crc << 1) ^ 0x1021
             } else {
                 crc << 1
             };
+            bit += 1;
         }
+        table[index] = crc;
+        index += 1;
+    }
+    table
+}
+
+const CRC16_TABLE: [u16; 256] = crc16_table();
+
+pub fn key_slot(key: &[u8]) -> u16 {
+    let mut crc = 0u16;
+    for byte in hash_tag(key) {
+        let index = ((crc >> 8) as u8 ^ *byte) as usize;
+        crc = (crc << 8) ^ CRC16_TABLE[index];
     }
     crc & (SLOT_COUNT as u16 - 1)
 }
@@ -48,6 +64,76 @@ pub struct ClusterNode {
     pub id: String,
     pub host: String,
     pub port: u16,
+}
+
+#[derive(Default)]
+pub struct ClusterViewCache {
+    generation: u64,
+    view: Option<Arc<ClusterView>>,
+}
+
+pub struct ClusterView {
+    my_index: usize,
+    nodes: Vec<ClusterNode>,
+    node_indices: HashMap<String, usize>,
+    owners: Vec<Option<usize>>,
+    migrating: HashMap<u16, usize>,
+    importing: HashMap<u16, usize>,
+}
+
+impl ClusterView {
+    fn from_state(state: &PersistentState) -> Self {
+        let nodes = state.nodes.clone();
+        let node_indices = nodes
+            .iter()
+            .enumerate()
+            .map(|(index, node)| (node.id.clone(), index))
+            .collect::<HashMap<_, _>>();
+        let owners = state
+            .owners
+            .iter()
+            .map(|owner| owner.as_ref().and_then(|id| node_indices.get(id).copied()))
+            .collect();
+        let migrating = state
+            .migrating
+            .iter()
+            .filter_map(|(&slot, id)| node_indices.get(id).map(|&index| (slot, index)))
+            .collect();
+        let importing = state
+            .importing
+            .iter()
+            .filter_map(|(&slot, id)| node_indices.get(id).map(|&index| (slot, index)))
+            .collect();
+        let my_index = node_indices[&state.my_id];
+        Self {
+            my_index,
+            nodes,
+            node_indices,
+            owners,
+            migrating,
+            importing,
+        }
+    }
+
+    pub fn my_id(&self) -> &str {
+        &self.nodes[self.my_index].id
+    }
+
+    pub fn owner(&self, slot: u16) -> Option<&ClusterNode> {
+        self.owners[slot as usize].map(|index| &self.nodes[index])
+    }
+
+    pub fn node(&self, id: &str) -> Option<&ClusterNode> {
+        self.node_indices.get(id).map(|&index| &self.nodes[index])
+    }
+
+    pub fn importing(&self, slot: u16) -> bool {
+        self.importing.contains_key(&slot)
+    }
+
+    pub fn migrating_to(&self, slot: u16) -> Option<&ClusterNode> {
+        self.migrating.get(&slot).map(|&index| &self.nodes[index])
+    }
 }
 
 impl ClusterNode {
@@ -84,6 +170,8 @@ struct PersistentState {
 pub struct ClusterState {
     path: PathBuf,
     state: RwLock<PersistentState>,
+    view: RwLock<Arc<ClusterView>>,
+    generation: AtomicU64,
     revision: watch::Sender<u64>,
 }
 
@@ -114,11 +202,26 @@ impl ClusterState {
             state
         };
         let revision = watch::channel(0).0;
+        let view = Arc::new(ClusterView::from_state(&state));
         Ok(Arc::new(Self {
             path,
             state: RwLock::new(state),
+            view: RwLock::new(view),
+            generation: AtomicU64::new(0),
             revision,
         }))
+    }
+
+    pub fn view_for<'a>(&self, cache: &'a mut ClusterViewCache) -> &'a ClusterView {
+        let generation = self.generation.load(Ordering::Acquire);
+        if cache.generation != generation || cache.view.is_none() {
+            cache.view = Some(self.view.read().clone());
+            cache.generation = generation;
+        }
+        cache
+            .view
+            .as_deref()
+            .expect("cluster view cache initialized")
     }
 
     pub fn my_id(&self) -> String {
@@ -374,7 +477,10 @@ impl ClusterState {
         validate_state(&next).map_err(|_| "ERR invalid cluster state".to_string())?;
         persist(&self.path, &next)
             .map_err(|_| "ERR could not persist cluster config".to_string())?;
+        let view = Arc::new(ClusterView::from_state(&next));
         *state = next;
+        *self.view.write() = view;
+        self.generation.fetch_add(1, Ordering::Release);
         self.revision
             .send_modify(|revision| *revision = revision.wrapping_add(1));
         Ok(())

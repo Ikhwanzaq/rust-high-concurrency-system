@@ -356,7 +356,25 @@ impl Shard {
     }
 
     fn insert(&mut self, key: Bytes, val: Value, exp: Option<Instant>, now: Instant) {
-        self.remove(&key);
+        if self.map.get(&key).is_some_and(|entry| entry.dead(now)) {
+            self.remove(&key);
+        }
+        let index_overhead = usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD;
+        if let Some(entry) = self.map.get_mut(&key) {
+            let old_size = Self::entry_size(&key, &entry.val) + index_overhead;
+            let new_size = Self::entry_size(&key, &val) + index_overhead;
+            self.used = self.used - old_size + new_size;
+            entry.val = val;
+            entry.exp = exp;
+            entry.last_access = now;
+            self.bump_watch(&key);
+            self.eviction_pool
+                .retain(|(candidate, _)| candidate != &key);
+            if let Some(at) = exp {
+                self.push_deadline(at, key);
+            }
+            return;
+        }
         self.bump_watch(&key);
         let slot = u32::try_from(self.keys.len()).expect("shard contains more than u32::MAX keys");
         self.used += self.accounted_entry_size(&key, &val);
