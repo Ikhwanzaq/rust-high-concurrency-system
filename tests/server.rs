@@ -146,6 +146,136 @@ async fn byte_at_a_time_and_inline_commands() {
     srv.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hash_commands_and_wrongtype_semantics() {
+    let srv = start(cfg()).await;
+    let mut cl = Client::connect(srv.addr).await;
+    assert_eq!(
+        cl.cmd(&["TYPE", "missing"]).await,
+        Reply::Simple("none".into())
+    );
+    assert_eq!(
+        cl.cmd(&["HSET", "h", "f", "10", "g", "abc"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(cl.cmd(&["TYPE", "h"]).await, Reply::Simple("hash".into()));
+    assert_eq!(cl.cmd(&["HSET", "h", "f", "11"]).await, Reply::Int(0));
+    assert_eq!(cl.cmd(&["HSETNX", "h", "f", "12"]).await, Reply::Int(0));
+    assert_eq!(cl.cmd(&["HSETNX", "h", "new", "x"]).await, Reply::Int(1));
+    assert_eq!(cl.cmd(&["HGET", "h", "f"]).await, Reply::bulk("11"));
+    assert_eq!(
+        cl.cmd(&["HMGET", "h", "f", "absent"]).await,
+        Reply::Array(Some(vec![Reply::bulk("11"), Reply::Bulk(None)]))
+    );
+    assert_eq!(cl.cmd(&["HLEN", "h"]).await, Reply::Int(3));
+    assert_eq!(cl.cmd(&["HEXISTS", "h", "g"]).await, Reply::Int(1));
+    assert_eq!(cl.cmd(&["HEXISTS", "h", "absent"]).await, Reply::Int(0));
+    assert_eq!(cl.cmd(&["HSTRLEN", "h", "g"]).await, Reply::Int(3));
+    for command in ["HGETALL", "HKEYS", "HVALS"] {
+        assert!(matches!(
+            cl.cmd(&[command, "h"]).await,
+            Reply::Array(Some(_))
+        ));
+    }
+    assert_eq!(
+        cl.cmd(&["HINCRBY", "h", "counter", "2"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        cl.cmd(&["HINCRBY", "h", "counter", "-1"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        cl.cmd(&["HSET", "h", "counter", "9223372036854775807"])
+            .await,
+        Reply::Int(0)
+    );
+    assert_eq!(
+        cl.cmd(&["HINCRBY", "h", "counter", "1"]).await,
+        Reply::Error("ERR increment or decrement would overflow".into())
+    );
+    assert_eq!(cl.cmd(&["HSET", "h", "float", "10.5"]).await, Reply::Int(1));
+    assert_eq!(
+        cl.cmd(&["HINCRBYFLOAT", "h", "float", "0.1"]).await,
+        Reply::bulk("10.6")
+    );
+    assert_eq!(cl.cmd(&["HSET", "h", "exp", "5.0e3"]).await, Reply::Int(1));
+    assert_eq!(
+        cl.cmd(&["HINCRBYFLOAT", "h", "exp", "2"]).await,
+        Reply::bulk("5002")
+    );
+    assert_eq!(
+        cl.cmd(&["HSET", "h", "huge", "1.7976931348623157e308"])
+            .await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        cl.cmd(&["HINCRBYFLOAT", "h", "huge", "1.7976931348623157e308"])
+            .await,
+        Reply::Error("ERR increment would produce NaN or Infinity".into())
+    );
+    for increment in ["NaN", "inf"] {
+        assert_eq!(
+            cl.cmd(&["HINCRBYFLOAT", "h", "float", increment]).await,
+            Reply::Error("ERR increment would produce NaN or Infinity".into())
+        );
+    }
+    assert_eq!(cl.cmd(&["HSET", "h", "bad", "x"]).await, Reply::Int(1));
+    assert_eq!(
+        cl.cmd(&["HINCRBY", "h", "bad", "1"]).await,
+        Reply::Error("ERR hash value is not an integer".into())
+    );
+
+    let wrongtype = "WRONGTYPE Operation against a key holding the wrong kind of value";
+    assert_eq!(cl.cmd(&["GET", "h"]).await, Reply::Error(wrongtype.into()));
+    assert_eq!(cl.cmd(&["MGET", "h"]).await, Reply::Error(wrongtype.into()));
+    assert_eq!(
+        cl.cmd(&["SET", "h", "x"]).await,
+        Reply::Error(wrongtype.into())
+    );
+    assert_eq!(
+        cl.cmd(&["MSET", "h", "x"]).await,
+        Reply::Error(wrongtype.into())
+    );
+    assert_eq!(cl.cmd(&["INCR", "h"]).await, Reply::Error(wrongtype.into()));
+    assert_eq!(cl.cmd(&["HGET", "plain", "f"]).await, Reply::Bulk(None));
+    assert_eq!(cl.cmd(&["SET", "plain", "v"]).await, Reply::ok());
+    for args in [
+        vec!["HSET", "plain", "f", "v"],
+        vec!["HSETNX", "plain", "f", "v"],
+        vec!["HGET", "plain", "f"],
+        vec!["HMGET", "plain", "f"],
+        vec!["HDEL", "plain", "f"],
+        vec!["HLEN", "plain"],
+        vec!["HEXISTS", "plain", "f"],
+        vec!["HGETALL", "plain"],
+        vec!["HKEYS", "plain"],
+        vec!["HVALS", "plain"],
+        vec!["HSTRLEN", "plain", "f"],
+        vec!["HINCRBY", "plain", "f", "1"],
+        vec!["HINCRBYFLOAT", "plain", "f", "1"],
+    ] {
+        assert_eq!(
+            cl.cmd(&args).await,
+            Reply::Error(wrongtype.into()),
+            "{args:?}"
+        );
+    }
+
+    assert_eq!(cl.cmd(&["PEXPIRE", "h", "60000"]).await, Reply::Int(1));
+    assert!(matches!(cl.cmd(&["PTTL", "h"]).await, Reply::Int(ms) if ms > 0));
+    assert_eq!(cl.cmd(&["PERSIST", "h"]).await, Reply::Int(1));
+    assert_eq!(cl.cmd(&["TTL", "h"]).await, Reply::Int(-1));
+    assert_eq!(
+        cl.cmd(&["HDEL", "h", "f", "g", "new", "counter", "float", "exp", "huge", "bad"])
+            .await,
+        Reply::Int(8)
+    );
+    assert_eq!(cl.cmd(&["TYPE", "h"]).await, Reply::Simple("none".into()));
+    assert_eq!(cl.cmd(&["EXISTS", "h"]).await, Reply::Int(0));
+    srv.stop().await;
+}
+
 /// 32 clients race INCR on one key. Every returned value must be distinct and
 /// together they must be exactly 1..=N: no lost or duplicated increments.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]

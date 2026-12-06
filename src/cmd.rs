@@ -9,7 +9,7 @@ use crate::metrics::Metrics;
 use crate::persist::Persistence;
 use crate::replication::Replication;
 use crate::resp;
-use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl, Txn, WatchToken};
+use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl, Txn, ValueType, WatchToken};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -164,12 +164,15 @@ pub fn execute(
             }
             _ => match name {
                 b"SET" | b"DEL" | b"UNLINK" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY"
-                | b"MSET" | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL" | b"FLUSHDB"
+                | b"MSET" | b"HSET" | b"HSETNX" | b"HDEL" | b"HINCRBY" | b"HINCRBYFLOAT"
+                | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL" | b"FLUSHDB"
                     if cx.repl.is_replica() =>
                 {
                     Err("READONLY You can't write against a read only replica.".into())
                 }
                 b"GET" | b"MGET" | b"EXISTS" | b"TTL" | b"PTTL" | b"DBSIZE" | b"DEBUG"
+                | b"TYPE" | b"HGET" | b"HMGET" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS"
+                | b"HVALS" | b"HSTRLEN"
                     if cx.repl.is_loading() =>
                 {
                     Err("LOADING kvd is loading the dataset from its leader".into())
@@ -224,7 +227,20 @@ fn store_err(e: StoreError) -> String {
         StoreError::NotInteger => NOT_INT.into(),
         StoreError::Overflow => "ERR increment or decrement would overflow".into(),
         StoreError::Oom => "OOM command not allowed when used memory > 'maxmemory'.".into(),
+        StoreError::WrongType => {
+            "WRONGTYPE Operation against a key holding the wrong kind of value".into()
+        }
+        StoreError::HashNotInteger => "ERR hash value is not an integer".into(),
+        StoreError::HashNotFloat => "ERR hash value is not a valid float".into(),
+        StoreError::HashFloatNonFinite => "ERR increment would produce NaN or Infinity".into(),
     }
+}
+
+fn float_arg(b: &[u8]) -> Result<f64, String> {
+    std::str::from_utf8(b)
+        .ok()
+        .and_then(|value| value.parse::<f64>().ok())
+        .ok_or_else(|| "ERR value is not a valid float".into())
 }
 
 fn parse_set_options(a: &[Bytes], now: Instant) -> Result<(SetOpts, bool), String> {
@@ -265,6 +281,11 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
                 | b"INCRBY"
                 | b"DECRBY"
                 | b"MSET"
+                | b"HSET"
+                | b"HSETNX"
+                | b"HDEL"
+                | b"HINCRBY"
+                | b"HINCRBYFLOAT"
                 | b"EXPIRE"
                 | b"PEXPIRE"
                 | b"PERSIST"
@@ -303,6 +324,21 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
         b"PING" => arity(a, a.len() <= 2),
         b"ECHO" => arity(a, a.len() == 2),
         b"GET" | b"INCR" | b"DECR" | b"TTL" | b"PTTL" | b"PERSIST" => arity(a, a.len() == 2),
+        b"TYPE" | b"HLEN" | b"HGETALL" | b"HKEYS" | b"HVALS" => arity(a, a.len() == 2),
+        b"HGET" | b"HEXISTS" | b"HSTRLEN" => arity(a, a.len() == 3),
+        b"HMGET" | b"HDEL" => arity(a, a.len() >= 3),
+        b"HSET" => arity(a, a.len() >= 4 && a.len() % 2 == 0),
+        b"HSETNX" => arity(a, a.len() == 4),
+        b"HINCRBY" => {
+            arity(a, a.len() == 4)?;
+            int_arg(&a[3])?;
+            Ok(())
+        }
+        b"HINCRBYFLOAT" => {
+            arity(a, a.len() == 4)?;
+            float_arg(&a[3])?;
+            Ok(())
+        }
         b"SET" => parse_set_options(a, cx.now).map(|_| ()),
         b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => arity(a, a.len() >= 2),
         b"INCRBY" | b"DECRBY" => {
@@ -354,7 +390,9 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
 fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
     match name {
         b"SET" | b"GET" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"PEXPIRE"
-        | b"PERSIST" | b"TTL" | b"PTTL" => (vec![a[1].clone()], false),
+        | b"PERSIST" | b"TTL" | b"PTTL" | b"TYPE" | b"HSET" | b"HSETNX" | b"HGET" | b"HMGET"
+        | b"HDEL" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS" | b"HVALS" | b"HSTRLEN"
+        | b"HINCRBY" | b"HINCRBYFLOAT" => (vec![a[1].clone()], false),
         b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => (a[1..].to_vec(), false),
         b"MSET" => (
             a[1..].chunks(2).map(|pair| pair[0].clone()).collect(),
@@ -427,10 +465,50 @@ fn execute_txn_command(
 ) -> R {
     let st = cx.store;
     let now = cx.now;
+    if cx.repl.is_replica()
+        && matches!(
+            name,
+            b"SET"
+                | b"DEL"
+                | b"UNLINK"
+                | b"INCR"
+                | b"DECR"
+                | b"INCRBY"
+                | b"DECRBY"
+                | b"MSET"
+                | b"HSET"
+                | b"HSETNX"
+                | b"HDEL"
+                | b"HINCRBY"
+                | b"HINCRBYFLOAT"
+                | b"EXPIRE"
+                | b"PEXPIRE"
+                | b"PERSIST"
+                | b"FLUSHALL"
+                | b"FLUSHDB"
+        )
+    {
+        return Err("READONLY You can't write against a read only replica.".into());
+    }
     if cx.repl.is_loading()
         && matches!(
             name,
-            b"GET" | b"MGET" | b"EXISTS" | b"TTL" | b"PTTL" | b"DBSIZE" | b"DEBUG"
+            b"GET"
+                | b"MGET"
+                | b"EXISTS"
+                | b"TTL"
+                | b"PTTL"
+                | b"DBSIZE"
+                | b"DEBUG"
+                | b"TYPE"
+                | b"HGET"
+                | b"HMGET"
+                | b"HLEN"
+                | b"HEXISTS"
+                | b"HGETALL"
+                | b"HKEYS"
+                | b"HVALS"
+                | b"HSTRLEN"
         )
     {
         return Err("LOADING kvd is loading the dataset from its leader".into());
@@ -447,10 +525,18 @@ fn execute_txn_command(
             arity(a, a.len() == 2)?;
             resp::bulk(out, &a[1]);
         }
-        b"GET" => match txn.get(&a[1], now) {
+        b"GET" => match txn.get_checked(&a[1], now).map_err(store_err)? {
             Some(value) => resp::bulk(out, &value),
             None => resp::null(out),
         },
+        b"TYPE" => {
+            let kind = match txn.key_type(&a[1], now) {
+                None => "none",
+                Some(ValueType::String) => "string",
+                Some(ValueType::Hash) => "hash",
+            };
+            resp::simple(out, kind);
+        }
         b"SET" => {
             let (opts, get) = parse_set_options(a, now)?;
             let (ok, old) = txn
@@ -478,7 +564,7 @@ fn execute_txn_command(
             resp::int(out, txn.incr_by(&a[1], delta, now).map_err(store_err)?);
         }
         b"MGET" => {
-            let values = txn.mget(&a[1..], now);
+            let values = txn.mget_checked(&a[1..], now).map_err(store_err)?;
             resp::array_len(out, values.len());
             for value in values {
                 match value {
@@ -497,6 +583,80 @@ fn execute_txn_command(
             )
             .map_err(store_err)?;
             resp::simple(out, "OK");
+        }
+        b"HSET" => {
+            let fields = a[2..]
+                .chunks(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect();
+            resp::int(out, txn.hset(a[1].clone(), fields, now).map_err(store_err)?);
+        }
+        b"HSETNX" => resp::int(
+            out,
+            txn.hsetnx(a[1].clone(), a[2].clone(), a[3].clone(), now)
+                .map_err(store_err)? as i64,
+        ),
+        b"HGET" => match txn.hget(&a[1], &a[2], now).map_err(store_err)? {
+            Some(value) => resp::bulk(out, &value),
+            None => resp::null(out),
+        },
+        b"HMGET" => {
+            let fields = a[2..].to_vec();
+            let values = txn.hmget(&a[1], &fields, now).map_err(store_err)?;
+            resp::array_len(out, values.len());
+            for value in values {
+                match value {
+                    Some(value) => resp::bulk(out, &value),
+                    None => resp::null(out),
+                }
+            }
+        }
+        b"HDEL" => resp::int(out, txn.hdel(&a[1], &a[2..], now).map_err(store_err)?),
+        b"HLEN" => resp::int(out, txn.hlen(&a[1], now).map_err(store_err)? as i64),
+        b"HEXISTS" => resp::int(
+            out,
+            txn.hexists(&a[1], &a[2], now).map_err(store_err)? as i64,
+        ),
+        b"HGETALL" | b"HKEYS" | b"HVALS" => {
+            let fields = txn.hgetall(&a[1], now).map_err(store_err)?;
+            match name {
+                b"HGETALL" => {
+                    resp::array_len(out, fields.len() * 2);
+                    for (field, value) in fields {
+                        resp::bulk(out, &field);
+                        resp::bulk(out, &value);
+                    }
+                }
+                b"HKEYS" => {
+                    resp::array_len(out, fields.len());
+                    for (field, _) in fields {
+                        resp::bulk(out, &field);
+                    }
+                }
+                _ => {
+                    resp::array_len(out, fields.len());
+                    for (_, value) in fields {
+                        resp::bulk(out, &value);
+                    }
+                }
+            }
+        }
+        b"HSTRLEN" => resp::int(
+            out,
+            txn.hget(&a[1], &a[2], now)
+                .map_err(store_err)?
+                .map_or(0, |value| value.len()) as i64,
+        ),
+        b"HINCRBY" => resp::int(
+            out,
+            txn.hincrby(a[1].clone(), a[2].clone(), int_arg(&a[3])?, now)
+                .map_err(store_err)?,
+        ),
+        b"HINCRBYFLOAT" => {
+            let value = txn
+                .hincrbyfloat(a[1].clone(), a[2].clone(), float_arg(&a[3])?, now)
+                .map_err(store_err)?;
+            resp::bulk(out, &value);
         }
         b"EXPIRE" | b"PEXPIRE" => {
             let amount = int_arg(&a[2])?;
@@ -597,10 +757,19 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
         }
         b"GET" => {
             arity(a, a.len() == 2)?;
-            match st.get(&a[1], now) {
+            match st.get_checked(&a[1], now).map_err(store_err)? {
                 Some(v) => resp::bulk(out, &v),
                 None => resp::null(out),
             }
+        }
+        b"TYPE" => {
+            arity(a, a.len() == 2)?;
+            let kind = match st.key_type(&a[1], now) {
+                None => "none",
+                Some(ValueType::String) => "string",
+                Some(ValueType::Hash) => "hash",
+            };
+            resp::simple(out, kind);
         }
         b"SET" => {
             let (opts, get) = parse_set_options(a, now)?;
@@ -638,7 +807,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
         }
         b"MGET" => {
             arity(a, a.len() >= 2)?;
-            let vals = st.mget(&a[1..], now);
+            let vals = st.mget_checked(&a[1..], now).map_err(store_err)?;
             resp::array_len(out, vals.len());
             for v in vals {
                 match v {
@@ -658,6 +827,105 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
             )
             .map_err(store_err)?;
             resp::simple(out, "OK");
+        }
+        b"HSET" => {
+            arity(a, a.len() >= 4 && a.len() % 2 == 0)?;
+            let fields = a[2..]
+                .chunks(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect();
+            resp::int(out, st.hset(a[1].clone(), fields, now).map_err(store_err)?);
+        }
+        b"HSETNX" => {
+            arity(a, a.len() == 4)?;
+            resp::int(
+                out,
+                st.hsetnx(a[1].clone(), a[2].clone(), a[3].clone(), now)
+                    .map_err(store_err)? as i64,
+            );
+        }
+        b"HGET" => {
+            arity(a, a.len() == 3)?;
+            match st.hget(&a[1], &a[2], now).map_err(store_err)? {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        b"HMGET" => {
+            arity(a, a.len() >= 3)?;
+            let fields = a[2..].to_vec();
+            let values = st.hmget(&a[1], &fields, now).map_err(store_err)?;
+            resp::array_len(out, values.len());
+            for value in values {
+                match value {
+                    Some(value) => resp::bulk(out, &value),
+                    None => resp::null(out),
+                }
+            }
+        }
+        b"HDEL" => {
+            arity(a, a.len() >= 3)?;
+            resp::int(out, st.hdel(&a[1], &a[2..], now).map_err(store_err)?);
+        }
+        b"HLEN" => {
+            arity(a, a.len() == 2)?;
+            resp::int(out, st.hlen(&a[1], now).map_err(store_err)? as i64);
+        }
+        b"HEXISTS" => {
+            arity(a, a.len() == 3)?;
+            resp::int(
+                out,
+                st.hexists(&a[1], &a[2], now).map_err(store_err)? as i64,
+            );
+        }
+        b"HGETALL" | b"HKEYS" | b"HVALS" => {
+            arity(a, a.len() == 2)?;
+            let fields = st.hgetall(&a[1], now).map_err(store_err)?;
+            match name {
+                b"HGETALL" => {
+                    resp::array_len(out, fields.len() * 2);
+                    for (field, value) in fields {
+                        resp::bulk(out, &field);
+                        resp::bulk(out, &value);
+                    }
+                }
+                b"HKEYS" => {
+                    resp::array_len(out, fields.len());
+                    for (field, _) in fields {
+                        resp::bulk(out, &field);
+                    }
+                }
+                _ => {
+                    resp::array_len(out, fields.len());
+                    for (_, value) in fields {
+                        resp::bulk(out, &value);
+                    }
+                }
+            }
+        }
+        b"HSTRLEN" => {
+            arity(a, a.len() == 3)?;
+            resp::int(
+                out,
+                st.hget(&a[1], &a[2], now)
+                    .map_err(store_err)?
+                    .map_or(0, |value| value.len()) as i64,
+            );
+        }
+        b"HINCRBY" => {
+            arity(a, a.len() == 4)?;
+            resp::int(
+                out,
+                st.hincrby(a[1].clone(), a[2].clone(), int_arg(&a[3])?, now)
+                    .map_err(store_err)?,
+            );
+        }
+        b"HINCRBYFLOAT" => {
+            arity(a, a.len() == 4)?;
+            let value = st
+                .hincrbyfloat(a[1].clone(), a[2].clone(), float_arg(&a[3])?, now)
+                .map_err(store_err)?;
+            resp::bulk(out, &value);
         }
         b"EXPIRE" | b"PEXPIRE" => {
             arity(a, a.len() == 3)?;

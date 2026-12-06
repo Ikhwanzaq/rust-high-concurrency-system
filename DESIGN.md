@@ -53,6 +53,10 @@ collide).
   A global order means no deadlock; holding all locks means the operation is atomic (tested).
 - Locks are never held across `.await`, so a slow client cannot hold a shard.
 
+An entry stores either a string or a hash (`HashMap<Bytes, Bytes>`). A hash is one key for expiry,
+WATCH, replication and eviction. `HSET` growth uses the same shard-local budget and protected-key
+OOM path as `SET`; replay and snapshot loading update accounting without evicting.
+
 ### Transactions and WATCH
 
 `MULTI` queues commands on the connection. Arity, syntax, and unknown-command errors are returned
@@ -89,9 +93,11 @@ returns a null array, while an unrelated key in the same shard does not abort it
 
 `--maxmemory` is split evenly across shards: each shard enforces
 `maxmemory / shard_count` while holding only its own lock. Zero maxmemory disables the limit.
-Accounting sums key bytes, value bytes and a fixed 64-byte entry allowance; this is a stable
-logical budget, not a measure of allocator-resident memory. Each shard maintains an O(1) random
-key index, exact accounting, and its own sampled RNG state.
+Accounting is `key bytes + 64-byte entry allowance` for strings, and adds
+`field bytes + value bytes + 48-byte field allowance` for every hash field. This is a stable
+logical budget, not a measure of allocator-resident memory. Shards update it incrementally and
+`check_invariants` recomputes it. Each shard maintains an O(1) random key index, exact accounting,
+and its own sampled RNG state.
 
 When a write exceeds its shard budget, `allkeys-lru` and `volatile-lru` merge two rounds of five
 random candidates into a per-shard pool of the 16 oldest `(key, last_access)` entries, then evict
@@ -136,6 +142,8 @@ multi-key command is one record. Records are effects, not client commands:
 | `SET k v EX 10`, `SET k v KEEPTTL` | `SET k v PXAT <unix ms>` |
 | `SET k v NX` that did not write, `DEL` of a missing key | nothing |
 | `INCR`, `DECRBY`, ... | `SET k <result> [PXAT ..]` |
+| `HSET`, `HSETNX`, `HINCRBY`, `HINCRBYFLOAT` | `HSET k field value ...` (`HINCR*` records the resulting value) |
+| `HDEL` | `HDEL k field ...` for fields actually removed |
 | `EXPIRE`, `PEXPIRE` | `PEXPIREAT k <unix ms>` |
 | lazy or active expiry | `DEL k` |
 | `MSET`, `DEL k1 k2`, `PERSIST`, `FLUSHALL` | themselves, once |
@@ -193,6 +201,10 @@ Writes are never paused. A write that lands during step 2 may be in both the sna
 AOF, or only in the AOF; the replay rule makes both cases correct. No fork, so no copy-on-write
 memory spike.
 
+Snapshots use `KVDSNAP2`: each entry has a type tag (`0` for string, `1` for hash). Hash entries
+store a field count followed by length-delimited field/value pairs. The loader also accepts
+`KVDSNAP1`, treating every legacy entry as a string; unknown type tags are corruption.
+
 ### Recovery
 
 Before the first connection is accepted: load the newest snapshot `g`, then replay every
@@ -235,7 +247,7 @@ On the client port the follower sends `PSYNC <id> <offset>` (`PSYNC ? -1` with n
 | Reply | When | Then |
 |---|---|---|
 | `+CONTINUE` | same leader id and the offset is still in the ring | journal records from that offset |
-| `+FULLRESYNC <id> <offset>` | otherwise | `FLUSHALL`, one `SET` per key, `SYNCEND`, then journal records from `<offset>` |
+| `+FULLRESYNC <id> <offset>` | otherwise | `FLUSHALL`, `SET` strings or `HSET` hash-field chunks (up to 1024 fields), `PEXPIREAT` for TTL hashes, `SYNCEND`, then journal records from `<offset>` |
 
 A full resync notes the journal offset first and then copies one shard at a time while writes
 continue, exactly like a snapshot: whatever the copy missed is in the journal after the noted

@@ -88,6 +88,14 @@ pub enum Effect {
         exp: Option<u64>,
     },
     MSet(Vec<(Bytes, Bytes)>),
+    HSet {
+        key: Bytes,
+        fields: Vec<(Bytes, Bytes)>,
+    },
+    HDel {
+        key: Bytes,
+        fields: Vec<Bytes>,
+    },
     Del(Vec<Bytes>),
     ExpireAt(Bytes, u64),
     Persist(Bytes),
@@ -101,6 +109,8 @@ impl Effect {
             Effect::Set { exp: None, .. } => 3,
             Effect::Set { exp: Some(_), .. } => 5,
             Effect::MSet(pairs) => 1 + 2 * pairs.len(),
+            Effect::HSet { fields, .. } => 2 + 2 * fields.len(),
+            Effect::HDel { fields, .. } => 2 + fields.len(),
             Effect::Del(keys) => 1 + keys.len(),
             Effect::ExpireAt(_, _) => 3,
             Effect::Persist(_) => 2,
@@ -126,6 +136,21 @@ impl Effect {
                 for (key, val) in pairs {
                     resp::bulk(out, key);
                     resp::bulk(out, val);
+                }
+            }
+            Effect::HSet { key, fields } => {
+                resp::bulk(out, b"HSET");
+                resp::bulk(out, key);
+                for (field, val) in fields {
+                    resp::bulk(out, field);
+                    resp::bulk(out, val);
+                }
+            }
+            Effect::HDel { key, fields } => {
+                resp::bulk(out, b"HDEL");
+                resp::bulk(out, key);
+                for field in fields {
+                    resp::bulk(out, field);
                 }
             }
             Effect::Del(keys) => {
@@ -170,6 +195,17 @@ impl Effect {
                     .map(|p| (p[0].clone(), p[1].clone()))
                     .collect(),
             ),
+            (b"HSET", n) if n >= 4 && n % 2 == 0 => Effect::HSet {
+                key: a[1].clone(),
+                fields: a[2..]
+                    .chunks(2)
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .collect(),
+            },
+            (b"HDEL", n) if n >= 3 => Effect::HDel {
+                key: a[1].clone(),
+                fields: a[2..].to_vec(),
+            },
             (b"DEL", n) if n >= 2 => Effect::Del(a[1..].to_vec()),
             (b"PEXPIREAT", 3) => Effect::ExpireAt(a[1].clone(), ms(&a[2])?),
             (b"PERSIST", 2) => Effect::Persist(a[1].clone()),
@@ -419,6 +455,32 @@ impl Journal {
         });
     }
 
+    pub fn hset(&self, key: &[u8], fields: &[(Bytes, Bytes)]) {
+        self.append(|out| {
+            resp::array_len(out, 2 + 2 * fields.len());
+            resp::bulk(out, b"HSET");
+            resp::bulk(out, key);
+            for (field, val) in fields {
+                resp::bulk(out, field);
+                resp::bulk(out, val);
+            }
+        });
+    }
+
+    pub fn hdel(&self, key: &[u8], fields: &[Bytes]) {
+        if fields.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            resp::array_len(out, 2 + fields.len());
+            resp::bulk(out, b"HDEL");
+            resp::bulk(out, key);
+            for field in fields {
+                resp::bulk(out, field);
+            }
+        });
+    }
+
     pub fn del<K: AsRef<[u8]>>(&self, keys: &[K]) {
         if keys.is_empty() {
             return;
@@ -519,6 +581,8 @@ mod tests {
             (Bytes::from("a"), Bytes::from("1")),
             (Bytes::from("b"), Bytes::from("2")),
         ]);
+        j.hset(b"h", &[(Bytes::from("field"), Bytes::from("value"))]);
+        j.hdel(b"h", &[Bytes::from("field")]);
         j.del(&["a", "b"]);
         j.del::<&str>(&[]);
         j.expire_at(b"k", at);
@@ -529,6 +593,10 @@ mod tests {
                 key: Bytes::from_static(b"tx"),
                 val: Bytes::from_static(b"1"),
                 exp: Some(1_900_000_000_123),
+            },
+            Effect::HSet {
+                key: Bytes::from_static(b"tx-hash"),
+                fields: vec![(Bytes::from_static(b"f"), Bytes::from_static(b"2"))],
             },
             Effect::Del(vec![Bytes::from_static(b"old")]),
         ]);
@@ -556,6 +624,14 @@ mod tests {
                     exp: Some(1_900_000_000_123)
                 },
                 Effect::MSet(vec![(b(b"a"), b(b"1")), (b(b"b"), b(b"2"))]),
+                Effect::HSet {
+                    key: b(b"h"),
+                    fields: vec![(b(b"field"), b(b"value"))],
+                },
+                Effect::HDel {
+                    key: b(b"h"),
+                    fields: vec![b(b"field")],
+                },
                 Effect::Del(vec![b(b"a"), b(b"b")]),
                 Effect::ExpireAt(b(b"k"), 1_900_000_000_123),
                 Effect::Persist(b(b"k")),
@@ -565,6 +641,10 @@ mod tests {
                         key: b(b"tx"),
                         val: b(b"1"),
                         exp: Some(1_900_000_000_123)
+                    },
+                    Effect::HSet {
+                        key: b(b"tx-hash"),
+                        fields: vec![(b(b"f"), b(b"2"))],
                     },
                     Effect::Del(vec![b(b"old")])
                 ]),

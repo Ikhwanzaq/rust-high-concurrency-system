@@ -35,6 +35,7 @@
 //! the policy only decides what a crash of the machine can lose. Either way
 //! the journal buffer holds at most the batches that are waiting for it.
 
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -44,14 +45,14 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bytes::{Bytes, BytesMut};
+use bytes::BytesMut;
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 use tracing::{error, info, warn};
 
 use crate::journal::{clock, Effect, Journal};
 use crate::resp::{self, Limits};
-use crate::store::Store;
+use crate::store::{Store, Value};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Fsync {
@@ -160,7 +161,8 @@ fn scan(dir: &Path) -> io::Result<(Vec<u64>, Vec<u64>)> {
     Ok((snaps, aofs))
 }
 
-const MAGIC: &[u8; 8] = b"KVDSNAP1";
+const MAGIC_V1: &[u8; 8] = b"KVDSNAP1";
+const MAGIC: &[u8; 8] = b"KVDSNAP2";
 const END: u32 = u32::MAX;
 
 struct Summed<W> {
@@ -177,9 +179,10 @@ impl<W: Write> Summed<W> {
     }
 }
 
-/// Snapshot layout: magic, then per key `klen:u32 vlen:u32 deadline_ms:u64 key
-/// value` (little endian, deadline 0 = none), then `u32::MAX count:u64
-/// crc32:u32` where the CRC covers everything before it.
+/// Snapshot layout: magic, then per key `klen:u32 vlen/count:u32
+/// deadline_ms:u64 tag:u8 key payload` (little endian, deadline 0 = none).
+/// Tag 0 has a string payload; tag 1 has `count` field/value length pairs.
+/// The footer is `u32::MAX count:u64 crc32:u32`.
 fn write_snapshot(path: &Path, store: &Store) -> io::Result<(u64, u64)> {
     let mut out = Summed {
         w: BufWriter::with_capacity(1 << 20, File::create(path)?),
@@ -189,20 +192,41 @@ fn write_snapshot(path: &Path, store: &Store) -> io::Result<(u64, u64)> {
     out.put(MAGIC)?;
     let mut count = 0u64;
     for i in 0..store.shard_count() {
-        for (k, v, exp) in store.dump_shard(i) {
-            let len = |b: &Bytes| {
+        for (k, value, exp) in store.dump_shard(i) {
+            let len = |b: &[u8]| {
                 u32::try_from(b.len())
                     .ok()
                     .filter(|&n| n != END)
                     .ok_or_else(|| bad("key or value too large for a snapshot".into()))
             };
-            let mut head = [0u8; 16];
+            let mut head = [0u8; 17];
             head[..4].copy_from_slice(&len(&k)?.to_le_bytes());
-            head[4..8].copy_from_slice(&len(&v)?.to_le_bytes());
-            head[8..].copy_from_slice(&exp.unwrap_or(0).to_le_bytes());
+            head[8..16].copy_from_slice(&exp.unwrap_or(0).to_le_bytes());
+            match &value {
+                Value::Str(val) => {
+                    head[4..8].copy_from_slice(&len(val)?.to_le_bytes());
+                    head[16] = 0;
+                }
+                Value::Hash(fields) => {
+                    let count = u32::try_from(fields.len())
+                        .map_err(|_| bad("too many hash fields for a snapshot".into()))?;
+                    head[4..8].copy_from_slice(&count.to_le_bytes());
+                    head[16] = 1;
+                }
+            }
             out.put(&head)?;
             out.put(&k)?;
-            out.put(&v)?;
+            match value {
+                Value::Str(val) => out.put(&val)?,
+                Value::Hash(fields) => {
+                    for (field, val) in fields {
+                        out.put(&len(&field)?.to_le_bytes())?;
+                        out.put(&len(&val)?.to_le_bytes())?;
+                        out.put(&field)?;
+                        out.put(&val)?;
+                    }
+                }
+            }
             count += 1;
         }
     }
@@ -226,7 +250,9 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<u64> {
         crc.update(&b);
         Ok(b)
     };
-    if take(&mut r, 8)? != MAGIC {
+    let magic = take(&mut r, 8)?;
+    let v1 = magic == MAGIC_V1;
+    if !v1 && magic != MAGIC {
         return Err(corrupt("not a kvd snapshot"));
     }
     let limit = r.get_ref().metadata()?.len();
@@ -236,15 +262,39 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<u64> {
         if klen == END {
             break;
         }
-        let rest = take(&mut r, 12)?;
+        let rest = take(&mut r, if v1 { 12 } else { 13 })?;
         let vlen = u32::from_le_bytes(rest[..4].try_into().expect("4 bytes"));
-        let exp = u64::from_le_bytes(rest[4..].try_into().expect("8 bytes"));
+        let exp = u64::from_le_bytes(rest[4..12].try_into().expect("8 bytes"));
+        let tag = if v1 { 0 } else { rest[12] };
         if u64::from(klen) + u64::from(vlen) > limit {
             return Err(corrupt("entry longer than the file"));
         }
         let key = take(&mut r, klen as usize)?;
-        let val = take(&mut r, vlen as usize)?;
-        store.load(key.into(), val.into(), (exp != 0).then_some(exp));
+        let value = match tag {
+            0 => Value::Str(take(&mut r, vlen as usize)?.into()),
+            1 => {
+                if u64::from(vlen) > limit / 8 {
+                    return Err(corrupt("hash field count exceeds the file size"));
+                }
+                let mut fields = HashMap::with_capacity(vlen as usize);
+                for _ in 0..vlen {
+                    let lengths = take(&mut r, 8)?;
+                    let flen =
+                        u32::from_le_bytes(lengths[..4].try_into().expect("4 bytes")) as usize;
+                    let value_len =
+                        u32::from_le_bytes(lengths[4..].try_into().expect("4 bytes")) as usize;
+                    if (flen + value_len) as u64 > limit {
+                        return Err(corrupt("hash field longer than the file"));
+                    }
+                    let field = take(&mut r, flen)?.into();
+                    let val = take(&mut r, value_len)?.into();
+                    fields.insert(field, val);
+                }
+                Value::Hash(fields)
+            }
+            _ => return Err(corrupt("unknown snapshot value type")),
+        };
+        store.load_value(key.into(), value, (exp != 0).then_some(exp));
         count += 1;
     }
     let want = u64::from_le_bytes(take(&mut r, 8)?.try_into().expect("8 bytes"));
@@ -694,16 +744,80 @@ impl Drop for Persistence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
     use proptest::prelude::*;
     use std::collections::BTreeMap;
 
-    type State = BTreeMap<Bytes, (Bytes, Option<u64>)>;
+    type State = BTreeMap<Bytes, (Value, Option<u64>)>;
 
     fn state(store: &Store) -> State {
         (0..store.shard_count())
             .flat_map(|i| store.dump_shard(i))
             .map(|(k, v, e)| (k, (v, e)))
             .collect()
+    }
+
+    #[test]
+    fn v1_snapshot_loads_entries_as_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.kvs");
+        let mut bytes = MAGIC_V1.to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(b"k");
+        bytes.extend_from_slice(b"val");
+        bytes.extend_from_slice(&END.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        let crc = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let store = Store::new(2);
+        assert_eq!(load_snapshot(&path, &store).unwrap(), 1);
+        assert_eq!(store.get(b"k", Instant::now()), Some(Bytes::from("val")));
+        assert_eq!(
+            store.key_type(b"k", Instant::now()),
+            Some(crate::store::ValueType::String)
+        );
+    }
+
+    #[test]
+    fn v2_snapshot_round_trips_hashes_and_rejects_unknown_types() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snapshot.kvs");
+        let source = Store::new(2);
+        let now = Instant::now();
+        source
+            .hset(
+                Bytes::from("hash"),
+                vec![
+                    (Bytes::from("a"), Bytes::from("1")),
+                    (Bytes::from("b"), Bytes::from("2")),
+                ],
+                now,
+            )
+            .unwrap();
+        source.expire_at(b"hash", now + Duration::from_secs(60), now);
+        write_snapshot(&path, &source).unwrap();
+        assert_eq!(&fs::read(&path).unwrap()[..8], MAGIC);
+
+        let restored = Store::new(2);
+        assert_eq!(load_snapshot(&path, &restored).unwrap(), 1);
+        assert_eq!(restored.digest(), source.digest());
+        assert_eq!(restored.hlen(b"hash", Instant::now()), Ok(2));
+
+        let mut corrupt = fs::read(&path).unwrap();
+        corrupt[24] = 2;
+        let crc_at = corrupt.len() - 4;
+        let crc = crc32fast::hash(&corrupt[..crc_at]);
+        corrupt[crc_at..].copy_from_slice(&crc.to_le_bytes());
+        let bad = dir.path().join("unknown-type.kvs");
+        fs::write(&bad, corrupt).unwrap();
+        assert!(load_snapshot(&bad, &Store::new(2))
+            .unwrap_err()
+            .to_string()
+            .contains("unknown snapshot value type"));
     }
 
     struct Node {
@@ -773,7 +887,10 @@ mod tests {
         n.store.apply(Effect::Persist("b".into()));
         let want = n.close();
         assert_eq!(want.len(), 4);
-        assert_eq!(want[&Bytes::from("a")], (Bytes::from("1"), Some(far)));
+        assert_eq!(
+            want[&Bytes::from("a")],
+            (Value::Str(Bytes::from("1")), Some(far))
+        );
         assert_eq!(want[&Bytes::from("b")].1, None);
 
         let n = open(dir.path());
@@ -998,7 +1115,7 @@ mod tests {
             let mut next = 0;
             let dump = |next: &mut usize| {
                 for (k, v, e) in live.dump_shard(*next) {
-                    restored.load(k, v, e);
+                    restored.load_value(k, v, e);
                 }
                 *next += 1;
             };
