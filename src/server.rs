@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{watch, Semaphore};
@@ -36,6 +36,7 @@ use crate::cmd::{execute, Ctx, Outcome, Tally};
 use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
 use crate::persist::{PersistConfig, Persistence};
+use crate::replication::{self, ReplConfig, Replication};
 use crate::resp::{self, Limits};
 use crate::store::Store;
 
@@ -59,6 +60,7 @@ pub struct Config {
     pub sweep_budget: usize,
     /// Data directory and durability policy; `None` keeps everything in memory.
     pub persist: Option<PersistConfig>,
+    pub repl: ReplConfig,
 }
 
 impl Default for Config {
@@ -78,6 +80,7 @@ impl Default for Config {
             sweep_interval: Duration::from_millis(100),
             sweep_budget: 256,
             persist: None,
+            repl: ReplConfig::default(),
         }
     }
 }
@@ -87,6 +90,7 @@ pub struct Shared {
     pub metrics: Metrics,
     pub journal: Arc<Journal>,
     pub persist: Option<Persistence>,
+    pub repl: Replication,
 }
 
 pub struct Server {
@@ -127,7 +131,9 @@ impl Server {
             }
             None => (store, None),
         };
+        let repl = Replication::new(cfg.repl.clone(), &store, metrics.repl.clone());
         let shared = Arc::new(Shared {
+            repl,
             store,
             metrics,
             journal,
@@ -173,6 +179,11 @@ impl Server {
         if shared.persist.is_some() {
             background.spawn(persister(shared.clone(), stop_rx.clone()));
         }
+        background.spawn(replication::follower(
+            shared.clone(),
+            cfg.limits,
+            stop_rx.clone(),
+        ));
         if let Some(l) = metrics_listener {
             background.spawn(serve_metrics(l, shared.clone(), stop_rx.clone()));
         }
@@ -188,7 +199,7 @@ impl Server {
                         Ok(permit) => {
                             let (sh, cfg, stop) = (shared.clone(), cfg.clone(), stop_rx.clone());
                             conns.spawn(async move {
-                                connection(sock, &sh, &cfg, stop).await;
+                                connection(sock, sh, &cfg, stop).await;
                                 drop(permit);
                             });
                         }
@@ -254,10 +265,11 @@ impl Drop for Gauge<'_> {
 
 async fn connection(
     mut sock: TcpStream,
-    sh: &Shared,
+    sh: Arc<Shared>,
     cfg: &Config,
     mut stop: watch::Receiver<bool>,
 ) {
+    let sh = &*sh;
     let _ = sock.set_nodelay(true);
     let m = &sh.metrics;
     m.connections_total.fetch_add(1, Relaxed);
@@ -273,12 +285,36 @@ async fn connection(
             metrics: m,
             now: Instant::now(),
             persist: sh.persist.as_ref(),
+            repl: &sh.repl,
+            journal: &sh.journal,
         };
+        // `WAIT` and `PSYNC` end the batch: both need the connection itself.
+        let mut wait = None;
+        let mut psync = None;
         let mut tally = Tally::default();
         let (mut close, mut more) = (false, false);
         loop {
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
+                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") => {
+                    tally.commands += 1;
+                    match wait_args(&args) {
+                        Ok(w) => {
+                            wait = Some(w);
+                            more = true;
+                        }
+                        Err(e) => {
+                            tally.errors += 1;
+                            resp::error(&mut wbuf, e);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") => {
+                    psync = Some(args);
+                    break;
+                }
                 Ok(Some(args)) => {
                     if execute(&args, &cx, &mut wbuf, &mut tally) == Outcome::Close {
                         close = true;
@@ -313,6 +349,16 @@ async fn connection(
                 c.wait(mark).await;
             }
         }
+        if let Some((want, limit)) = wait {
+            // Everything journalled so far, which includes this connection's
+            // writes; stricter than Redis' "this client's last write".
+            let target = sh.journal.offset();
+            let n = tokio::select! {
+                n = sh.repl.wait_acks(target, want, limit) => n,
+                _ = stop.changed() => break,
+            };
+            resp::int(&mut wbuf, n as i64);
+        }
 
         if !wbuf.is_empty() {
             m.batches_total.fetch_add(1, Relaxed);
@@ -325,6 +371,12 @@ async fn connection(
             if wbuf.capacity() > 4 << 20 {
                 wbuf = BytesMut::with_capacity(16 << 10);
             }
+        }
+        if let Some(args) = psync {
+            if let Err(e) = replication::serve_replica(sock, rbuf, sh, &args, stop).await {
+                debug!(error = %e, "replica link closed");
+            }
+            return;
         }
         if close {
             break;
@@ -352,6 +404,18 @@ async fn connection(
         }
     }
     lingering_close(sock).await;
+}
+
+/// `WAIT numreplicas timeout-ms`; a timeout of 0 waits without limit.
+fn wait_args(a: &[Bytes]) -> Result<(usize, Option<Duration>), &'static str> {
+    let num = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
+    match a {
+        [_, n, ms] => match (num(n), num(ms)) {
+            (Some(n), Some(ms)) => Ok((n as usize, (ms > 0).then(|| Duration::from_millis(ms)))),
+            _ => Err("ERR value is not an integer or out of range"),
+        },
+        _ => Err("ERR wrong number of arguments for 'wait' command"),
+    }
 }
 
 /// Sends FIN, then discards input until the peer closes (bounded). Closing a

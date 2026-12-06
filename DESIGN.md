@@ -8,7 +8,10 @@
 4. Optional durability: an acknowledged write survives a crash of the process, and with
    `--appendfsync always` a crash of the machine.
 
-Out of scope: replication, data types other than strings, RESP3, auth.
+5. Optional redundancy: followers hold a copy of the leader's keyspace, and an operator can
+   promote one.
+
+Out of scope: automatic failover (leader election), data types other than strings, RESP3, auth.
 
 ## Connection model ([server.rs](src/server.rs))
 
@@ -149,6 +152,87 @@ directory this rule reads correctly (tested at each step).
   fsync precedes the acknowledgement is asserted separately on the commit mark. Power loss and
   lying disks are not simulated.
 
+## Replication ([replication.rs](src/replication.rs))
+
+Leader-follower, asynchronous, one writable node. A follower receives the leader's journal, the
+same bytes the AOF gets, and applies them with the same code as recovery. See
+[ADR-0006](docs/adr/0006-replication.md).
+
+### Stream and offsets
+
+The leader keeps the newest `--repl-backlog-size` bytes of its journal in a ring, from the moment
+the first follower connects. A position is a byte offset in that journal and means something only
+for one leader process, which a random id names. The leader never waits for a follower: a feeder
+task per follower copies from the ring to the socket, and a follower that falls behind the ring is
+disconnected and resyncs.
+
+### Handshake
+
+On the client port the follower sends `PSYNC <id> <offset>` (`PSYNC ? -1` with nothing to resume).
+
+| Reply | When | Then |
+|---|---|---|
+| `+CONTINUE` | same leader id and the offset is still in the ring | journal records from that offset |
+| `+FULLRESYNC <id> <offset>` | otherwise | `FLUSHALL`, one `SET` per key, `SYNCEND`, then journal records from `<offset>` |
+
+A full resync notes the journal offset first and then copies one shard at a time while writes
+continue, exactly like a snapshot: whatever the copy missed is in the journal after the noted
+offset, and re-applying what it did not miss is harmless by the journal's replay rule. No fork,
+no pause, no file. While a follower loads the copy it answers reads with `-LOADING`.
+
+The follower answers every batch with `REPLCONF ACK <offset>` after applying it **and** committing
+it under its own `--appendfsync` policy. An idle leader sends `PING` once a second, which is not a
+journal record and does not move the offset; a follower that hears nothing for `--repl-timeout`
+reconnects and asks to continue.
+
+### Followers
+
+- Reject writes with `-READONLY`.
+- Never expire or evict on their own. An expired key is hidden from reads but stays until the
+  leader's `DEL` arrives. Local expiry would diverge: a follower whose clock is ahead would drop
+  a key that the leader then `PERSIST`s. The price is that such a follower may hide a key a few
+  milliseconds before the leader does.
+- Journal what they apply, so a follower has its own AOF and backlog, can be promoted, and can
+  feed followers of its own.
+
+### `WAIT` and what a failover keeps
+
+`WAIT n ms` returns once `n` followers acknowledged everything journalled up to that point (a
+superset of the caller's writes), or after the timeout, with the count. Replication is otherwise
+asynchronous: a write that was not waited for can be lost when the leader dies.
+
+Failover is manual: `REPLICAOF NO ONE` on a follower. Role changes and applying a batch exclude
+each other, so once it returns nothing more from the old leader is applied. The promoted node
+holds every write a `WAIT 1` confirmed for it. The old leader, restarted with `--replicaof`,
+discards its own state in a full resync, including writes that never reached the new leader.
+
+Nothing prevents two leaders: if the old leader is still reachable, clients still connected to it
+keep writing, and those writes are lost when it is repointed. Fence it (stop it, or
+`REPLICAOF` it) before promoting.
+
+### Costs and limits
+
+- Every restart is a full resync: a new leader process has a new id, and a follower does not
+  persist its position. The follower's own AOF is still what it serves from until the copy ends.
+- A full resync buffers nothing on the leader, but the follower must receive the copy before the
+  ring wraps past the noted offset; otherwise it is dropped and starts over. Size the backlog
+  above the bytes written during a copy.
+- The protocol borrows Redis' command names but is not wire-compatible with Redis replication
+  (no RDB transfer): a kvd follower needs a kvd leader.
+
+### What the tests prove, and what they do not
+
+- Four writers with overwrites, TTLs, `DEL`, `PERSIST` and `FLUSHALL`; one follower joins
+  mid-load, another has its link cut and resumes from the backlog: all three nodes end with the
+  same digest of keys, values and deadlines ([tests/replication.rs](tests/replication.rs)).
+- The leader is killed with SIGKILL under `INCR` + `WAIT 1` load: after promotion every
+  confirmed increment is there; the old leader rejoins and converges.
+- With the test playing leader or follower, every acknowledgement and `WAIT` count is checked
+  byte for byte.
+- Not tested: a follower's clock ahead of the leader's across processes (only the store's
+  behaviour is, in a unit test), network partitions other than a cut link, and the narrow race
+  between `REPLICAOF NO ONE` and a batch being applied.
+
 ## Limits
 
 | Limit | Default | On violation |
@@ -174,5 +258,5 @@ connection; this is asserted while a client is mid-way through a 200k-command pi
 
 - Shard-per-core with message passing for `MSET` across cores (see [ADR-0001](docs/adr/0001-lock-striping.md)).
 - Memory limit + eviction (`maxmemory` / sampled LRU).
-- Leader-follower replication on top of the journal.
+- Automatic failover (election), and persisting a follower's position so a restart can continue.
 - Per-shard journal buffers if the single journal mutex shows up in write-heavy profiles.

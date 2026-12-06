@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use clap::Parser;
 use rhcs::persist::{Fsync, PersistConfig};
+use rhcs::replication::ReplConfig;
 use rhcs::resp::Limits;
 use rhcs::server::{Config, Server};
 use tracing_subscriber::EnvFilter;
@@ -53,6 +54,23 @@ struct Args {
     /// and shutdown).
     #[arg(long, default_value_t = 60)]
     snapshot_interval: u64,
+    /// Start as a read-only replica of this leader (`host:port`). Change at
+    /// runtime with REPLICAOF host port / REPLICAOF NO ONE.
+    #[arg(long, value_parser = host_port)]
+    replicaof: Option<(String, u16)>,
+    /// Bytes of recent writes a leader keeps so that a replica that
+    /// reconnects can continue instead of copying everything again.
+    #[arg(long, default_value_t = 16 << 20)]
+    repl_backlog_size: usize,
+    /// Seconds without a byte from the leader before a replica reconnects.
+    #[arg(long, default_value_t = 5)]
+    repl_timeout: u64,
+}
+
+fn host_port(s: &str) -> Result<(String, u16), String> {
+    let (host, port) = s.rsplit_once(':').ok_or("expected host:port")?;
+    let port = port.parse().map_err(|_| "invalid port")?;
+    Ok((host.to_string(), port))
 }
 
 fn yes_no(s: &str) -> Result<bool, String> {
@@ -99,6 +117,11 @@ fn main() -> std::io::Result<()> {
                 ..PersistConfig::new(dir)
             });
         }
+        cfg.repl = ReplConfig {
+            backlog: a.repl_backlog_size,
+            replicaof: a.replicaof,
+            timeout: Duration::from_secs(a.repl_timeout.max(1)),
+        };
         if let Some(s) = a.shards {
             cfg.shards = s;
         }

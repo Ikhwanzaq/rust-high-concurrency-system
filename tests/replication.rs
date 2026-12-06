@@ -1,0 +1,519 @@
+//! Replication tests against real `kvd` processes: convergence under load
+//! (including a follower that joins midway and a link that is cut), full
+//! resync after falling out of the backlog, and manual failover after the
+//! leader is killed with SIGKILL.
+//!
+//! "Converged" means equal `DEBUG DIGEST`: the same keys, values and
+//! deadlines on every node.
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bytes::BytesMut;
+use common::{Client, Kvd};
+use rhcs::resp::{parse_command, Limits, Reply};
+
+fn node(extra: &[&str]) -> Kvd {
+    Kvd::spawn(None, extra).expect("kvd exited at start")
+}
+
+fn digest(c: &mut Client) -> String {
+    match c.cmd(&["DEBUG", "DIGEST"]) {
+        Reply::Simple(s) => s,
+        r => panic!("DEBUG DIGEST: {r:?}"),
+    }
+}
+
+fn until(what: &str, mut ok: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(20),
+            "timed out: {what}"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn link_up(c: &mut Client) -> bool {
+    c.info("master_link_status") == "up"
+}
+
+/// Waits until every follower acknowledged everything the leader journalled,
+/// then requires identical contents. The leader's digest is taken on both
+/// sides of the `WAIT` so that a late expiry cannot slip in between.
+fn assert_converged(leader: &mut Client, followers: &mut [Client]) -> String {
+    let n = followers.len().to_string();
+    for _ in 0..50 {
+        let before = digest(leader);
+        let acked = leader.cmd(&["WAIT", &n, "10000"]);
+        assert_eq!(acked, Reply::Int(followers.len() as i64), "WAIT");
+        if digest(leader) != before {
+            continue;
+        }
+        for (i, f) in followers.iter_mut().enumerate() {
+            assert_eq!(digest(f), before, "follower {i} differs from the leader");
+        }
+        return before;
+    }
+    panic!("leader keeps changing");
+}
+
+/// A TCP relay the test can cut, so a follower loses its link without
+/// either process restarting.
+struct Proxy {
+    port: u16,
+    blocked: Arc<AtomicBool>,
+    socks: Arc<Mutex<Vec<TcpStream>>>,
+}
+
+impl Proxy {
+    fn to(upstream: u16) -> Proxy {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let blocked = Arc::new(AtomicBool::new(false));
+        let socks = Arc::new(Mutex::new(Vec::new()));
+        let (b, s) = (blocked.clone(), socks.clone());
+        thread::spawn(move || {
+            for down in l.incoming().flatten() {
+                if b.load(Relaxed) {
+                    continue;
+                }
+                let Ok(up) = TcpStream::connect(("127.0.0.1", upstream)) else {
+                    continue;
+                };
+                for (mut from, mut to) in [
+                    (down.try_clone().unwrap(), up.try_clone().unwrap()),
+                    (up.try_clone().unwrap(), down.try_clone().unwrap()),
+                ] {
+                    thread::spawn(move || {
+                        let mut buf = [0u8; 16 << 10];
+                        while let Ok(n) = from.read(&mut buf) {
+                            if n == 0 || to.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+                s.lock().unwrap().extend([down, up]);
+            }
+        });
+        Proxy {
+            port,
+            blocked,
+            socks,
+        }
+    }
+
+    fn cut(&self) {
+        self.blocked.store(true, Relaxed);
+        for s in self.socks.lock().unwrap().drain(..) {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn heal(&self) {
+        self.blocked.store(false, Relaxed);
+    }
+}
+
+/// Mixed writes over a small keyspace, so keys are overwritten, deleted,
+/// expired and flushed while they replicate.
+fn load(port: u16, id: u64, stop: Arc<AtomicBool>) -> thread::JoinHandle<u64> {
+    thread::spawn(move || {
+        let mut c = Client::connect(port).unwrap();
+        let mut x = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(id + 1);
+        let mut sent = 0;
+        while !stop.load(Relaxed) {
+            let mut batch: Vec<Vec<String>> = Vec::new();
+            for _ in 0..8 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                let k = format!("k{}", x % 300);
+                let k2 = format!("k{}", (x >> 12) % 300);
+                let v = format!("v{}", x >> 40);
+                let ttl = (20 + (x >> 20) % 250).to_string();
+                let s = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+                batch.push(match (x >> 32) % 100 {
+                    0..=29 => s(&["SET", &k, &v]),
+                    30..=49 => s(&["SET", &k, &v, "PX", &ttl]),
+                    50..=59 => s(&["INCR", &format!("n{}", x % 20)]),
+                    60..=69 => s(&["MSET", &k, &v, &k2, &v]),
+                    70..=79 => s(&["DEL", &k, &k2]),
+                    80..=89 => s(&["PEXPIRE", &k, &ttl]),
+                    90..=95 => s(&["PERSIST", &k]),
+                    96..=98 => s(&["SET", &k, &v, "KEEPTTL"]),
+                    _ if x % 50 == 0 => s(&["FLUSHALL"]),
+                    _ => s(&["GET", &k]),
+                });
+            }
+            let refs: Vec<Vec<&str>> = batch
+                .iter()
+                .map(|c| c.iter().map(String::as_str).collect())
+                .collect();
+            let refs: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+            c.send(&refs).unwrap();
+            for _ in 0..refs.len() {
+                c.read().expect("leader closed");
+            }
+            sent += refs.len() as u64;
+        }
+        sent
+    })
+}
+
+#[test]
+fn followers_converge_under_load_with_a_late_joiner_and_a_cut_link() {
+    let leader = node(&[]);
+    let proxy = Proxy::to(leader.port);
+    let f1 = node(&["--replicaof", &format!("127.0.0.1:{}", proxy.port)]);
+    let (mut lc, mut c1) = (leader.client(), f1.client());
+    until("f1 link", || link_up(&mut c1));
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writers: Vec<_> = (0..4).map(|i| load(leader.port, i, stop.clone())).collect();
+    thread::sleep(Duration::from_millis(300));
+
+    // Joins while the leader is being written: full resync under load.
+    let f2 = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut c2 = f2.client();
+    thread::sleep(Duration::from_millis(300));
+
+    // f1 loses its link, misses writes, and continues from the backlog.
+    proxy.cut();
+    until("f1 notices", || !link_up(&mut c1));
+    thread::sleep(Duration::from_millis(300));
+    proxy.heal();
+    until("f1 back", || link_up(&mut c1));
+    thread::sleep(Duration::from_millis(300));
+
+    stop.store(true, Relaxed);
+    let sent: u64 = writers.into_iter().map(|w| w.join().unwrap()).sum();
+    assert!(sent > 5_000, "only {sent} commands were sent");
+    // Let the remaining TTLs run out: expiry replicates as the leader's DEL.
+    thread::sleep(Duration::from_millis(600));
+    until("f2 link", || link_up(&mut c2));
+    assert_converged(&mut lc, &mut [c1, c2]);
+    assert_eq!(lc.info("sync_full"), "2", "f1 and f2 each copied once");
+    assert_eq!(
+        lc.info("sync_partial_ok"),
+        "1",
+        "f1 continued after the cut"
+    );
+    assert_eq!(lc.info("connected_slaves"), "2");
+}
+
+#[test]
+fn falling_out_of_the_backlog_forces_a_full_resync() {
+    let leader = node(&["--repl-backlog-size", "4096"]);
+    let proxy = Proxy::to(leader.port);
+    let f = node(&["--replicaof", &format!("127.0.0.1:{}", proxy.port)]);
+    let (mut lc, mut fc) = (leader.client(), f.client());
+    lc.cmd(&["SET", "before", "1"]);
+    until("link", || link_up(&mut fc));
+
+    proxy.cut();
+    until("cut noticed", || !link_up(&mut fc));
+    for i in 0..500 {
+        lc.cmd(&["SET", &format!("key{i}"), "a value that fills the backlog"]);
+    }
+    lc.cmd(&["DEL", "before"]);
+    assert_eq!(
+        lc.cmd(&["WAIT", "1", "100"]),
+        Reply::Int(0),
+        "nobody to ack"
+    );
+    proxy.heal();
+    until("link again", || link_up(&mut fc));
+    assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(fc.cmd(&["DBSIZE"]), Reply::Int(500));
+    assert_eq!(lc.info("sync_full"), "2");
+    assert_eq!(lc.info("sync_partial_ok"), "0");
+}
+
+#[test]
+fn failover_keeps_every_write_a_follower_acknowledged() {
+    let (ldir, fdir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let leader = Kvd::start(ldir.path(), &["--appendfsync", "always"]);
+    let replicaof = format!("127.0.0.1:{}", leader.port);
+    let follower = Kvd::start(fdir.path(), &["--replicaof", &replicaof]);
+    let mut fc = follower.client();
+    until("link", || link_up(&mut fc));
+    assert!(
+        matches!(fc.cmd(&["SET", "x", "1"]), Reply::Error(e) if e.starts_with("READONLY")),
+        "a follower must refuse writes"
+    );
+
+    // Each writer counts up and records the highest value for which
+    // `WAIT 1` confirmed the follower had it.
+    let writers: Vec<_> = (0..4)
+        .map(|id| {
+            let port = leader.port;
+            thread::spawn(move || {
+                let mut c = Client::connect(port).unwrap();
+                let key = format!("c{id}");
+                let mut acked = 0;
+                loop {
+                    if c.send(&[&["INCR", &key], &["WAIT", "1", "5000"]]).is_err() {
+                        return acked;
+                    }
+                    match (c.read(), c.read()) {
+                        (Some(Reply::Int(v)), Some(Reply::Int(n))) if n >= 1 => acked = v,
+                        _ => return acked,
+                    }
+                }
+            })
+        })
+        .collect();
+    thread::sleep(Duration::from_millis(700));
+    leader.kill9();
+    let acked: Vec<i64> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+    assert!(acked.iter().all(|&a| a > 20), "too little load: {acked:?}");
+
+    // Manual failover: promote the follower.
+    assert_eq!(fc.cmd(&["REPLICAOF", "NO", "ONE"]), Reply::ok());
+    assert_eq!(fc.info("role"), "master");
+    for (id, &acked) in acked.iter().enumerate() {
+        let have = fc.get_int(&format!("c{id}"));
+        // At most the one INCR whose WAIT never returned is beyond `acked`.
+        assert!(
+            (acked..=acked + 1).contains(&have),
+            "c{id}: follower acknowledged {acked}, promoted node has {have}"
+        );
+    }
+    assert_eq!(fc.cmd(&["SET", "promoted", "yes"]), Reply::ok());
+
+    // The old leader comes back from its own log, possibly with writes the
+    // follower never saw, and must end up identical to the new leader.
+    let replicaof = format!("127.0.0.1:{}", follower.port);
+    let old = Kvd::start(ldir.path(), &["--replicaof", &replicaof]);
+    let mut oc = old.client();
+    until("old leader follows", || link_up(&mut oc));
+    assert_converged(&mut fc, std::slice::from_mut(&mut oc));
+    assert_eq!(oc.info("role"), "slave");
+
+    // A follower that is killed and restarted catches up again, and what it
+    // recovers from its own log does not survive the resync.
+    drop(oc);
+    old.kill9();
+    fc.cmd(&["DEL", "promoted"]);
+    fc.cmd(&["SET", "while-down", "1", "PX", "600000"]);
+    let old = Kvd::start(ldir.path(), &["--replicaof", &replicaof]);
+    let mut oc = old.client();
+    until("restarted follower", || link_up(&mut oc));
+    let d = assert_converged(&mut fc, std::slice::from_mut(&mut oc));
+    assert_eq!(oc.cmd(&["EXISTS", "promoted", "while-down"]), Reply::Int(1));
+
+    // Its log holds the resynced state: restart it alone and compare.
+    drop(oc);
+    old.stop();
+    let alone = Kvd::start(ldir.path(), &[]);
+    assert_eq!(digest(&mut alone.client()), d);
+}
+
+#[test]
+fn replicaof_at_runtime_replaces_the_keyspace_and_expiry_follows_the_leader() {
+    let (a, b) = (node(&[]), node(&[]));
+    let (mut ac, mut bc) = (a.client(), b.client());
+    ac.cmd(&["MSET", "shared", "from-a", "only-a", "1"]);
+    ac.cmd(&["SET", "short", "1", "PX", "150"]);
+    bc.cmd(&["MSET", "shared", "from-b", "only-b", "1"]);
+    assert_eq!(ac.cmd(&["WAIT", "0", "0"]), Reply::Int(0));
+
+    let port = a.port.to_string();
+    assert_eq!(bc.cmd(&["REPLICAOF", "127.0.0.1", &port]), Reply::ok());
+    until("link", || link_up(&mut bc));
+    assert_converged(&mut ac, std::slice::from_mut(&mut bc));
+    assert_eq!(bc.cmd(&["GET", "shared"]), Reply::bulk("from-a"));
+    assert_eq!(bc.cmd(&["EXISTS", "only-b"]), Reply::Int(0));
+
+    // The follower hides the expired key at once and drops it when the
+    // leader's DEL arrives; nobody touches the key on the leader.
+    thread::sleep(Duration::from_millis(200));
+    assert_eq!(bc.cmd(&["GET", "short"]), Reply::Bulk(None));
+    until("leader's sweep replicates", || {
+        bc.cmd(&["DBSIZE"]) == Reply::Int(2)
+    });
+    assert_converged(&mut ac, std::slice::from_mut(&mut bc));
+
+    // Promotion makes it writable again; the old leader does not follow.
+    assert_eq!(bc.cmd(&["REPLICAOF", "NO", "ONE"]), Reply::ok());
+    assert_eq!(bc.cmd(&["SET", "only-b", "2"]), Reply::ok());
+    assert_eq!(ac.cmd(&["EXISTS", "only-b"]), Reply::Int(0));
+}
+
+fn str_args(c: &[bytes::Bytes]) -> Vec<String> {
+    c.iter()
+        .map(|a| String::from_utf8(a.to_vec()).unwrap())
+        .collect()
+}
+
+/// The next command a peer sent, as strings.
+fn next_command(s: &mut TcpStream, buf: &mut BytesMut) -> Vec<String> {
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(c) = parse_command(buf, &Limits::default()).unwrap() {
+            return str_args(&c);
+        }
+        let n = s.read(&mut chunk).expect("peer is silent");
+        assert!(n > 0, "peer closed");
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+const SET_A: &[u8] = b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n";
+const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+
+/// The test plays the leader, so every byte the follower sends is checked:
+/// it acknowledges exactly the journal bytes it applied, and resumes from
+/// that offset after the link drops.
+#[test]
+fn follower_acknowledges_exactly_what_it_applied_and_resumes_from_there() {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = l.local_addr().unwrap().port();
+    let f = node(&["--replicaof", &format!("127.0.0.1:{port}")]);
+    let mut fc = f.client();
+    let timeout = Some(Duration::from_secs(10));
+
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(timeout).unwrap();
+    let mut buf = BytesMut::new();
+    assert_eq!(next_command(&mut s, &mut buf), ["PSYNC", "?", "-1"]);
+    s.write_all(b"+FULLRESYNC leader-1 1000\r\n*1\r\n$8\r\nFLUSHALL\r\n")
+        .unwrap();
+    s.write_all(b"*3\r\n$3\r\nSET\r\n$4\r\nfull\r\n$1\r\n1\r\n")
+        .unwrap();
+    // The copy is not finished: reads are refused, not answered from half
+    // a keyspace.
+    until("loading", || fc.info("master_sync_in_progress") == "1");
+    assert!(matches!(fc.cmd(&["GET", "full"]), Reply::Error(e) if e.starts_with("LOADING")));
+    s.write_all(b"*1\r\n$7\r\nSYNCEND\r\n").unwrap();
+    assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
+    assert_eq!(fc.cmd(&["GET", "full"]), Reply::bulk("1"));
+
+    // A keepalive is not part of the journal.
+    s.write_all(PING).unwrap();
+    assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
+    // Half a record is neither applied nor acknowledged.
+    s.write_all(&SET_A[..10]).unwrap();
+    assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
+    assert_eq!(fc.cmd(&["EXISTS", "a"]), Reply::Int(0));
+    drop(s);
+
+    // The link dropped mid-record: it asks to continue from what it applied.
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(timeout).unwrap();
+    let mut buf = BytesMut::new();
+    assert_eq!(
+        next_command(&mut s, &mut buf),
+        ["PSYNC", "leader-1", "1000"]
+    );
+    s.write_all(b"+CONTINUE\r\n").unwrap();
+    assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
+    s.write_all(SET_A).unwrap();
+    s.write_all(SET_A).unwrap();
+    let want = (1000 + 2 * SET_A.len()).to_string();
+    loop {
+        let ack = next_command(&mut s, &mut buf);
+        if ack[2] == want {
+            break;
+        }
+        assert_eq!(ack[2], (1000 + SET_A.len()).to_string());
+    }
+    assert_eq!(fc.cmd(&["GET", "a"]), Reply::bulk("1"));
+    assert_eq!(fc.info("slave_repl_offset"), want);
+
+    // Anything that is not a journal record ends the link, and the follower
+    // no longer trusts its position.
+    s.write_all(b"*2\r\n$3\r\nGET\r\n$1\r\na\r\n").unwrap();
+    let (mut s, _) = l.accept().unwrap();
+    s.set_read_timeout(timeout).unwrap();
+    assert_eq!(
+        next_command(&mut s, &mut BytesMut::new()),
+        ["PSYNC", "?", "-1"]
+    );
+}
+
+/// The test plays a follower: `WAIT` counts a follower only once it
+/// acknowledged the offset of the waiting client's write.
+#[test]
+fn wait_counts_only_followers_that_acknowledged_the_write() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    lc.cmd(&["SET", "old", "1"]);
+    let mut f = Client::connect(leader.port).unwrap();
+    f.send(&[&["PSYNC", "?", "-1"]]).unwrap();
+    let Some(Reply::Simple(line)) = f.read() else {
+        panic!("no PSYNC reply")
+    };
+    let start: u64 = match line.split(' ').collect::<Vec<_>>()[..] {
+        ["FULLRESYNC", _, off] => off.parse().unwrap(),
+        _ => panic!("{line}"),
+    };
+    let limits = Limits::default();
+    let next = |f: &mut Client| loop {
+        if let Some(c) = parse_command(&mut f.buf, &limits).unwrap() {
+            return str_args(&c);
+        }
+        let mut chunk = [0u8; 4096];
+        let n = f.s.read(&mut chunk).unwrap();
+        assert!(n > 0);
+        f.buf.extend_from_slice(&chunk[..n]);
+    };
+    assert_eq!(next(&mut f), ["FLUSHALL"]);
+    assert_eq!(next(&mut f), ["SET", "old", "1"]);
+    assert_eq!(next(&mut f), ["SYNCEND"]);
+    until("registered", || lc.info("connected_slaves") == "1");
+
+    assert_eq!(lc.cmd(&["SET", "k", "v"]), Reply::ok());
+    assert_eq!(next(&mut f), ["SET", "k", "v"]);
+    let end: u64 = lc.info("master_repl_offset").parse().unwrap();
+    assert!(end > start);
+    assert_eq!(
+        lc.cmd(&["WAIT", "1", "100"]),
+        Reply::Int(0),
+        "nothing acked"
+    );
+    f.send(&[&["REPLCONF", "ACK", &(end - 1).to_string()]])
+        .unwrap();
+    assert_eq!(
+        lc.cmd(&["WAIT", "1", "100"]),
+        Reply::Int(0),
+        "one byte short"
+    );
+
+    // A WAIT that is already blocked is released by the acknowledgement.
+    lc.send(&[&["WAIT", "1", "10000"]]).unwrap();
+    thread::sleep(Duration::from_millis(100));
+    let t = Instant::now();
+    f.send(&[&["REPLCONF", "ACK", &end.to_string()]]).unwrap();
+    assert_eq!(lc.read(), Some(Reply::Int(1)));
+    assert!(
+        t.elapsed() < Duration::from_secs(5),
+        "WAIT ran to its timeout"
+    );
+    assert_eq!(
+        lc.cmd(&["WAIT", "2", "100"]),
+        Reply::Int(1),
+        "only one follower"
+    );
+
+    // Written and waited for in one pipeline: the write is not yet acked.
+    lc.send(&[&["SET", "k", "v2"], &["WAIT", "1", "100"]])
+        .unwrap();
+    assert_eq!(lc.read(), Some(Reply::ok()));
+    assert_eq!(lc.read(), Some(Reply::Int(0)));
+
+    assert!(matches!(lc.cmd(&["WAIT", "1"]), Reply::Error(_)));
+    assert!(matches!(lc.cmd(&["WAIT", "x", "1"]), Reply::Error(_)));
+    drop(f);
+    until("deregistered", || lc.info("connected_slaves") == "0");
+}

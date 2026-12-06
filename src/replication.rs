@@ -1,0 +1,542 @@
+//! Leader-follower replication: a follower receives the leader's effect
+//! journal and applies it with [`Store::apply`].
+//!
+//! **Offsets** are byte offsets in the leader's journal, valid for one leader
+//! process, which a random id names. A follower remembers `(id, offset)`.
+//!
+//! **Handshake**, on the normal client port. The follower sends
+//! `PSYNC <id> <offset>` (`PSYNC ? -1` when it has nothing):
+//!
+//! * `+CONTINUE`: the id matches and the offset is still in the leader's
+//!   backlog; journal records follow from that offset.
+//! * `+FULLRESYNC <id> <offset>`: the leader notes its journal offset, then
+//!   sends `FLUSHALL`, a `SET` per key copied one shard at a time while writes
+//!   continue, and `SYNCEND`; journal records follow from the noted offset.
+//!   The copy is not a consistent cut and need not be: every write it may
+//!   have missed is at or after the noted offset, and re-applying records it
+//!   already contains is harmless (the journal's replay rule).
+//!
+//! The follower answers every batch with `REPLCONF ACK <offset>` once the
+//! batch is applied and committed under its own `--appendfsync` policy; `WAIT`
+//! on the leader counts those. The leader sends `PING` when idle, which is not
+//! part of the journal and does not move the offset.
+//!
+//! **Roles** change only by `REPLICAOF` (or `--replicaof`); there is no
+//! election. A follower rejects writes, hides expired keys without deleting
+//! them, and applies whatever the leader sends, expiry and eviction included.
+//! Role changes and applying a batch exclude each other, so after
+//! `REPLICAOF NO ONE` returns nothing from the old leader is applied any more.
+
+use std::collections::HashMap;
+use std::hash::{BuildHasher, RandomState};
+use std::io;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bytes::{Bytes, BytesMut};
+use parking_lot::Mutex;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+use tokio::time::{sleep, timeout};
+use tracing::{info, warn};
+
+use crate::journal::{self, Effect, Lagged};
+use crate::resp::{self, Limits};
+use crate::server::Shared;
+use crate::store::Store;
+
+#[derive(Debug, Clone)]
+pub struct ReplConfig {
+    /// Journal bytes kept for followers that reconnect.
+    pub backlog: usize,
+    /// Follow this leader from the start.
+    pub replicaof: Option<(String, u16)>,
+    /// A follower reconnects after this long without a byte from its leader;
+    /// also bounds connecting and every write to a peer.
+    pub timeout: Duration,
+}
+
+impl Default for ReplConfig {
+    fn default() -> Self {
+        ReplConfig {
+            backlog: 16 << 20,
+            replicaof: None,
+            timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct ReplStats {
+    /// As leader.
+    pub full_syncs: AtomicU64,
+    pub partial_syncs: AtomicU64,
+    pub replicas: AtomicU64,
+    /// As follower.
+    pub is_replica: AtomicU64,
+    pub link_up: AtomicU64,
+    pub link_drops: AtomicU64,
+    pub leader_offset: AtomicU64,
+}
+
+struct Role {
+    /// Bumped by every `REPLICAOF`; a follower task only applies while its
+    /// epoch is current.
+    epoch: u64,
+    leader: Option<(String, u16)>,
+}
+
+struct Replica {
+    addr: SocketAddr,
+    ack: u64,
+}
+
+pub struct Replication {
+    id: String,
+    cfg: ReplConfig,
+    role: Mutex<Role>,
+    role_changed: watch::Sender<u64>,
+    replicas: Mutex<HashMap<u64, Replica>>,
+    next_replica: AtomicU64,
+    acked: watch::Sender<()>,
+    loading: AtomicBool,
+    pub stats: Arc<ReplStats>,
+}
+
+impl Replication {
+    pub fn new(cfg: ReplConfig, store: &Store, stats: Arc<ReplStats>) -> Replication {
+        let h = RandomState::new();
+        let id = format!(
+            "{:016x}{:016x}{:08x}",
+            h.hash_one(1),
+            h.hash_one(2),
+            h.hash_one(3) as u32
+        );
+        let leader = cfg.replicaof.clone();
+        store.set_replica(leader.is_some());
+        stats.is_replica.store(u64::from(leader.is_some()), Relaxed);
+        Replication {
+            id,
+            cfg,
+            role: Mutex::new(Role { epoch: 0, leader }),
+            role_changed: watch::channel(0).0,
+            replicas: Mutex::default(),
+            next_replica: AtomicU64::new(0),
+            acked: watch::channel(()).0,
+            loading: AtomicBool::new(false),
+            stats,
+        }
+    }
+
+    pub fn is_replica(&self) -> bool {
+        self.stats.is_replica.load(Relaxed) == 1
+    }
+
+    /// True while a full resync is replacing the keyspace.
+    pub fn is_loading(&self) -> bool {
+        self.loading.load(Relaxed)
+    }
+
+    /// `REPLICAOF host port` / `REPLICAOF NO ONE`. When this returns, the
+    /// previous leader's stream is no longer applied and the store is in the
+    /// new role.
+    pub fn replicaof(&self, store: &Store, leader: Option<(String, u16)>) {
+        let mut role = self.role.lock();
+        role.epoch += 1;
+        store.set_replica(leader.is_some());
+        self.stats
+            .is_replica
+            .store(u64::from(leader.is_some()), Relaxed);
+        self.stats.link_up.store(0, Relaxed);
+        self.loading.store(false, Relaxed);
+        info!(leader = ?leader, "replication role changed");
+        role.leader = leader;
+        self.role_changed.send_replace(role.epoch);
+    }
+
+    /// Applies a batch from the leader unless the role changed since `epoch`.
+    fn apply(&self, epoch: u64, store: &Store, batch: impl IntoIterator<Item = Effect>) -> bool {
+        let role = self.role.lock();
+        if role.epoch != epoch {
+            return false;
+        }
+        for e in batch {
+            store.apply(e);
+        }
+        true
+    }
+
+    fn acked_by(&self, offset: u64) -> usize {
+        let r = self.replicas.lock();
+        r.values().filter(|r| r.ack >= offset).count()
+    }
+
+    /// `WAIT`: resolves with the number of followers that acknowledged
+    /// `offset`, as soon as it reaches `want` or after `limit` (`None`: no
+    /// limit).
+    pub async fn wait_acks(&self, offset: u64, want: usize, limit: Option<Duration>) -> usize {
+        let mut rx = self.acked.subscribe();
+        let reached = async {
+            loop {
+                rx.borrow_and_update();
+                if self.acked_by(offset) >= want || rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        };
+        match limit {
+            Some(d) => drop(timeout(d, reached).await),
+            None => reached.await,
+        }
+        self.acked_by(offset)
+    }
+
+    /// The `# Replication` section of `INFO`, with Redis' field names.
+    pub fn info(&self, journal_offset: u64) -> String {
+        let s = &self.stats;
+        let mut out = String::from("# Replication\r\n");
+        let leader = self.role.lock().leader.clone();
+        match leader {
+            None => out.push_str("role:master\r\n"),
+            Some((host, port)) => out.push_str(&format!(
+                "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:{}\r\nmaster_sync_in_progress:{}\r\nslave_repl_offset:{}\r\n",
+                if s.link_up.load(Relaxed) == 1 { "up" } else { "down" },
+                u8::from(self.is_loading()),
+                s.leader_offset.load(Relaxed),
+            )),
+        }
+        let r = self.replicas.lock();
+        out.push_str(&format!(
+            "master_replid:{}\r\nmaster_repl_offset:{journal_offset}\r\nconnected_slaves:{}\r\n",
+            self.id,
+            r.len()
+        ));
+        for (i, r) in r.values().enumerate() {
+            out.push_str(&format!(
+                "slave{i}:ip={},port={},state=online,offset={},lag_bytes={}\r\n",
+                r.addr.ip(),
+                r.addr.port(),
+                r.ack,
+                journal_offset.saturating_sub(r.ack)
+            ));
+        }
+        out.push_str(&format!(
+            "sync_full:{}\r\nsync_partial_ok:{}\r\n",
+            s.full_syncs.load(Relaxed),
+            s.partial_syncs.load(Relaxed)
+        ));
+        out
+    }
+}
+
+/// Removes a replica from the registry when its feeder ends.
+struct Registered<'a>(&'a Replication, u64);
+
+impl Drop for Registered<'_> {
+    fn drop(&mut self) {
+        self.0.replicas.lock().remove(&self.1);
+        self.0.stats.replicas.fetch_sub(1, Relaxed);
+        self.0.acked.send_replace(());
+    }
+}
+
+async fn send(sock: &mut (impl AsyncWriteExt + Unpin), d: Duration, buf: &[u8]) -> io::Result<()> {
+    timeout(d, sock.write_all(buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "peer does not read"))?
+}
+
+/// Leader side: serves the connection that sent `PSYNC` until it closes,
+/// falls out of the backlog, or the server stops. `rbuf` is whatever the
+/// connection had read after the `PSYNC`.
+pub async fn serve_replica(
+    mut sock: TcpStream,
+    mut rbuf: BytesMut,
+    sh: &Shared,
+    args: &[Bytes],
+    mut stop: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let (repl, j) = (&sh.repl, &sh.journal);
+    let d = repl.cfg.timeout;
+    j.enable_backlog(repl.cfg.backlog);
+    let offset = args
+        .get(2)
+        .and_then(|o| std::str::from_utf8(o).ok()?.parse::<u64>().ok());
+    let known = args.get(1).is_some_and(|id| id[..] == *repl.id.as_bytes());
+    let mut out = BytesMut::new();
+    let mut from = match offset {
+        Some(o) if known && j.backlog_has(o) => {
+            repl.stats.partial_syncs.fetch_add(1, Relaxed);
+            resp::simple(&mut out, "CONTINUE");
+            o
+        }
+        _ => {
+            repl.stats.full_syncs.fetch_add(1, Relaxed);
+            // Noted before the first shard is copied: see the module docs.
+            let from = j.offset();
+            resp::simple(&mut out, &format!("FULLRESYNC {} {from}", repl.id));
+            resp::encode_command(&mut out, &["FLUSHALL"]);
+            for i in 0..sh.store.shard_count() {
+                for (k, v, exp) in sh.store.dump_shard(i) {
+                    match exp {
+                        None => resp::encode_command(&mut out, &[&b"SET"[..], &k, &v]),
+                        Some(ms) => {
+                            let mut b = itoa::Buffer::new();
+                            let ms = b.format(ms).as_bytes();
+                            resp::encode_command(&mut out, &[&b"SET"[..], &k, &v, b"PXAT", ms]);
+                        }
+                    }
+                }
+                if out.len() >= 64 << 10 {
+                    send(&mut sock, d, &out).await?;
+                    out.clear();
+                }
+            }
+            resp::encode_command(&mut out, &["SYNCEND"]);
+            from
+        }
+    };
+    send(&mut sock, d, &out).await?;
+
+    let id = repl.next_replica.fetch_add(1, Relaxed);
+    let addr = sock.peer_addr()?;
+    repl.replicas.lock().insert(id, Replica { addr, ack: 0 });
+    repl.stats.replicas.fetch_add(1, Relaxed);
+    let _registered = Registered(repl, id);
+    info!(%addr, from, "replica online");
+
+    let limits = Limits::default();
+    let mut tick = j.subscribe();
+    let (mut rd, mut wr) = sock.split();
+    loop {
+        // Marked seen first, so a kick during the drain wakes the select.
+        tick.borrow_and_update();
+        loop {
+            match j.read_backlog(from, 256 << 10) {
+                Ok(b) if b.is_empty() => break,
+                Ok(b) => {
+                    send(&mut wr, d, &b).await?;
+                    from += b.len() as u64;
+                }
+                Err(Lagged) => {
+                    warn!(%addr, "replica fell out of the backlog, dropping it");
+                    return Ok(());
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = stop.changed() => return Ok(()),
+            n = rd.read_buf(&mut rbuf) => {
+                if n? == 0 {
+                    return Ok(());
+                }
+                let mut ack = None;
+                while let Some(a) = resp::parse_command(&mut rbuf, &limits).map_err(io::Error::other)? {
+                    if a.len() == 3 && a[0].eq_ignore_ascii_case(b"REPLCONF") {
+                        ack = std::str::from_utf8(&a[2]).ok().and_then(|n| n.parse().ok()).or(ack);
+                    }
+                }
+                if let Some(ack) = ack {
+                    if let Some(r) = repl.replicas.lock().get_mut(&id) {
+                        r.ack = ack;
+                    }
+                    repl.acked.send_replace(());
+                }
+            }
+            _ = tick.changed() => {}
+            _ = sleep(Duration::from_secs(1)) => send(&mut wr, d, b"*1\r\n$4\r\nPING\r\n").await?,
+        }
+    }
+}
+
+/// Follower side: follows whatever leader the role names, reconnecting until
+/// the role changes or the server stops.
+pub async fn follower(sh: Arc<Shared>, limits: Limits, mut stop: watch::Receiver<bool>) {
+    let repl = &sh.repl;
+    let mut changed = repl.role_changed.subscribe();
+    loop {
+        changed.borrow_and_update();
+        let (epoch, leader) = {
+            let role = repl.role.lock();
+            (role.epoch, role.leader.clone())
+        };
+        let follow = async {
+            let Some((host, port)) = leader else {
+                return std::future::pending().await;
+            };
+            // What this follower has of the current leader process.
+            let mut have: Option<(String, u64)> = None;
+            loop {
+                let r = sync(&sh, &limits, epoch, &host, port, &mut have).await;
+                if repl.stats.link_up.swap(0, Relaxed) == 1 {
+                    repl.stats.link_drops.fetch_add(1, Relaxed);
+                }
+                match r {
+                    // The role changed under us; the outer loop picks it up.
+                    Ok(()) => return std::future::pending().await,
+                    Err(e) => {
+                        if e.kind() == io::ErrorKind::InvalidData {
+                            have = None;
+                        }
+                        warn!(leader = %format!("{host}:{port}"), error = %e, "replication link down");
+                    }
+                }
+                sleep(Duration::from_millis(500)).await;
+            }
+        };
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = changed.changed() => {}
+            _ = follow => {}
+        }
+    }
+}
+
+/// Clears the loading flag however a full resync ends.
+struct Loading<'a>(&'a AtomicBool);
+
+impl Drop for Loading<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Relaxed);
+    }
+}
+
+fn bad(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+/// One connection to the leader. `Ok` means the role changed; any error means
+/// reconnect, and `InvalidData` additionally that `have` cannot be trusted.
+async fn sync(
+    sh: &Shared,
+    limits: &Limits,
+    epoch: u64,
+    host: &str,
+    port: u16,
+    have: &mut Option<(String, u64)>,
+) -> io::Result<()> {
+    let repl = &sh.repl;
+    let d = repl.cfg.timeout;
+    let silent = || io::Error::new(io::ErrorKind::TimedOut, "leader is silent");
+    let mut sock = timeout(d, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| silent())??;
+    let _ = sock.set_nodelay(true);
+    let mut out = BytesMut::new();
+    match have {
+        Some((id, off)) => resp::encode_command(&mut out, &["PSYNC", id, &off.to_string()]),
+        None => resp::encode_command(&mut out, &["PSYNC", "?", "-1"]),
+    }
+    send(&mut sock, d, &out).await?;
+
+    let mut rbuf = BytesMut::with_capacity(64 << 10);
+    let reply = loop {
+        if let Some(r) = resp::parse_reply(&mut rbuf).map_err(|e| bad(e.to_string()))? {
+            break r;
+        }
+        if timeout(d, sock.read_buf(&mut rbuf))
+            .await
+            .map_err(|_| silent())??
+            == 0
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    };
+    let resp::Reply::Simple(line) = reply else {
+        return Err(io::Error::other(format!("leader refused PSYNC: {reply:?}")));
+    };
+    let mut commit = sh.persist.as_ref().map(|p| p.commit());
+    let words: Vec<&str> = line.split(' ').collect();
+    match words[..] {
+        ["CONTINUE"] if have.is_some() => {}
+        ["FULLRESYNC", id, off] => {
+            let off: u64 = off.parse().map_err(|_| bad("bad FULLRESYNC offset"))?;
+            *have = None;
+            repl.loading.store(true, Relaxed);
+            let _loading = Loading(&repl.loading);
+            if !repl.apply(epoch, &sh.store, [Effect::Flush]) {
+                return Ok(());
+            }
+            let mut loaded = 0u64;
+            'load: loop {
+                let mut batch = Vec::new();
+                let mut end = false;
+                while let Some(a) =
+                    resp::parse_command(&mut rbuf, limits).map_err(|e| bad(e.to_string()))?
+                {
+                    if &a[0][..] == b"SYNCEND" {
+                        end = true;
+                        break;
+                    }
+                    batch.push(Effect::parse(&a).ok_or_else(|| bad("not a journal record"))?);
+                }
+                loaded += batch.len() as u64;
+                if !repl.apply(epoch, &sh.store, batch) {
+                    return Ok(());
+                }
+                if journal::take_mark().is_some() {
+                    sh.journal.kick();
+                }
+                if end {
+                    break 'load;
+                }
+                if timeout(d, sock.read_buf(&mut rbuf))
+                    .await
+                    .map_err(|_| silent())??
+                    == 0
+                {
+                    return Err(io::ErrorKind::UnexpectedEof.into());
+                }
+            }
+            info!(records = loaded, offset = off, "full resync loaded");
+            *have = Some((id.to_string(), off));
+        }
+        _ => return Err(bad(format!("unexpected PSYNC reply: {line}"))),
+    }
+    let (_, offset) = have.as_mut().expect("set above");
+    repl.stats.link_up.store(1, Relaxed);
+
+    loop {
+        let mut batch = Vec::new();
+        let mut bytes = 0;
+        loop {
+            let before = rbuf.len();
+            let Some(a) = resp::parse_command(&mut rbuf, limits).map_err(|e| bad(e.to_string()))?
+            else {
+                break;
+            };
+            // Keepalive; not part of the journal.
+            if a.len() == 1 && &a[0][..] == b"PING" {
+                continue;
+            }
+            batch.push(Effect::parse(&a).ok_or_else(|| bad("not a journal record"))?);
+            bytes += (before - rbuf.len()) as u64;
+        }
+        if !repl.apply(epoch, &sh.store, batch) {
+            return Ok(());
+        }
+        *offset += bytes;
+        repl.stats.leader_offset.store(*offset, Relaxed);
+        // Acknowledge only what this node would itself survive losing.
+        if let Some(mark) = journal::take_mark() {
+            sh.journal.kick();
+            if let Some(c) = &mut commit {
+                c.wait(mark).await;
+            }
+        }
+        out.clear();
+        resp::encode_command(&mut out, &["REPLCONF", "ACK", &offset.to_string()]);
+        send(&mut sock, d, &out).await?;
+        if timeout(d, sock.read_buf(&mut rbuf))
+            .await
+            .map_err(|_| silent())??
+            == 0
+        {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+    }
+}
