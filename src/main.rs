@@ -29,7 +29,7 @@ struct Args {
     /// Eviction policy used when the per-shard memory budget is reached.
     #[arg(long = "maxmemory-policy", value_enum, default_value_t = Eviction::NoEviction)]
     maxmemory_policy: Eviction,
-    /// Runtime worker threads; default one per core.
+    /// Runtime worker threads; default one per core (minimum 2).
     #[arg(long)]
     threads: Option<usize>,
     #[arg(long, default_value_t = 10_000)]
@@ -84,6 +84,12 @@ struct Args {
     /// Enable Redis Cluster slot routing and persistent node metadata.
     #[arg(long)]
     cluster_enabled: bool,
+    /// Maximum time before a running Lua script may be killed.
+    #[arg(long, default_value_t = 5000)]
+    lua_time_limit: u64,
+    /// Memory budget for each worker's Lua VM.
+    #[arg(long, default_value = "64mb", value_parser = parse_maxmemory)]
+    lua_maxmemory: usize,
     /// Seconds without a byte from the leader before a replica reconnects.
     #[arg(long, default_value_t = 5)]
     repl_timeout: u64,
@@ -111,9 +117,11 @@ fn main() -> std::io::Result<()> {
         .init();
     let a = Args::parse();
     let mut rt = tokio::runtime::Builder::new_multi_thread();
-    if let Some(n) = a.threads {
-        rt.worker_threads(n);
-    }
+    let threads = a
+        .threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+        .max(2);
+    rt.worker_threads(threads);
     rt.enable_all().build()?.block_on(async move {
         let mut cfg = Config {
             addr: a.bind,
@@ -126,6 +134,8 @@ fn main() -> std::io::Result<()> {
             },
             idle_timeout: (a.idle_timeout > 0).then(|| Duration::from_secs(a.idle_timeout)),
             shutdown_grace: Duration::from_secs(a.shutdown_grace),
+            lua_time_limit: Duration::from_millis(a.lua_time_limit),
+            lua_maxmemory: a.lua_maxmemory.max(1),
             ..Config::default()
         };
         if let Some(dir) = a.dir {

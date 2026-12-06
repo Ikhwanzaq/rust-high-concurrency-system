@@ -1,11 +1,14 @@
 //! Command dispatch: one function from parsed arguments to a reply.
 
+use std::cell::Cell;
 use std::future::Future;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{oneshot, Semaphore};
 use tokio::time::timeout;
 
 use crate::cluster::{ClusterState, ClusterViewCache};
@@ -34,6 +37,8 @@ pub struct Ctx<'a> {
     pub repl: &'a Replication,
     pub journal: &'a Journal,
     pub cluster: Option<&'a ClusterState>,
+    pub lua_time_limit: Duration,
+    pub lua_maxmemory: usize,
 }
 
 /// Per-batch counters, published to [`Metrics`] by the connection.
@@ -58,6 +63,35 @@ pub struct ConnectionState<'a> {
     asking: bool,
     read_only: bool,
     cluster_view: ClusterViewCache,
+}
+
+thread_local! {
+    static LUA_SCRIPT_OFFLOADED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct LuaScriptOffloadGuard(bool);
+
+impl LuaScriptOffloadGuard {
+    fn enter() -> LuaScriptOffloadGuard {
+        LuaScriptOffloadGuard(LUA_SCRIPT_OFFLOADED.with(|offloaded| offloaded.replace(true)))
+    }
+}
+
+impl Drop for LuaScriptOffloadGuard {
+    fn drop(&mut self) {
+        LUA_SCRIPT_OFFLOADED.with(|offloaded| offloaded.set(self.0));
+    }
+}
+
+static LUA_SCRIPT_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+
+fn lua_script_permits() -> Arc<Semaphore> {
+    let count = std::thread::available_parallelism()
+        .map_or(2, |threads| threads.get())
+        .max(2);
+    LUA_SCRIPT_PERMITS
+        .get_or_init(|| Arc::new(Semaphore::new(count)))
+        .clone()
 }
 
 impl<'a> ConnectionState<'a> {
@@ -295,6 +329,8 @@ pub fn execute(
                 Ok(())
             }
             b"ACL" => acl_command(args, state, out),
+            b"SCRIPT" => script_command(args, out),
+            b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" => eval_command(args, cx, state, out),
             _ => match name {
                 b"SET" | b"DEL" | b"UNLINK" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY"
                 | b"MSET" | b"HSET" | b"HSETNX" | b"HDEL" | b"HINCRBY" | b"HINCRBYFLOAT"
@@ -341,6 +377,70 @@ pub fn execute(
         Outcome::Close
     } else {
         Outcome::Continue
+    }
+}
+
+pub async fn execute_script_offloaded(
+    args: Vec<Bytes>,
+    shared: Arc<crate::server::Shared>,
+    lua_time_limit: Duration,
+    lua_maxmemory: usize,
+    out: &mut BytesMut,
+    tally: &mut Tally,
+    state: &mut ConnectionState<'_>,
+) -> Outcome {
+    let permit = lua_script_permits()
+        .acquire_owned()
+        .await
+        .expect("Lua script semaphore remains open");
+    let acl_connection = state.acl_connection.clone();
+    let asking = std::mem::replace(&mut state.asking, false);
+    let read_only = state.read_only;
+    let (tx, rx) = oneshot::channel();
+    let _task = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _offload_guard = LuaScriptOffloadGuard::enter();
+        let mut worker_state = ConnectionState::new(&shared.store, &shared.acl);
+        worker_state.acl_connection = acl_connection;
+        worker_state.asking = asking;
+        worker_state.read_only = read_only;
+        let cx = Ctx {
+            store: &shared.store,
+            metrics: &shared.metrics,
+            now: Instant::now(),
+            persist: shared.persist.as_ref(),
+            repl: &shared.repl,
+            journal: &shared.journal,
+            cluster: shared.cluster.as_deref(),
+            lua_time_limit,
+            lua_maxmemory,
+        };
+        let mut worker_out = BytesMut::new();
+        let mut worker_tally = Tally::default();
+        let outcome = execute(
+            &args,
+            &cx,
+            &mut worker_out,
+            &mut worker_tally,
+            &mut worker_state,
+        );
+        let acl_connection = std::mem::take(&mut worker_state.acl_connection);
+        let _ = tx.send((outcome, worker_out, worker_tally, acl_connection));
+    });
+    match rx.await {
+        Ok((outcome, reply, worker_tally, acl_connection)) => {
+            state.acl_connection = acl_connection;
+            out.extend_from_slice(&reply);
+            tally.commands += worker_tally.commands;
+            tally.errors += worker_tally.errors;
+            outcome
+        }
+        Err(_) => {
+            tally.commands += 1;
+            tally.errors += 1;
+            resp::error(out, "ERR Lua script worker failed");
+            Outcome::Continue
+        }
     }
 }
 
@@ -725,7 +825,9 @@ fn cluster_route_keys(
 fn is_readonly_command(command: &[u8]) -> bool {
     matches!(
         command,
-        b"GET"
+        b"EVAL_RO"
+            | b"EVALSHA_RO"
+            | b"GET"
             | b"MGET"
             | b"EXISTS"
             | b"TTL"
@@ -2470,6 +2572,18 @@ fn validate_zset_command(name: &[u8], args: &[Bytes]) -> R {
 
 fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
     match name {
+        b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" => {
+            let count = a
+                .get(2)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if a.len() >= 3 + count {
+                (a[3..3 + count].to_vec(), false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
         b"MSET" => (a[1..].iter().step_by(2).cloned().collect(), false),
         b"XREAD" | b"XREADGROUP" => {
             let Some(streams) = a
@@ -2530,6 +2644,131 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
         b"DBSIZE" | b"INFO" | b"DEBUG" | b"FLUSHALL" | b"FLUSHDB" => (Vec::new(), true),
         _ => (Vec::new(), false),
     }
+}
+
+pub(crate) fn script_wait_plan<'a>(
+    args: &'a [Bytes],
+    state: &ConnectionState<'_>,
+) -> crate::store::ScriptWaitPlan<'a> {
+    let Some(command) = args.first() else {
+        return crate::store::ScriptWaitPlan::None;
+    };
+    if command.eq_ignore_ascii_case(b"EXEC") {
+        let Some(multi) = state.multi.as_ref() else {
+            return crate::store::ScriptWaitPlan::None;
+        };
+        let mut keys = state
+            .watches
+            .iter()
+            .map(|token| token.key().clone())
+            .collect::<Vec<_>>();
+        let mut global = false;
+        for command in &multi.commands {
+            match command_wait_plan(command) {
+                crate::store::ScriptWaitPlan::None => {}
+                crate::store::ScriptWaitPlan::Key(key) => keys.push(key.clone()),
+                crate::store::ScriptWaitPlan::Keys(mut command_keys) => {
+                    keys.append(&mut command_keys)
+                }
+                crate::store::ScriptWaitPlan::Global => global = true,
+            }
+        }
+        return if global {
+            crate::store::ScriptWaitPlan::Global
+        } else if keys.is_empty() {
+            crate::store::ScriptWaitPlan::None
+        } else {
+            crate::store::ScriptWaitPlan::Keys(keys)
+        };
+    }
+    if state.in_multi() {
+        return crate::store::ScriptWaitPlan::None;
+    }
+    command_wait_plan(args)
+}
+
+fn command_wait_plan(args: &[Bytes]) -> crate::store::ScriptWaitPlan<'_> {
+    let Some(command) = args.first() else {
+        return crate::store::ScriptWaitPlan::None;
+    };
+    match command.first().map(|first| first.to_ascii_uppercase()) {
+        Some(b'G') if args.len() == 2 && command.eq_ignore_ascii_case(b"GET") => {
+            return args.get(1).map_or(
+                crate::store::ScriptWaitPlan::None,
+                crate::store::ScriptWaitPlan::Key,
+            );
+        }
+        Some(b'S') if args.len() >= 3 && command.eq_ignore_ascii_case(b"SET") => {
+            return args.get(1).map_or(
+                crate::store::ScriptWaitPlan::None,
+                crate::store::ScriptWaitPlan::Key,
+            );
+        }
+        _ => {}
+    }
+    if command.eq_ignore_ascii_case(b"EVAL")
+        || command.eq_ignore_ascii_case(b"EVALSHA")
+        || command.eq_ignore_ascii_case(b"EVAL_RO")
+        || command.eq_ignore_ascii_case(b"EVALSHA_RO")
+    {
+        let Some(count) = args
+            .get(2)
+            .and_then(|value| std::str::from_utf8(value).ok())
+            .and_then(|value| value.parse::<usize>().ok())
+        else {
+            return crate::store::ScriptWaitPlan::None;
+        };
+        let Some(end) = 3usize.checked_add(count) else {
+            return crate::store::ScriptWaitPlan::None;
+        };
+        if args.len() < end {
+            return crate::store::ScriptWaitPlan::None;
+        }
+        return match count {
+            0 => crate::store::ScriptWaitPlan::None,
+            1 => crate::store::ScriptWaitPlan::Key(&args[3]),
+            _ => crate::store::ScriptWaitPlan::Keys(args[3..end].to_vec()),
+        };
+    }
+    if command.eq_ignore_ascii_case(b"CLUSTER")
+        && args.get(1).is_some_and(|subcommand| {
+            subcommand.eq_ignore_ascii_case(b"COUNTKEYSINSLOT")
+                || subcommand.eq_ignore_ascii_case(b"GETKEYSINSLOT")
+        })
+    {
+        return crate::store::ScriptWaitPlan::Global;
+    }
+    let name = command.to_ascii_uppercase();
+    let (keys, global) = command_keys(&name, args);
+    if global {
+        crate::store::ScriptWaitPlan::Global
+    } else if keys.is_empty() {
+        crate::store::ScriptWaitPlan::None
+    } else {
+        crate::store::ScriptWaitPlan::Keys(keys)
+    }
+}
+
+pub(crate) fn authorize_before_script_wait(
+    args: &[Bytes],
+    state: &mut ConnectionState<'_>,
+    context: &'static str,
+) -> Result<(), String> {
+    authorize_acl(args, state, context)?;
+    if args
+        .first()
+        .is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC"))
+    {
+        let queued = state
+            .multi
+            .as_ref()
+            .map(|multi| multi.commands.clone())
+            .unwrap_or_default();
+        for command in queued {
+            authorize_acl(&command, state, "multi")?;
+        }
+    }
+    Ok(())
 }
 
 fn exec_transaction(
@@ -4765,6 +5004,161 @@ fn execute_txn_command(
     Ok(())
 }
 
+fn script_command(args: &[Bytes], out: &mut BytesMut) -> R {
+    let subcommand = args.get(1).map(|value| value.to_ascii_uppercase());
+    match subcommand.as_deref() {
+        Some(b"LOAD") => {
+            arity(args, args.len() == 3)?;
+            let sha = crate::scripting::load(&args[2])?;
+            resp::bulk(out, sha.as_bytes());
+        }
+        Some(b"EXISTS") => {
+            let exists = crate::scripting::exists(&args[2..]);
+            resp::array_len(out, exists.len());
+            for exists in exists {
+                resp::int(out, i64::from(exists));
+            }
+        }
+        Some(b"FLUSH") => {
+            arity(
+                args,
+                args.len() == 2
+                    || (args.len() == 3
+                        && (args[2].eq_ignore_ascii_case(b"ASYNC")
+                            || args[2].eq_ignore_ascii_case(b"SYNC"))),
+            )?;
+            crate::scripting::flush();
+            resp::simple(out, "OK");
+        }
+        Some(b"KILL") => {
+            arity(args, args.len() == 2)?;
+            crate::scripting::kill()?;
+            resp::simple(out, "OK");
+        }
+        _ => return Err("ERR Unknown subcommand or wrong number of arguments for SCRIPT".into()),
+    }
+    Ok(())
+}
+
+fn eval_command(
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    state: &mut ConnectionState<'_>,
+    out: &mut BytesMut,
+) -> R {
+    arity(args, args.len() >= 3)?;
+    let key_count = usize::try_from(int_arg(&args[2])?)
+        .map_err(|_| "ERR Number of keys can't be greater than number of args")?;
+    if args.len() < 3 + key_count {
+        return Err("ERR Number of keys can't be greater than number of args".into());
+    }
+    let keys = &args[3..3 + key_count];
+    let argv = &args[3 + key_count..];
+    let read_only =
+        args[0].eq_ignore_ascii_case(b"EVAL_RO") || args[0].eq_ignore_ascii_case(b"EVALSHA_RO");
+    let source = (!args[0].eq_ignore_ascii_case(b"EVAL")
+        && !args[0].eq_ignore_ascii_case(b"EVAL_RO"))
+    .then_some(args[1].as_ref());
+    let body = source.is_none().then_some(args[1].as_ref());
+    let mut txn = cx.store.txn(keys, false);
+    let mut run_script = || {
+        crate::scripting::eval(
+            crate::scripting::EvalOptions {
+                source: body,
+                sha: source,
+                keys,
+                args: argv,
+                read_only,
+                time_limit: cx.lua_time_limit,
+                memory_limit: cx.lua_maxmemory,
+            },
+            |call_args, _, control| {
+                if call_args.is_empty() {
+                    return Err("ERR wrong number of arguments for redis.call".into());
+                }
+                let mut call_args = call_args.to_vec();
+                call_args[0] =
+                    Bytes::from(String::from_utf8_lossy(&call_args[0]).to_ascii_uppercase());
+                let name = call_args[0].as_ref();
+                if matches!(
+                    name,
+                    b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" | b"SCRIPT"
+                ) {
+                    return Err("ERR command is not supported in scripts".into());
+                }
+                authorize_acl(&call_args, state, "user_script")?;
+                validate_queued(name, &call_args, cx).map_err(|error| {
+                    if error.starts_with("ERR wrong number of arguments for '") {
+                        "ERR Wrong number of args calling Redis command from script".to_owned()
+                    } else {
+                        error
+                    }
+                })?;
+                let (command_keys, global) = command_keys(name, &call_args);
+                if global {
+                    return Err("ERR command is not supported in scripts".into());
+                }
+                for key in &command_keys {
+                    if cx.cluster.is_some() {
+                        if !keys.iter().any(|declared| declared == key) {
+                            return Err("ERR Script attempted to access a non local key".into());
+                        }
+                    } else {
+                        let shard = cx.store.shard_of(key);
+                        if !keys
+                            .iter()
+                            .any(|declared| cx.store.shard_of(declared) == shard)
+                        {
+                            return Err(
+                                "ERR Script attempted to access key not declared in KEYS".into()
+                            );
+                        }
+                    }
+                }
+                if read_only && !is_readonly_command(name) {
+                    return Err("ERR Write commands are not allowed from read-only scripts.".into());
+                }
+                if !is_readonly_command(name) {
+                    control.mark_write()?;
+                }
+                let mut output = BytesMut::new();
+                execute_txn_command(name, &call_args, cx, &mut txn, &mut output)?;
+                crate::scripting::parse_reply(output)
+            },
+            |owner| cx.store.mark_script_shards(keys, owner),
+        )
+    };
+    let offloaded = LUA_SCRIPT_OFFLOADED.with(Cell::get);
+    let multi_thread = tokio::runtime::Handle::try_current()
+        .is_ok_and(|handle| handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let reply = if offloaded {
+        run_script()?
+    } else if multi_thread {
+        tokio::task::block_in_place(run_script)?
+    } else {
+        run_script()?
+    };
+    append_reply(out, reply);
+    Ok(())
+}
+
+fn append_reply(out: &mut BytesMut, reply: resp::Reply) {
+    match reply {
+        resp::Reply::Simple(value) => resp::simple(out, &value),
+        resp::Reply::Error(value) => resp::error(out, &value),
+        resp::Reply::Int(value) => resp::int(out, value),
+        resp::Reply::Bulk(Some(value)) => resp::bulk(out, &value),
+        resp::Reply::Bulk(None) => resp::null(out),
+        resp::Reply::Array(Some(values)) => {
+            resp::array_len(out, values.len());
+            for value in values {
+                append_reply(out, value);
+            }
+        }
+        resp::Reply::Array(None) => resp::null_array(out),
+    }
+}
+
 fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
     let st = cx.store;
     let now = cx.now;
@@ -5303,6 +5697,8 @@ mod tests {
             repl: &repl,
             journal: &Journal::new(),
             cluster: None,
+            lua_time_limit: Duration::from_millis(5000),
+            lua_maxmemory: 64 << 20,
         };
         let mut out = BytesMut::new();
         let mut t = Tally::default();
@@ -5487,6 +5883,8 @@ mod tests {
             repl: &repl,
             journal: &journal,
             cluster: None,
+            lua_time_limit: Duration::from_millis(5000),
+            lua_maxmemory: 64 << 20,
         };
         let acl = crate::acl::Acl::new(Default::default()).unwrap();
         let mut state = ConnectionState::new(&store, &acl);
@@ -5678,6 +6076,8 @@ mod tests {
             repl: &repl,
             journal: &Journal::new(),
             cluster: None,
+            lua_time_limit: Duration::from_millis(5000),
+            lua_maxmemory: 64 << 20,
         };
         let acl = crate::acl::Acl::new(Default::default()).unwrap();
         let mut state = ConnectionState::new(&st, &acl);

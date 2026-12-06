@@ -35,7 +35,8 @@ use tracing::{debug, info, warn};
 use crate::acl::{Acl, AclConfig};
 use crate::cluster::ClusterState;
 use crate::cmd::{
-    execute, execute_blocking, is_blocking_command, ConnectionState, Ctx, Outcome, Tally,
+    execute, execute_blocking, execute_script_offloaded, is_blocking_command, ConnectionState, Ctx,
+    Outcome, Tally,
 };
 use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
@@ -69,6 +70,8 @@ pub struct Config {
     pub repl: ReplConfig,
     pub cluster_enabled: bool,
     pub acl: AclConfig,
+    pub lua_time_limit: Duration,
+    pub lua_maxmemory: usize,
 }
 
 impl Default for Config {
@@ -93,6 +96,8 @@ impl Default for Config {
             repl: ReplConfig::default(),
             cluster_enabled: false,
             acl: AclConfig::default(),
+            lua_time_limit: Duration::from_millis(5000),
+            lua_maxmemory: 64 << 20,
         }
     }
 }
@@ -314,12 +319,16 @@ impl Drop for Gauge<'_> {
     }
 }
 
+const SCRIPT_BUSY_RESPONSE: &str =
+    "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
+
 async fn connection(
     mut sock: TcpStream,
     sh: Arc<Shared>,
     cfg: &Config,
     mut stop: watch::Receiver<bool>,
 ) {
+    let shared = sh.clone();
     let sh = &*sh;
     let _ = sock.set_nodelay(true);
     let m = &sh.metrics;
@@ -346,6 +355,8 @@ async fn connection(
             repl: &sh.repl,
             journal: &sh.journal,
             cluster: sh.cluster.as_deref(),
+            lua_time_limit: cfg.lua_time_limit,
+            lua_maxmemory: cfg.lua_maxmemory,
         };
         // `WAIT` and `PSYNC` end the batch: both need the connection itself.
         let mut wait = None;
@@ -386,6 +397,29 @@ async fn connection(
                     break;
                 }
                 Ok(Some(args)) if is_blocking_command(&args) && !client.in_multi() => {
+                    let plan = crate::cmd::script_wait_plan(&args, &client);
+                    if sh.store.script_plan_is_busy(&plan) {
+                        match sh
+                            .store
+                            .wait_for_script_plan(plan, || {
+                                crate::cmd::authorize_before_script_wait(
+                                    &args,
+                                    &mut client,
+                                    "toplevel",
+                                )
+                            })
+                            .await
+                        {
+                            Err(crate::store::ScriptWaitError::Busy) => {
+                                tally.commands += 1;
+                                tally.errors += 1;
+                                resp::error(&mut wbuf, SCRIPT_BUSY_RESPONSE);
+                                more = true;
+                                break;
+                            }
+                            Err(crate::store::ScriptWaitError::PreflightFailed) | Ok(()) => {}
+                        }
+                    }
                     loop {
                         let event = if args[0].eq_ignore_ascii_case(b"MIGRATE") {
                             tokio::select! {
@@ -424,7 +458,48 @@ async fn connection(
                     break;
                 }
                 Ok(Some(args)) => {
-                    if execute(&args, &cx, &mut wbuf, &mut tally, &mut client) == Outcome::Close {
+                    let plan = crate::cmd::script_wait_plan(&args, &client);
+                    if sh.store.script_plan_is_busy(&plan) {
+                        let context = if client.in_multi() {
+                            "multi"
+                        } else {
+                            "toplevel"
+                        };
+                        match sh
+                            .store
+                            .wait_for_script_plan(plan, || {
+                                crate::cmd::authorize_before_script_wait(
+                                    &args,
+                                    &mut client,
+                                    context,
+                                )
+                            })
+                            .await
+                        {
+                            Err(crate::store::ScriptWaitError::Busy) => {
+                                tally.commands += 1;
+                                tally.errors += 1;
+                                resp::error(&mut wbuf, SCRIPT_BUSY_RESPONSE);
+                                continue;
+                            }
+                            Err(crate::store::ScriptWaitError::PreflightFailed) | Ok(()) => {}
+                        }
+                    }
+                    let outcome = if !client.in_multi() && is_eval_command(&args) {
+                        execute_script_offloaded(
+                            args,
+                            shared.clone(),
+                            cfg.lua_time_limit,
+                            cfg.lua_maxmemory,
+                            &mut wbuf,
+                            &mut tally,
+                            &mut client,
+                        )
+                        .await
+                    } else {
+                        execute(&args, &cx, &mut wbuf, &mut tally, &mut client)
+                    };
+                    if outcome == Outcome::Close {
                         close = true;
                         break;
                     }
@@ -512,6 +587,18 @@ async fn connection(
         }
     }
     lingering_close(sock).await;
+}
+
+fn is_eval_command(args: &[Bytes]) -> bool {
+    args.first().is_some_and(|command| {
+        command.first().is_some_and(|first| {
+            first.eq_ignore_ascii_case(&b'E')
+                && (command.eq_ignore_ascii_case(b"EVAL")
+                    || command.eq_ignore_ascii_case(b"EVALSHA")
+                    || command.eq_ignore_ascii_case(b"EVAL_RO")
+                    || command.eq_ignore_ascii_case(b"EVALSHA_RO"))
+        })
+    })
 }
 
 /// `WAIT numreplicas timeout-ms`; a timeout of 0 waits without limit.

@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod persist;
 pub mod replication;
 pub mod resp;
+pub mod scripting;
 pub mod server;
 pub mod store;
 pub mod stream;

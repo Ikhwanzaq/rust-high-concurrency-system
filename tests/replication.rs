@@ -212,6 +212,52 @@ fn followers_converge_under_load_with_a_late_joiner_and_a_cut_link() {
 }
 
 #[test]
+fn scripts_replicate_effects_and_reject_writes_on_followers() {
+    let leader = node(&[]);
+    let replicaof = format!("127.0.0.1:{}", leader.port);
+    let follower = node(&["--replicaof", &replicaof]);
+    let (mut lc, mut fc) = (leader.client(), follower.client());
+    until("follower link", || link_up(&mut fc));
+
+    assert_eq!(
+        lc.cmd(&[
+            "EVAL",
+            "redis.call('set',KEYS[1],ARGV[1]); return redis.call('incr',KEYS[2])",
+            "2",
+            "lua:replica:value",
+            "lua:replica:count",
+            "value",
+        ]),
+        Reply::Int(1)
+    );
+    assert_eq!(lc.cmd(&["WAIT", "1", "5000"]), Reply::Int(1));
+    assert_eq!(fc.cmd(&["GET", "lua:replica:value"]), Reply::bulk("value"));
+    assert_eq!(fc.cmd(&["GET", "lua:replica:count"]), Reply::bulk("1"));
+    assert_eq!(
+        fc.cmd(&[
+            "EVAL_RO",
+            "return redis.call('get',KEYS[1])",
+            "1",
+            "lua:replica:value",
+        ]),
+        Reply::bulk("value")
+    );
+    assert!(matches!(
+        fc.cmd(&[
+            "EVAL",
+            "return redis.call('set',KEYS[1],'forbidden')",
+            "1",
+            "lua:replica:value",
+        ]),
+        Reply::Error(error) if error.contains("READONLY")
+    ));
+    assert_eq!(fc.cmd(&["GET", "lua:replica:value"]), Reply::bulk("value"));
+    assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    leader.stop();
+    follower.stop();
+}
+
+#[test]
 fn leader_evictions_replicate_without_follower_eviction() {
     let leader = node(&["--maxmemory", "64kb", "--maxmemory-policy", "allkeys-lru"]);
     let replicaof = format!("127.0.0.1:{}", leader.port);

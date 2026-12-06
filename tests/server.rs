@@ -377,6 +377,32 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
         clients[0].cmd(&["MGET", &key_a, &key_b]).await,
         Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
     );
+    let slot_b = key_slot(key_b.as_bytes());
+    assert_eq!(
+        clients[0]
+            .cmd(&["EVAL", "return 1", "2", &key_a, &key_b])
+            .await,
+        Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["EVAL", "return redis.call('get',KEYS[1])", "1", &key_b,])
+            .await,
+        Reply::Error(format!(
+            "MOVED {slot_b} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+    assert!(matches!(
+        clients[0]
+            .cmd(&[
+                "EVAL",
+                "return redis.call('get','cluster-undeclared')",
+                "0",
+            ])
+            .await,
+        Reply::Error(error) if error.contains("Script attempted to access a non local key")
+    ));
 
     let missing_slot = 7000u16;
     let missing_key = (0..100_000)
@@ -2117,7 +2143,7 @@ async fn list_command_edges_and_blocking_moves() {
     srv.stop().await;
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acl_revokes_blocked_clients_and_migrate_auth2_authenticates_target() {
     let source = start(cfg()).await;
     let mut target_config = cfg();

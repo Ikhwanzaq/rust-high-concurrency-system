@@ -1,0 +1,587 @@
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+use mlua::{
+    Error as LuaError, Function, HookTriggers, Lua, LuaOptions, StdLib, Table, Value, Variadic,
+    VmState,
+};
+use parking_lot::Mutex;
+use sha1::{Digest, Sha1};
+use tracing::debug;
+
+use crate::resp;
+
+const DEFAULT_MEMORY_LIMIT: usize = 64 << 20;
+const SCRIPT_KILLED: &str = "Script killed by user with SCRIPT KILL";
+const SCRIPT_UNKILLABLE: &str = "UNKILLABLE Sorry the script already executed write commands against the dataset. You can either wait for the script termination or kill the server in order to kill the script.";
+const SCRIPT_RUNNING: u8 = 0;
+const SCRIPT_KILL_REQUESTED: u8 = 1;
+const SCRIPT_WROTE: u8 = 2;
+
+#[derive(Default)]
+struct Scripts {
+    generation: u64,
+    sources: HashMap<String, Arc<str>>,
+}
+
+pub struct ScriptControl {
+    id: u64,
+    state: AtomicU8,
+    started: Instant,
+    time_limit: Duration,
+}
+
+impl ScriptControl {
+    pub fn check_kill(&self) -> Result<(), String> {
+        if self.state.load(Ordering::SeqCst) == SCRIPT_KILL_REQUESTED {
+            Err(SCRIPT_KILLED.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    pub fn mark_write(&self) -> Result<(), String> {
+        match self.state.compare_exchange(
+            SCRIPT_RUNNING,
+            SCRIPT_WROTE,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            Ok(_) | Err(SCRIPT_WROTE) => Ok(()),
+            Err(SCRIPT_KILL_REQUESTED) => Err(SCRIPT_KILLED.into()),
+            Err(_) => unreachable!(),
+        }
+    }
+}
+
+pub struct EvalOptions<'a> {
+    pub source: Option<&'a [u8]>,
+    pub sha: Option<&'a [u8]>,
+    pub keys: &'a [Bytes],
+    pub args: &'a [Bytes],
+    pub read_only: bool,
+    pub time_limit: Duration,
+    pub memory_limit: usize,
+}
+
+struct RunOptions<'a> {
+    keys: &'a [Bytes],
+    args: &'a [Bytes],
+    read_only: bool,
+    control: Arc<ScriptControl>,
+    sha: &'a str,
+}
+
+struct LuaVm {
+    lua: Lua,
+    generation: u64,
+    functions: HashMap<String, Function>,
+}
+
+thread_local! {
+    static VM: RefCell<Option<LuaVm>> = const { RefCell::new(None) };
+}
+
+static SCRIPTS: OnceLock<Mutex<Scripts>> = OnceLock::new();
+static ACTIVE: OnceLock<Mutex<BTreeMap<u64, Arc<ScriptControl>>>> = OnceLock::new();
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn scripts() -> &'static Mutex<Scripts> {
+    SCRIPTS.get_or_init(|| Mutex::new(Scripts::default()))
+}
+
+fn active() -> &'static Mutex<BTreeMap<u64, Arc<ScriptControl>>> {
+    ACTIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub fn script_sha(source: &[u8]) -> String {
+    format!("{:x}", Sha1::digest(source))
+}
+
+pub(crate) fn script_busy_in(id: u64) -> Option<Duration> {
+    active()
+        .lock()
+        .get(&id)
+        .map(|control| control.time_limit.saturating_sub(control.started.elapsed()))
+}
+
+pub fn load(source: &[u8]) -> Result<String, String> {
+    let source = std::str::from_utf8(source).map_err(|_| "ERR invalid script encoding")?;
+    let sha = script_sha(source.as_bytes());
+    VM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let vm = vm(&mut slot)?;
+        let function = vm
+            .lua
+            .load(source)
+            .set_name("user_script")
+            .into_function()
+            .map_err(lua_error)?;
+        vm.functions.insert(sha.clone(), function);
+        let mut cache = scripts().lock();
+        cache.sources.insert(sha.clone(), Arc::from(source));
+        Ok(sha)
+    })
+}
+
+pub fn exists(shas: &[Bytes]) -> Vec<bool> {
+    let cache = scripts().lock();
+    shas.iter()
+        .map(|sha| {
+            std::str::from_utf8(sha)
+                .ok()
+                .is_some_and(|sha| cache.sources.contains_key(sha))
+        })
+        .collect()
+}
+
+pub fn flush() {
+    let mut cache = scripts().lock();
+    cache.sources.clear();
+    cache.generation = cache.generation.wrapping_add(1);
+}
+
+pub fn kill() -> Result<(), String> {
+    let active = active().lock();
+    let Some(script) = active.values().find(|script| {
+        script.started.elapsed() >= script.time_limit
+            && script.state.load(Ordering::SeqCst) != SCRIPT_WROTE
+    }) else {
+        if active.values().any(|script| {
+            script.started.elapsed() >= script.time_limit
+                && script.state.load(Ordering::SeqCst) == SCRIPT_WROTE
+        }) {
+            return Err(SCRIPT_UNKILLABLE.into());
+        }
+        return Err("NOTBUSY No scripts in execution right now.".into());
+    };
+    loop {
+        match script.state.load(Ordering::SeqCst) {
+            SCRIPT_RUNNING => {
+                if script
+                    .state
+                    .compare_exchange(
+                        SCRIPT_RUNNING,
+                        SCRIPT_KILL_REQUESTED,
+                        Ordering::SeqCst,
+                        Ordering::SeqCst,
+                    )
+                    .is_ok()
+                {
+                    return Ok(());
+                }
+            }
+            SCRIPT_KILL_REQUESTED => return Ok(()),
+            SCRIPT_WROTE => return Err(SCRIPT_UNKILLABLE.into()),
+            _ => unreachable!(),
+        }
+    }
+}
+
+pub fn eval<F, M, G>(
+    options: EvalOptions<'_>,
+    mut execute: F,
+    mark_shards: M,
+) -> Result<resp::Reply, String>
+where
+    F: FnMut(&[Bytes], bool, &ScriptControl) -> Result<resp::Reply, String>,
+    M: FnOnce(u64) -> G,
+{
+    let (sha, source) = if let Some(source) = options.source {
+        let source = std::str::from_utf8(source).map_err(|_| "ERR invalid script encoding")?;
+        let sha = script_sha(source.as_bytes());
+        let mut cache = scripts().lock();
+        cache.sources.insert(sha.clone(), Arc::from(source));
+        (sha, Arc::<str>::from(source))
+    } else {
+        let sha = std::str::from_utf8(options.sha.ok_or("ERR wrong number of arguments")?)
+            .map_err(|_| "NOSCRIPT No matching script. Please use EVAL.")?
+            .to_ascii_lowercase();
+        let source = scripts()
+            .lock()
+            .sources
+            .get(&sha)
+            .cloned()
+            .ok_or("NOSCRIPT No matching script. Please use EVAL.")?;
+        (sha, source)
+    };
+    if sha.is_empty() {
+        return Err("NOSCRIPT No matching script. Please use EVAL.".into());
+    }
+
+    let control = Arc::new(ScriptControl {
+        id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
+        state: AtomicU8::new(SCRIPT_RUNNING),
+        started: Instant::now(),
+        time_limit: options.time_limit,
+    });
+    active().lock().insert(control.id, control.clone());
+    let marker = mark_shards(control.id);
+    let result = VM.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        let vm = vm(&mut slot)?;
+        vm.lua
+            .set_memory_limit(options.memory_limit.max(1))
+            .map_err(lua_error)?;
+        let generation = scripts().lock().generation;
+        if vm.generation != generation {
+            vm.functions.clear();
+            vm.generation = generation;
+        }
+        let function = if let Some(function) = vm.functions.get(&sha) {
+            function.clone()
+        } else {
+            let function = vm
+                .lua
+                .load(source.as_ref())
+                .set_name("user_script")
+                .into_function()
+                .map_err(lua_error)?;
+            vm.functions.insert(sha.clone(), function.clone());
+            function
+        };
+        run(
+            &vm.lua,
+            function,
+            RunOptions {
+                keys: options.keys,
+                args: options.args,
+                read_only: options.read_only,
+                control: control.clone(),
+                sha: &sha,
+            },
+            &mut execute,
+        )
+    });
+    drop(marker);
+    active().lock().remove(&control.id);
+    result
+}
+
+fn vm(slot: &mut Option<LuaVm>) -> Result<&mut LuaVm, String> {
+    if slot.is_none() {
+        let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default()).map_err(lua_error)?;
+        lua.set_memory_limit(DEFAULT_MEMORY_LIMIT)
+            .map_err(lua_error)?;
+        let globals = lua.globals();
+        for name in [
+            "dofile",
+            "load",
+            "loadfile",
+            "loadstring",
+            "os",
+            "io",
+            "package",
+            "require",
+            "debug",
+            "rawset",
+            "setmetatable",
+            "getfenv",
+            "setfenv",
+            "coroutine",
+        ] {
+            globals.set(name, Value::Nil).map_err(lua_error)?;
+        }
+        *slot = Some(LuaVm {
+            lua,
+            generation: scripts().lock().generation,
+            functions: HashMap::new(),
+        });
+    }
+    Ok(slot.as_mut().expect("initialized Lua VM"))
+}
+
+fn run<F>(
+    lua: &Lua,
+    function: Function,
+    options: RunOptions<'_>,
+    execute: &mut F,
+) -> Result<resp::Reply, String>
+where
+    F: FnMut(&[Bytes], bool, &ScriptControl) -> Result<resp::Reply, String>,
+{
+    let RunOptions {
+        keys,
+        args,
+        read_only,
+        control,
+        sha,
+    } = options;
+    let globals = lua.globals();
+    let key_table = lua.create_table().map_err(lua_error)?;
+    for (index, key) in keys.iter().enumerate() {
+        key_table
+            .raw_set(
+                index + 1,
+                lua.create_string(key.as_ref()).map_err(lua_error)?,
+            )
+            .map_err(lua_error)?;
+    }
+    let arg_table = lua.create_table().map_err(lua_error)?;
+    for (index, arg) in args.iter().enumerate() {
+        arg_table
+            .raw_set(
+                index + 1,
+                lua.create_string(arg.as_ref()).map_err(lua_error)?,
+            )
+            .map_err(lua_error)?;
+    }
+    let redis = lua.create_table().map_err(lua_error)?;
+    install_redis(lua, &redis).map_err(lua_error)?;
+    let values = lua.create_table().map_err(lua_error)?;
+    values.raw_set("KEYS", key_table).map_err(lua_error)?;
+    values.raw_set("ARGV", arg_table).map_err(lua_error)?;
+    values.raw_set("redis", redis.clone()).map_err(lua_error)?;
+    let environment = lua.create_table().map_err(lua_error)?;
+    values
+        .raw_set("_G", environment.clone())
+        .map_err(lua_error)?;
+    let values_metatable = lua.create_table().map_err(lua_error)?;
+    values_metatable
+        .set("__index", globals)
+        .map_err(lua_error)?;
+    values.set_metatable(Some(values_metatable));
+    let environment_metatable = lua.create_table().map_err(lua_error)?;
+    let global_sha = sha.to_owned();
+    environment_metatable
+        .set("__index", values)
+        .map_err(lua_error)?;
+    environment_metatable
+        .set(
+            "__newindex",
+            lua.create_function(move |lua, (_table, _key, _value): (Table, Value, Value)| {
+                let line = lua
+                    .inspect_stack(1)
+                    .map(|frame| frame.curr_line())
+                    .filter(|line| *line > 0)
+                    .unwrap_or(1);
+                Err::<(), _>(LuaError::RuntimeError(format!(
+                    "ERR user_script:{line}: Attempt to modify a readonly table script: {global_sha}, on @user_script:{line}."
+                )))
+            })
+            .map_err(lua_error)?,
+        )
+        .map_err(lua_error)?;
+    environment_metatable
+        .set("__metatable", false)
+        .map_err(lua_error)?;
+    environment.set_metatable(Some(environment_metatable));
+    let _ = function.set_environment(environment).map_err(lua_error)?;
+    let hook_control = control.clone();
+    lua.set_hook(
+        HookTriggers {
+            every_nth_instruction: Some(1000),
+            ..HookTriggers::default()
+        },
+        move |_, _| {
+            hook_control.check_kill().map_err(LuaError::RuntimeError)?;
+            Ok(VmState::Continue)
+        },
+    );
+    let executor = RefCell::new(execute);
+    let result = lua.scope(|scope| {
+        let call_exec = &executor;
+        let call_control = control.clone();
+        let call_sha = sha.to_owned();
+        let call = scope.create_function_mut(move |lua, values: Variadic<Value>| {
+            let args = command_args(lua, values)?;
+            call_control.check_kill().map_err(LuaError::RuntimeError)?;
+            match (call_exec.borrow_mut())(&args, read_only, &call_control) {
+                Ok(reply) => reply_to_lua(lua, reply),
+                Err(error) => {
+                    let line = lua
+                        .inspect_stack(1)
+                        .map(|frame| frame.curr_line())
+                        .filter(|line| *line > 0)
+                        .unwrap_or(1);
+                    Err(LuaError::RuntimeError(format!(
+                        "{error} script: {call_sha}, on @user_script:{line}."
+                    )))
+                }
+            }
+        })?;
+        let pcall_exec = &executor;
+        let pcall_control = control.clone();
+        let pcall = scope.create_function_mut(move |lua, values: Variadic<Value>| {
+            let args = command_args(lua, values)?;
+            pcall_control.check_kill().map_err(LuaError::RuntimeError)?;
+            let result = (pcall_exec.borrow_mut())(&args, read_only, &pcall_control);
+            match result {
+                Ok(reply) => reply_to_lua(lua, reply),
+                Err(error) => {
+                    if error == SCRIPT_KILLED {
+                        return Err(LuaError::RuntimeError(error));
+                    }
+                    let table = lua.create_table()?;
+                    table.set("err", error)?;
+                    Ok(Value::Table(table))
+                }
+            }
+        })?;
+        redis.set("call", call)?;
+        redis.set("pcall", pcall)?;
+        function.call::<Value>(())
+    });
+    lua.remove_hook();
+    let result = result.map_err(lua_error)?;
+    value_to_reply(result, 0)
+}
+
+fn install_redis(lua: &Lua, redis: &Table) -> mlua::Result<()> {
+    redis.set(
+        "error_reply",
+        lua.create_function(|lua, message: mlua::String| {
+            let table = lua.create_table()?;
+            table.set("err", message)?;
+            Ok(table)
+        })?,
+    )?;
+    redis.set(
+        "status_reply",
+        lua.create_function(|lua, message: mlua::String| {
+            let table = lua.create_table()?;
+            table.set("ok", message)?;
+            Ok(table)
+        })?,
+    )?;
+    redis.set(
+        "sha1hex",
+        lua.create_function(|lua, message: mlua::String| {
+            lua.create_string(script_sha(message.as_bytes().as_ref()))
+        })?,
+    )?;
+    redis.set(
+        "setresp",
+        lua.create_function(|_, version: i64| {
+            if version == 2 || version == 3 {
+                Ok(())
+            } else {
+                Err(LuaError::RuntimeError(
+                    "RESP3 is not supported by this server".into(),
+                ))
+            }
+        })?,
+    )?;
+    redis.set(
+        "log",
+        lua.create_function(|_, (level, message): (i64, String)| {
+            debug!(level, message = %message, "redis script log");
+            Ok(())
+        })?,
+    )?;
+    for (name, level) in [
+        ("LOG_DEBUG", 0),
+        ("LOG_VERBOSE", 1),
+        ("LOG_NOTICE", 2),
+        ("LOG_WARNING", 3),
+    ] {
+        redis.set(name, level)?;
+    }
+    Ok(())
+}
+
+fn command_args(lua: &Lua, values: Variadic<Value>) -> mlua::Result<Vec<Bytes>> {
+    values
+        .into_iter()
+        .map(|value| match value {
+            Value::String(value) => Ok(Bytes::copy_from_slice(value.as_bytes().as_ref())),
+            Value::Integer(value) => Ok(Bytes::from(value.to_string())),
+            Value::Number(value) => Ok(Bytes::from(value.to_string())),
+            Value::Boolean(false) => Ok(Bytes::new()),
+            Value::Boolean(true) => Ok(Bytes::from_static(b"1")),
+            Value::Nil => Ok(Bytes::new()),
+            other => lua
+                .coerce_string(other)
+                .map_err(|error| LuaError::RuntimeError(error.to_string()))?
+                .map(|value| Bytes::copy_from_slice(value.as_bytes().as_ref()))
+                .ok_or_else(|| {
+                    LuaError::RuntimeError(
+                        "Lua redis lib command arguments must be strings or integers".into(),
+                    )
+                }),
+        })
+        .collect()
+}
+
+fn reply_to_lua(lua: &Lua, reply: resp::Reply) -> mlua::Result<Value> {
+    Ok(match reply {
+        resp::Reply::Simple(value) => {
+            let table = lua.create_table()?;
+            table.set("ok", value)?;
+            Value::Table(table)
+        }
+        resp::Reply::Error(value) => {
+            let table = lua.create_table()?;
+            table.set("err", value)?;
+            Value::Table(table)
+        }
+        resp::Reply::Int(value) => Value::Integer(value),
+        resp::Reply::Bulk(Some(value)) => Value::String(lua.create_string(value.as_ref())?),
+        resp::Reply::Bulk(None) | resp::Reply::Array(None) => Value::Boolean(false),
+        resp::Reply::Array(Some(values)) => {
+            let table = lua.create_table()?;
+            for (index, value) in values.into_iter().enumerate() {
+                table.raw_set(index + 1, reply_to_lua(lua, value)?)?;
+            }
+            Value::Table(table)
+        }
+    })
+}
+
+fn value_to_reply(value: Value, depth: usize) -> Result<resp::Reply, String> {
+    if depth > 64 {
+        return Err("ERR Lua table nesting is too deep".into());
+    }
+    match value {
+        Value::Nil | Value::Boolean(false) => Ok(resp::Reply::Bulk(None)),
+        Value::Boolean(true) => Ok(resp::Reply::Int(1)),
+        Value::Integer(value) => Ok(resp::Reply::Int(value)),
+        Value::Number(value) => Ok(resp::Reply::Int(value as i64)),
+        Value::String(value) => Ok(resp::Reply::Bulk(Some(Bytes::copy_from_slice(
+            value.as_bytes().as_ref(),
+        )))),
+        Value::Table(table) => {
+            if let Ok(value) = table.get::<mlua::String>("ok") {
+                return Ok(resp::Reply::Simple(value.to_string_lossy()));
+            }
+            if let Ok(value) = table.get::<mlua::String>("err") {
+                return Ok(resp::Reply::Error(value.to_string_lossy()));
+            }
+            let mut values = Vec::new();
+            for index in 1.. {
+                let value: Value = table.raw_get(index).map_err(lua_error)?;
+                if value.is_nil() {
+                    break;
+                }
+                values.push(value_to_reply(value, depth + 1)?);
+            }
+            Ok(resp::Reply::Array(Some(values)))
+        }
+        Value::Error(error) => Err(error.to_string()),
+        _ => Err("ERR Lua script attempted to return an unsupported value".into()),
+    }
+}
+
+fn lua_error(error: impl std::fmt::Display) -> String {
+    let error = error.to_string();
+    let message = error.lines().next().unwrap_or("ERR Lua script failed");
+    message
+        .strip_prefix("runtime error: ")
+        .unwrap_or(message)
+        .to_owned()
+}
+
+pub fn parse_reply(output: BytesMut) -> Result<resp::Reply, String> {
+    let mut output = output;
+    let reply = resp::parse_reply(&mut output)
+        .map_err(|_| "ERR invalid internal command response")?
+        .ok_or("ERR empty internal command response")?;
+    if !output.is_empty() {
+        return Err("ERR trailing internal command response".into());
+    }
+    Ok(reply)
+}

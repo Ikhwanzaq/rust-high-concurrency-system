@@ -28,7 +28,8 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn render(&self, store: &Store) -> String {
-        self.render_with_keyspace(store, store.len(), store.used_memory())
+        let (keys, used_memory) = store.try_keyspace_stats();
+        self.render_with_keyspace(store, keys, used_memory)
     }
 
     pub fn render_with_keyspace(&self, store: &Store, keys: usize, used_memory: usize) -> String {
