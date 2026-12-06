@@ -32,3 +32,12 @@ removed.
 Rank, insertion, and removal are O(log n). Dictionary and skiplist invariants are checked by
 `debug_check()` and randomized model tests. Per-shard OOM behavior is unchanged, and recovery and
 replication apply the same deterministic effects as ordinary writes.
+
+Write throughput depends on key distribution. A single hot sorted-set key serializes writes on
+its shard mutex; in three `redis-benchmark -t zadd` runs (`-c 50 -P 16 -n 2000000 -r 100000`),
+kvd reached a median 111k ops/s with the default worker count and 294k with `--threads 1`, while
+Redis 7.4 reached 485k. With the same load distributed across 100,000 random keys, kvd reached
+802k ops/s versus Redis at 605k; `DBSIZE` confirmed 100,000 keys on each server. This supports
+shard-lock contention as a major contributor to the hot-key gap, but does not fully explain it:
+single-worker kvd remained below Redis, and a single key cannot be parallelized across shards
+without changing the atomicity model.

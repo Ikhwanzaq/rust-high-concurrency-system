@@ -33,6 +33,9 @@ rerun it on your machine before quoting them. ops/s, p99 in parentheses.
 | kvbench, 200 conns, pipeline 16, 100% SET | 2.29M (5.01 ms) | 0.66M (14.8 ms) |
 | redis-benchmark SET, 50 conns, P16 | 824k rps | 642k rps |
 | redis-benchmark GET, 50 conns, P16 | 819k rps | 747k rps |
+| redis-benchmark ZADD, 50 conns, P16, single key | 111k rps | 485k rps |
+| redis-benchmark ZADD, 50 conns, P16, single key, kvd `--threads 1` | 294k rps | 485k rps |
+| redis-benchmark ZADD, 50 conns, P16, 100k random keys | 802k rps | 605k rps |
 
 **AOF, `appendfsync everysec`** (kvd `--dir`, Redis `--appendonly yes`)
 
@@ -62,6 +65,11 @@ Read these with care:
   honest fsync the `always` rows drop for both servers.
 - `always` with group commit is faster than Redis mostly because many connections share one
   fsync; with a single unpipelined connection there is nothing to share.
+- The ZADD rows are medians of three 2M-request runs (`-r 100000`, `-c 50`, `-P 16`) with
+  persistence off and kvd using 16 shards. The single-key rows use `redis-benchmark -t zadd`;
+  the single-worker row starts kvd with `--threads 1`. The multi-key row uses
+  `ZADD z:__rand_int__ __rand_int__ m:__rand_int__`; `DBSIZE` was 100,000 on both servers.
+- The multi-key KVD ZADD runs ranged from 526k to 895k ops/s, so the table reports their median.
 
 Redis is single-threaded on purpose; the point is not "faster than Redis" but that the
 lock-striped design scales with cores without giving up atomic multi-key commands. The client

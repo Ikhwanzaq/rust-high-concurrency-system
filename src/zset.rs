@@ -1,10 +1,13 @@
 use std::cmp::Ordering;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::fmt::{self, Write as _};
 use std::hash::BuildHasher;
 
 use bytes::Bytes;
 
 const MAX_LEVEL: usize = 32;
+const INLINE_LEVELS: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct Link {
@@ -17,7 +20,9 @@ struct Node {
     score: f64,
     member: Bytes,
     prev: Option<u32>,
-    links: Vec<Link>,
+    height: u8,
+    links: [Link; INLINE_LEVELS],
+    higher_links: Vec<Link>,
 }
 
 impl Node {
@@ -26,7 +31,9 @@ impl Node {
             score: 0.0,
             member: Bytes::new(),
             prev: None,
-            links: vec![Link::default(); MAX_LEVEL],
+            height: MAX_LEVEL as u8,
+            links: [Link::default(); INLINE_LEVELS],
+            higher_links: vec![Link::default(); MAX_LEVEL - INLINE_LEVELS],
         }
     }
 
@@ -35,7 +42,27 @@ impl Node {
             score,
             member,
             prev: None,
-            links: vec![Link::default(); level],
+            height: level as u8,
+            links: [Link::default(); INLINE_LEVELS],
+            higher_links: vec![Link::default(); level.saturating_sub(INLINE_LEVELS)],
+        }
+    }
+
+    fn link(&self, level: usize) -> Link {
+        debug_assert!(level < self.height as usize);
+        if level < INLINE_LEVELS {
+            self.links[level]
+        } else {
+            self.higher_links[level - INLINE_LEVELS]
+        }
+    }
+
+    fn link_mut(&mut self, level: usize) -> &mut Link {
+        debug_assert!(level < self.height as usize);
+        if level < INLINE_LEVELS {
+            &mut self.links[level]
+        } else {
+            &mut self.higher_links[level - INLINE_LEVELS]
         }
     }
 }
@@ -96,7 +123,7 @@ impl SkipList {
                 rank[level + 1]
             };
             loop {
-                let link = self.node(current).links[level];
+                let link = self.node(current).link(level);
                 let Some(next) = link.next else { break };
                 if self.compare_node(next, score, member) != Ordering::Less {
                     break;
@@ -145,14 +172,14 @@ impl SkipList {
             for i in self.level..level {
                 rank[i] = 0;
                 update[i] = 0;
-                self.node_mut(0).links[i].span = self.len;
+                self.node_mut(0).link_mut(i).span = self.len;
             }
             self.level = level;
         }
 
         let index = self.allocate(Node::new(score, member, level));
         let predecessor = update[0];
-        let successor = self.node(predecessor).links[0].next;
+        let successor = self.node(predecessor).link(0).next;
         self.node_mut(index).prev = (predecessor != 0).then_some(predecessor);
         if let Some(successor) = successor {
             self.node_mut(successor).prev = Some(index);
@@ -160,73 +187,71 @@ impl SkipList {
             self.tail = Some(index);
         }
         for i in 0..level {
-            let previous = self.node(update[i]).links[i];
+            let previous = self.node(update[i]).link(i);
             let distance = rank[0] - rank[i];
-            self.node_mut(index).links[i] = Link {
+            *self.node_mut(index).link_mut(i) = Link {
                 next: previous.next,
                 span: previous.span - distance,
             };
-            self.node_mut(update[i]).links[i] = Link {
+            *self.node_mut(update[i]).link_mut(i) = Link {
                 next: Some(index),
                 span: distance + 1,
             };
         }
         for (i, predecessor) in update.iter().enumerate().take(self.level).skip(level) {
-            self.node_mut(*predecessor).links[i].span += 1;
+            self.node_mut(*predecessor).link_mut(i).span += 1;
         }
         self.len += 1;
     }
 
-    fn find(&self, score: f64, member: &[u8]) -> Option<u32> {
-        let (update, _) = self.predecessors(score, member);
-        let next = self.node(update[0]).links[0].next?;
-        (self.compare_node(next, score, member) == Ordering::Equal).then_some(next)
-    }
-
     fn remove(&mut self, score: f64, member: &[u8]) -> bool {
         let (update, _) = self.predecessors(score, member);
-        let Some(target) = self.node(update[0]).links[0].next else {
+        let Some(target) = self.node(update[0]).link(0).next else {
             return false;
         };
         if self.compare_node(target, score, member) != Ordering::Equal {
             return false;
         }
 
+        self.remove_node(target, &update);
+        true
+    }
+
+    fn remove_node(&mut self, target: u32, update: &[u32; MAX_LEVEL]) {
         let predecessor = update[0];
-        let successor = self.node(target).links[0].next;
+        let successor = self.node(target).link(0).next;
         if let Some(successor) = successor {
             self.node_mut(successor).prev = (predecessor != 0).then_some(predecessor);
         } else {
             self.tail = (predecessor != 0).then_some(predecessor);
         }
         for (i, predecessor) in update.iter().enumerate().take(self.level) {
-            let previous = self.node(*predecessor).links[i];
+            let previous = self.node(*predecessor).link(i);
             if previous.next == Some(target) {
-                let removed = self.node(target).links[i];
-                self.node_mut(*predecessor).links[i] = Link {
+                let removed = self.node(target).link(i);
+                *self.node_mut(*predecessor).link_mut(i) = Link {
                     next: removed.next,
                     span: previous.span + removed.span - 1,
                 };
             } else {
-                self.node_mut(*predecessor).links[i].span -= 1;
+                self.node_mut(*predecessor).link_mut(i).span -= 1;
             }
         }
         self.nodes[target as usize] = None;
         self.free.push(target);
         self.len -= 1;
-        while self.level > 1 && self.node(0).links[self.level - 1].next.is_none() {
+        while self.level > 1 && self.node(0).link(self.level - 1).next.is_none() {
             self.level -= 1;
         }
-        true
     }
 
     fn rank(&self, score: f64, member: &[u8]) -> Option<u32> {
         let (update, rank) = self.predecessors(score, member);
-        let next = self.node(update[0]).links[0].next?;
+        let next = self.node(update[0]).link(0).next?;
         (self.compare_node(next, score, member) == Ordering::Equal).then_some(rank[0])
     }
 
-    fn at(&self, rank: u32) -> Option<(Bytes, f64)> {
+    fn node_at(&self, rank: u32) -> Option<u32> {
         if rank >= self.len {
             return None;
         }
@@ -234,7 +259,7 @@ impl SkipList {
         let mut current = 0;
         for level in (0..self.level).rev() {
             loop {
-                let link = self.node(current).links[level];
+                let link = self.node(current).link(level);
                 let Some(next) = link.next else { break };
                 if traversed + link.span > rank {
                     break;
@@ -243,7 +268,11 @@ impl SkipList {
                 current = next;
             }
         }
-        let target = self.node(current).links[0].next?;
+        self.node(current).link(0).next
+    }
+
+    fn at(&self, rank: u32) -> Option<(Bytes, f64)> {
+        let target = self.node_at(rank)?;
         let node = self.node(target);
         Some((node.member.clone(), node.score))
     }
@@ -251,7 +280,7 @@ impl SkipList {
     fn first_score_at_least(&self, score: f64, exclusive: bool) -> Option<u32> {
         let mut current = 0;
         for level in (0..self.level).rev() {
-            while let Some(next) = self.node(current).links[level].next {
+            while let Some(next) = self.node(current).link(level).next {
                 let cmp = self.node(next).score.total_cmp(&score);
                 if cmp == Ordering::Less || (exclusive && cmp == Ordering::Equal) {
                     current = next;
@@ -260,16 +289,31 @@ impl SkipList {
                 }
             }
         }
-        self.node(current).links[0].next
+        self.node(current).link(0).next
+    }
+
+    fn last_score_at_most(&self, score: f64, exclusive: bool) -> Option<u32> {
+        let mut current = 0;
+        for level in (0..self.level).rev() {
+            while let Some(next) = self.node(current).link(level).next {
+                let cmp = self.node(next).score.total_cmp(&score);
+                if cmp == Ordering::Less || (!exclusive && cmp == Ordering::Equal) {
+                    current = next;
+                } else {
+                    break;
+                }
+            }
+        }
+        (current != 0).then_some(current)
     }
 
     fn ordered(&self) -> Vec<(Bytes, f64)> {
         let mut values = Vec::with_capacity(self.len as usize);
-        let mut next = self.node(0).links[0].next;
+        let mut next = self.node(0).link(0).next;
         while let Some(index) = next {
             let node = self.node(index);
             values.push((node.member.clone(), node.score));
-            next = node.links[0].next;
+            next = node.link(0).next;
         }
         values
     }
@@ -296,7 +340,7 @@ impl SkipList {
         let mut rank_by_node = HashMap::with_capacity(self.len as usize + 1);
         rank_by_node.insert(0, 0u32);
         let mut seen = HashMap::with_capacity(self.len as usize);
-        let mut current = self.node(0).links[0].next;
+        let mut current = self.node(0).link(0).next;
         let mut previous = 0;
         let mut rank = 0u32;
         while let Some(index) = current {
@@ -317,7 +361,7 @@ impl SkipList {
             {
                 return Err("duplicate member in skiplist".into());
             }
-            current = node.links[0].next;
+            current = node.link(0).next;
             previous = index;
         }
         if rank != self.len {
@@ -335,10 +379,10 @@ impl SkipList {
             let mut current = 0;
             loop {
                 let node = self.node(current);
-                if level >= node.links.len() {
+                if level >= node.height as usize {
                     break;
                 }
-                let link = node.links[level];
+                let link = node.link(level);
                 let source_rank = *rank_by_node
                     .get(&current)
                     .ok_or_else(|| "link source missing from level zero".to_string())?;
@@ -358,7 +402,7 @@ impl SkipList {
                     ));
                 }
                 let Some(next) = link.next else { break };
-                if self.node(next).links.len() <= level {
+                if self.node(next).height as usize <= level {
                     return Err("link points to a node without this level".into());
                 }
                 if current != 0
@@ -429,16 +473,21 @@ impl ZSet {
 
     pub fn insert(&mut self, score: f64, member: Bytes) -> Option<f64> {
         let score = normalize_score(score);
-        if let Some(old_score) = self.dict.get(&member).copied() {
-            if old_score.to_bits() == score.to_bits() {
-                return Some(old_score);
+        match self.dict.entry(member) {
+            Entry::Vacant(entry) => {
+                self.list.insert(score, entry.key().clone());
+                entry.insert(score);
+                None
             }
-            self.update_score(score, &member);
-            return Some(old_score);
+            Entry::Occupied(mut entry) => {
+                let old_score = *entry.get();
+                if old_score.to_bits() != score.to_bits() {
+                    Self::update_score_in_list(&mut self.list, score, entry.key(), old_score);
+                    *entry.get_mut() = score;
+                }
+                Some(old_score)
+            }
         }
-        self.list.insert(score, member.clone());
-        self.dict.insert(member, score);
-        None
     }
 
     pub fn remove(&mut self, score: f64, member: &[u8]) -> bool {
@@ -468,33 +517,39 @@ impl ZSet {
         if old_score.to_bits() == score.to_bits() {
             return Some(old_score);
         }
-        let rank = self
-            .list
-            .rank(old_score, member)
-            .expect("dictionary and skiplist disagree");
-        let predecessor_ok = rank == 0
-            || self.list.at(rank - 1).is_some_and(|(prev, prev_score)| {
-                cmp_key(prev_score, &prev, score, member) == Ordering::Less
-            });
-        let successor_ok = rank + 1 >= self.list.len
-            || self.list.at(rank + 1).is_some_and(|(next, next_score)| {
-                cmp_key(score, member, next_score, &next) == Ordering::Less
-            });
-        if predecessor_ok && successor_ok {
-            let index = self
-                .list
-                .find(old_score, member)
-                .expect("dictionary and skiplist disagree");
-            self.list.node_mut(index).score = score;
-        } else {
-            assert!(
-                self.list.remove(old_score, member),
-                "dictionary and skiplist disagree"
-            );
-            self.list.insert(score, Bytes::copy_from_slice(member));
-        }
-        self.dict.insert(Bytes::copy_from_slice(member), score);
+        Self::update_score_in_list(&mut self.list, score, member, old_score);
+        *self
+            .dict
+            .get_mut(member)
+            .expect("dictionary and skiplist disagree") = score;
         Some(old_score)
+    }
+
+    fn update_score_in_list(list: &mut SkipList, score: f64, member: &[u8], old_score: f64) {
+        let (update, _) = list.predecessors(old_score, member);
+        let index = list
+            .node(update[0])
+            .link(0)
+            .next
+            .expect("dictionary and skiplist disagree");
+        assert_eq!(
+            list.compare_node(index, old_score, member),
+            Ordering::Equal,
+            "dictionary and skiplist disagree"
+        );
+        let predecessor_ok = list.node(index).prev.map_or(true, |predecessor| {
+            list.compare_node(predecessor, score, member) == Ordering::Less
+        });
+        let successor_ok = list.node(index).link(0).next.map_or(true, |successor| {
+            list.compare_node(successor, score, member) == Ordering::Greater
+        });
+        if predecessor_ok && successor_ok {
+            list.node_mut(index).score = score;
+        } else {
+            let member_bytes = list.node(index).member.clone();
+            list.remove_node(index, &update);
+            list.insert(score, member_bytes);
+        }
     }
 
     pub fn rank(&self, member: &[u8]) -> Option<u32> {
@@ -536,24 +591,44 @@ impl ZSet {
         offset: usize,
         limit: Option<usize>,
     ) -> Vec<(Bytes, f64)> {
-        let values: Vec<_> = if reverse {
-            self.list.ordered_reverse()
-        } else {
-            self.list.ordered()
+        let min = normalize_score(min);
+        let max = normalize_score(max);
+        if min.total_cmp(&max) == Ordering::Greater || limit == Some(0) {
+            return Vec::new();
         }
-        .into_iter()
-        .filter(|(_, score)| {
-            let min_cmp = score.total_cmp(&normalize_score(min));
-            let max_cmp = score.total_cmp(&normalize_score(max));
-            (min_cmp == Ordering::Greater || (!min_exclusive && min_cmp == Ordering::Equal))
-                && (max_cmp == Ordering::Less || (!max_exclusive && max_cmp == Ordering::Equal))
-        })
-        .collect();
-        let start = offset.min(values.len());
-        let end = limit
-            .map(|count| start.saturating_add(count).min(values.len()))
-            .unwrap_or(values.len());
-        values[start..end].to_vec()
+        let mut current = if reverse {
+            self.list.last_score_at_most(max, max_exclusive)
+        } else {
+            self.list.first_score_at_least(min, min_exclusive)
+        };
+        let mut skipped = 0;
+        let mut values = Vec::with_capacity(limit.unwrap_or(0).min(1024));
+        while let Some(index) = current {
+            let node = self.list.node(index);
+            let min_cmp = node.score.total_cmp(&min);
+            let max_cmp = node.score.total_cmp(&max);
+            let within_min =
+                min_cmp == Ordering::Greater || (!min_exclusive && min_cmp == Ordering::Equal);
+            let within_max =
+                max_cmp == Ordering::Less || (!max_exclusive && max_cmp == Ordering::Equal);
+            if !within_min || !within_max {
+                break;
+            }
+            if skipped < offset {
+                skipped += 1;
+            } else {
+                values.push((node.member.clone(), node.score));
+                if limit.is_some_and(|count| values.len() >= count) {
+                    break;
+                }
+            }
+            current = if reverse {
+                node.prev
+            } else {
+                node.link(0).next
+            };
+        }
+        values
     }
 
     pub fn lex_range(
@@ -610,20 +685,33 @@ impl ZSet {
         if start > stop || start >= self.list.len {
             return Vec::new();
         }
-        let mut values = Vec::new();
-        for rank in start..=stop.min(self.list.len - 1) {
-            if let Some(value) = self.list.at(rank) {
-                values.push(value);
-            }
-        }
-        if reverse {
-            values.reverse();
-        }
-        let start = offset.min(values.len());
+        let stop = stop.min(self.list.len - 1);
+        let range_len = (stop - start + 1) as usize;
+        let offset = offset.min(range_len);
         let end = limit
-            .map(|count| start.saturating_add(count).min(values.len()))
-            .unwrap_or(values.len());
-        values[start..end].to_vec()
+            .map(|count| offset.saturating_add(count).min(range_len))
+            .unwrap_or(range_len);
+        if offset >= end {
+            return Vec::new();
+        }
+        let first_rank = if reverse {
+            stop - offset as u32
+        } else {
+            start + offset as u32
+        };
+        let mut current = self.list.node_at(first_rank);
+        let mut values = Vec::with_capacity(end - offset);
+        for _ in 0..end - offset {
+            let Some(index) = current else { break };
+            let node = self.list.node(index);
+            values.push((node.member.clone(), node.score));
+            current = if reverse {
+                node.prev
+            } else {
+                node.link(0).next
+            };
+        }
+        values
     }
 
     pub fn ordered(&self) -> Vec<(Bytes, f64)> {
@@ -698,69 +786,190 @@ pub fn cmp_key(
         .then_with(|| left_member.cmp(right_member))
 }
 
-pub fn format_score(score: f64) -> String {
-    if score.is_nan() {
-        return "nan".into();
+struct RawScore {
+    bytes: [u8; 400],
+    len: usize,
+}
+
+impl RawScore {
+    fn new() -> Self {
+        Self {
+            bytes: [0; 400],
+            len: 0,
+        }
     }
-    if score == 0.0 {
-        return "0".into();
+
+    fn clear(&mut self) {
+        self.len = 0;
     }
-    if score.is_infinite() {
-        return if score.is_sign_negative() {
-            "-inf".into()
-        } else {
-            "inf".into()
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+}
+
+impl fmt::Write for RawScore {
+    fn write_str(&mut self, value: &str) -> fmt::Result {
+        let end = self.len.checked_add(value.len()).ok_or(fmt::Error)?;
+        let Some(target) = self.bytes.get_mut(self.len..end) else {
+            return Err(fmt::Error);
         };
+        target.copy_from_slice(value.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+pub struct ScoreFormatter {
+    raw: RawScore,
+    digits: [u8; 400],
+    output: [u8; 32],
+    output_len: usize,
+}
+
+impl ScoreFormatter {
+    pub fn new() -> Self {
+        Self {
+            raw: RawScore::new(),
+            digits: [0; 400],
+            output: [0; 32],
+            output_len: 0,
+        }
     }
 
-    let negative = score.is_sign_negative();
-    let raw = score.abs().to_string();
-    let (mantissa, exponent) = raw
-        .split_once(['e', 'E'])
-        .map(|(mantissa, exponent)| (mantissa, exponent.parse::<i32>().unwrap_or(0)))
-        .unwrap_or((&raw, 0));
-    let decimal = mantissa.find('.').unwrap_or(mantissa.len()) as i32;
-    let mut digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let leading = digits.bytes().take_while(|digit| *digit == b'0').count();
-    digits.drain(..leading);
-    let exponent = decimal - leading as i32 - 1 + exponent;
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-    }
-
-    let mut output = String::new();
-    if negative {
-        output.push('-');
-    }
-    if (-6..=18).contains(&exponent) {
-        if exponent >= 0 {
-            let whole = exponent as usize + 1;
-            if whole >= digits.len() {
-                output.push_str(&digits);
-                output.extend(std::iter::repeat('0').take(whole - digits.len()));
+    pub fn format(&mut self, score: f64) -> &[u8] {
+        self.output_len = 0;
+        if score.is_nan() {
+            self.push_str("nan");
+            return self.output();
+        }
+        if score == 0.0 {
+            self.push_char(b'0');
+            return self.output();
+        }
+        if score.is_infinite() {
+            self.push_str(if score.is_sign_negative() {
+                "-inf"
             } else {
-                output.push_str(&digits[..whole]);
-                output.push('.');
-                output.push_str(&digits[whole..]);
+                "inf"
+            });
+            return self.output();
+        }
+
+        self.raw.clear();
+        write!(&mut self.raw, "{}", score.abs())
+            .expect("finite f64 formatting fits the raw score buffer");
+        let raw = self.raw.as_bytes();
+        let exponent_index = raw
+            .iter()
+            .position(|byte| matches!(*byte, b'e' | b'E'))
+            .unwrap_or(raw.len());
+        let exponent = if exponent_index < raw.len() {
+            std::str::from_utf8(&raw[exponent_index + 1..])
+                .expect("float formatting is ASCII")
+                .parse::<i32>()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let mantissa = &raw[..exponent_index];
+        let decimal = mantissa
+            .iter()
+            .position(|byte| *byte == b'.')
+            .unwrap_or(mantissa.len()) as i32;
+        let mut digits_len = 0;
+        for byte in mantissa.iter().copied().filter(u8::is_ascii_digit) {
+            self.digits[digits_len] = byte;
+            digits_len += 1;
+        }
+        let leading = self.digits[..digits_len]
+            .iter()
+            .take_while(|digit| **digit == b'0')
+            .count();
+        self.digits.copy_within(leading..digits_len, 0);
+        digits_len -= leading;
+        let exponent = decimal - leading as i32 - 1 + exponent;
+        while digits_len > 1 && self.digits[digits_len - 1] == b'0' {
+            digits_len -= 1;
+        }
+
+        if score.is_sign_negative() {
+            self.push_char(b'-');
+        }
+        if (-6..=18).contains(&exponent) {
+            if exponent >= 0 {
+                let whole = exponent as usize + 1;
+                if whole >= digits_len {
+                    self.push_digits(0..digits_len);
+                    self.push_zeros(whole - digits_len);
+                } else {
+                    self.push_digits(0..whole);
+                    self.push_char(b'.');
+                    self.push_digits(whole..digits_len);
+                }
+            } else {
+                self.push_str("0.");
+                self.push_zeros((-exponent - 1) as usize);
+                self.push_digits(0..digits_len);
             }
         } else {
-            output.push_str("0.");
-            output.extend(std::iter::repeat('0').take((-exponent - 1) as usize));
-            output.push_str(&digits);
+            self.push_char(self.digits[0]);
+            if digits_len > 1 {
+                self.push_char(b'.');
+                self.push_digits(1..digits_len);
+            }
+            self.push_char(b'e');
+            if exponent >= 0 {
+                self.push_char(b'+');
+            }
+            let mut exponent_buffer = itoa::Buffer::new();
+            self.push_str(exponent_buffer.format(exponent));
         }
-    } else {
-        output.push(digits.as_bytes()[0] as char);
-        if digits.len() > 1 {
-            output.push('.');
-            output.push_str(&digits[1..]);
-        }
-        output.push('e');
-        if exponent >= 0 {
-            output.push('+');
-        }
-        output.push_str(&exponent.to_string());
+        self.output()
     }
-    output
+
+    fn push_digits(&mut self, range: std::ops::Range<usize>) {
+        let len = range.end - range.start;
+        let end = self.output_len + len;
+        self.output[self.output_len..end].copy_from_slice(&self.digits[range]);
+        self.output_len = end;
+    }
+
+    fn push_str(&mut self, value: &str) {
+        self.push_bytes(value.as_bytes());
+    }
+
+    fn push_bytes(&mut self, value: &[u8]) {
+        let end = self.output_len + value.len();
+        self.output[self.output_len..end].copy_from_slice(value);
+        self.output_len = end;
+    }
+
+    fn push_char(&mut self, value: u8) {
+        self.output[self.output_len] = value;
+        self.output_len += 1;
+    }
+
+    fn push_zeros(&mut self, count: usize) {
+        for _ in 0..count {
+            self.push_char(b'0');
+        }
+    }
+
+    fn output(&self) -> &[u8] {
+        &self.output[..self.output_len]
+    }
+}
+
+impl Default for ScoreFormatter {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn format_score(score: f64) -> String {
+    let mut formatter = ScoreFormatter::new();
+    String::from_utf8(formatter.format(score).to_vec()).expect("score formatting is ASCII")
 }
 
 #[cfg(test)]

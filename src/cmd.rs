@@ -12,7 +12,7 @@ use crate::resp;
 use crate::store::{
     parse_i64, Cond, ListSide, SetOpts, Store, StoreError, Ttl, Txn, ValueType, WatchToken,
 };
-use crate::zset::{format_score, parse_score, ZAddOptions};
+use crate::zset::{format_score, parse_score, ScoreFormatter, ZAddOptions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -984,10 +984,11 @@ fn exec_transaction(
 
 fn emit_zset_values(out: &mut BytesMut, values: Vec<(Bytes, f64)>, with_scores: bool) {
     resp::array_len(out, values.len() * if with_scores { 2 } else { 1 });
+    let mut formatter = with_scores.then(ScoreFormatter::new);
     for (member, score) in values {
         resp::bulk(out, &member);
-        if with_scores {
-            resp::bulk(out, format_score(score).as_bytes());
+        if let Some(formatter) = &mut formatter {
+            resp::bulk(out, formatter.format(score));
         }
     }
 }
@@ -1301,10 +1302,11 @@ fn execute_zset_command(
                 .zpop(&args[1], count, name == b"ZPOPMIN", now)
                 .map_err(store_err)?;
             resp::array_len(out, values.len());
+            let mut formatter = ScoreFormatter::new();
             for (member, score) in values {
                 resp::array_len(out, 2);
                 resp::bulk(out, &member);
-                resp::bulk(out, format_score(score).as_bytes());
+                resp::bulk(out, formatter.format(score));
             }
         }
         b"BZPOPMIN" | b"BZPOPMAX" => {
