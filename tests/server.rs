@@ -743,30 +743,30 @@ async fn pipelined_key_uses_new_cluster_view_after_setslot_node() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn migrate_resends_a_mutated_key_before_deleting_source() {
+async fn migrate_fences_a_hot_key_after_three_resends_without_losing_writes() {
     let source = start(cfg()).await;
+    let target_server = start(cfg()).await;
     let key = Bytes::from_static(b"migrate-race");
-    source
-        .shared
-        .store
-        .set(
-            key.clone(),
-            Bytes::from_static(b"before"),
-            Default::default(),
-            Instant::now(),
-        )
-        .unwrap();
+    let mut seed_client = Client::connect(source.addr).await;
+    assert_eq!(
+        seed_client.cmd(&["RPUSH", "migrate-race", "before"]).await,
+        Reply::Int(1)
+    );
+    drop(seed_client);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_addr = listener.local_addr().unwrap();
-    let store = source.shared.clone();
+    let source_addr = source.addr;
+    let restore_addr = target_server.addr;
     let target_key = key.clone();
-    let (payload_tx, payload_rx) = oneshot::channel();
-    let target = tokio::spawn(async move {
+    let proxy = tokio::spawn(async move {
         let (mut socket, _) = listener.accept().await.unwrap();
         let mut input = BytesMut::new();
         let mut payloads = Vec::new();
-        loop {
+        let mut deferred = Vec::new();
+        let mut source_client = Client::connect(source_addr).await;
+        let mut restore_client = Client::connect(restore_addr).await;
+        for attempt in 0..5 {
             let args = loop {
                 if let Some(args) = parse_command(&mut input, &Limits::default()).unwrap() {
                     break args;
@@ -775,23 +775,30 @@ async fn migrate_resends_a_mutated_key_before_deleting_source() {
             };
             assert_eq!(args[0].as_ref(), b"RESTORE");
             payloads.push(args[3].clone());
-            if payloads.len() == 1 {
-                store
-                    .store
-                    .set(
-                        target_key.clone(),
-                        Bytes::from_static(b"after"),
-                        Default::default(),
-                        Instant::now(),
-                    )
-                    .unwrap();
+            assert_eq!(
+                restore_client.cmd_bytes(&args).await,
+                Reply::Simple("OK".into())
+            );
+            let value = Bytes::from(format!("after-{}", attempt + 1));
+            let write = source_client
+                .cmd_bytes(&[
+                    Bytes::from_static(b"RPUSH"),
+                    target_key.clone(),
+                    value.clone(),
+                ])
+                .await;
+            if attempt < 4 {
+                assert_eq!(write, Reply::Int(attempt as i64 + 2));
+            } else {
+                assert!(matches!(
+                    write,
+                    Reply::Error(error) if error.starts_with("TRYAGAIN ")
+                ));
+                deferred.push(value);
             }
             socket.write_all(b"+OK\r\n").await.unwrap();
-            if payloads.len() == 2 {
-                break;
-            }
         }
-        payload_tx.send(payloads).unwrap();
+        (payloads, deferred)
     });
 
     let mut client = Client::connect(source.addr).await;
@@ -810,13 +817,95 @@ async fn migrate_resends_a_mutated_key_before_deleting_source() {
             .await,
         Reply::Simple("OK".into())
     );
-    let payloads = payload_rx.await.unwrap();
-    assert_eq!(payloads.len(), 2);
-    assert_ne!(payloads[0], payloads[1]);
-    assert!(source.shared.store.get(&key, Instant::now()).is_none());
-    target.await.unwrap();
+    let (payloads, deferred) = tokio::time::timeout(Duration::from_secs(10), proxy)
+        .await
+        .expect("migration proxy did not finish")
+        .unwrap();
+    assert_eq!(payloads.len(), 5);
+    assert!(payloads.windows(2).all(|pair| pair[0] != pair[1]));
+    assert_eq!(deferred.as_slice(), &[Bytes::from_static(b"after-5")]);
+    assert_eq!(
+        source
+            .shared
+            .store
+            .exists(std::slice::from_ref(&key), Instant::now()),
+        0
+    );
+    let mut target_client = Client::connect(restore_addr).await;
+    assert_eq!(
+        target_client
+            .cmd_bytes(&[
+                Bytes::from_static(b"RPUSH"),
+                key.clone(),
+                deferred[0].clone(),
+            ])
+            .await,
+        Reply::Int(6)
+    );
+    assert_eq!(
+        target_client.cmd(&["LINDEX", "migrate-race", "5"]).await,
+        Reply::bulk("after-5")
+    );
+    drop(target_client);
     drop(client);
     source.stop().await;
+    target_server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn migration_fence_timeout_releases_source_key_for_writes() {
+    let server = start(cfg()).await;
+    let key = Bytes::from_static(b"migrate-timeout");
+    server
+        .shared
+        .store
+        .set(
+            key.clone(),
+            Bytes::from_static(b"before"),
+            Default::default(),
+            Instant::now(),
+        )
+        .unwrap();
+    let permit = server
+        .shared
+        .store
+        .try_write_permit(std::slice::from_ref(&key))
+        .unwrap();
+
+    assert!(server
+        .shared
+        .store
+        .begin_migration(&key, Duration::from_millis(20))
+        .await
+        .is_err());
+    drop(permit);
+    assert_eq!(
+        server.shared.store.get(&key, Instant::now()),
+        Some(Bytes::from_static(b"before"))
+    );
+
+    let mut client = Client::connect(server.addr).await;
+    assert_eq!(
+        client.cmd(&["SET", "migrate-timeout", "after"]).await,
+        Reply::Simple("OK".into())
+    );
+    assert_eq!(
+        server.shared.store.get(&key, Instant::now()),
+        Some(Bytes::from_static(b"after"))
+    );
+    let fence = server
+        .shared
+        .store
+        .begin_migration(&key, Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert!(matches!(
+        client.cmd(&["BLPOP", "migrate-timeout", "0"]).await,
+        Reply::Error(error) if error.starts_with("TRYAGAIN ")
+    ));
+    drop(fence);
+    drop(client);
+    server.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
