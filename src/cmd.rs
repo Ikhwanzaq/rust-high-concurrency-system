@@ -143,6 +143,23 @@ pub fn execute(
             }
         }
     }
+    let _write_permit = if !state.in_multi() && name != b"MIGRATE" && !is_readonly_command(name) {
+        let (keys, _) = command_keys(name, args);
+        if !keys.is_empty() {
+            match cx.store.try_write_permit(&keys) {
+                Ok(permit) => Some(permit),
+                Err(error) => {
+                    tally.errors += 1;
+                    resp::error(out, &store_err(error));
+                    return Outcome::Continue;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let r = (|| -> R {
         match name {
             b"CLUSTER" if cx.cluster.is_some() => cluster_command(args, cx, out),
@@ -1036,9 +1053,35 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
                 completed = true;
                 break;
             }
-            cx.store.unwatch(token);
+            cx.store.unwatch(token.clone());
             if retry == 3 {
-                return Err("ERR MIGRATE key changed during transfer".into());
+                let started = tokio::time::Instant::now();
+                let fence = cx
+                    .store
+                    .begin_migration(&key, wait)
+                    .await
+                    .map_err(|_| "ERR MIGRATE timed out waiting for key writers")?;
+                let remaining = wait.saturating_sub(started.elapsed());
+                let payload = match cx.store.dump_value(&key, cx.now).map_err(store_err)? {
+                    Some((value, expires_at)) => Some(dump_payload(&value, expires_at)?),
+                    None => None,
+                };
+                if let Err(error) = migrate_send(
+                    &mut stream,
+                    &[(key.clone(), payload)],
+                    cx.cluster.is_some(),
+                    true,
+                    remaining,
+                )
+                .await
+                {
+                    cx.repl
+                        .discard_migrate_connection(host, port, &pooled_stream);
+                    return Err(error);
+                }
+                let _ = fence.delete(cx.now);
+                completed = true;
+                break;
             }
             token = cx.store.watch(&key);
             let payload = match cx.store.dump_value(&key, cx.now).map_err(store_err)? {
@@ -1414,6 +1457,7 @@ fn store_err(e: StoreError) -> String {
                 .into()
         }
         StoreError::NoGroup => "NOGROUP No such key or consumer group".into(),
+        StoreError::Migrating => "TRYAGAIN key is being migrated".into(),
         StoreError::HashNotInteger => "ERR hash value is not an integer".into(),
         StoreError::HashNotFloat => "ERR hash value is not a valid float".into(),
         StoreError::HashFloatNonFinite => "ERR increment would produce NaN or Infinity".into(),
@@ -2286,7 +2330,29 @@ fn exec_transaction(
         return Err(error);
     }
 
+    let mut write_keys = Vec::new();
+    let mut global_write = false;
+    for args in &multi.commands {
+        let name = args[0].to_ascii_uppercase();
+        if !is_readonly_command(&name) {
+            let (command_keys, _) = command_keys(&name, args);
+            write_keys.extend(command_keys);
+            global_write |= matches!(&name[..], b"FLUSHALL" | b"FLUSHDB");
+        }
+    }
+    let _write_permit = if global_write {
+        None
+    } else {
+        Some(cx.store.try_write_permit(&write_keys).map_err(store_err)?)
+    };
+
     let mut txn = cx.store.txn(&keys, global);
+    if global_write {
+        if let Err(error) = txn.check_no_active_writes() {
+            state.clear_watches();
+            return Err(store_err(error));
+        }
+    }
     if !txn.watches_valid(&state.watches) {
         txn.unwatch(&state.watches);
         state.watches.clear();
@@ -4919,7 +4985,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut BytesMut) -> R
             resp::int(out, st.len() as i64);
         }
         b"FLUSHALL" | b"FLUSHDB" => {
-            st.flush();
+            st.flush_checked().map_err(store_err)?;
             resp::simple(out, "OK");
         }
         b"SELECT" => {
