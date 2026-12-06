@@ -15,7 +15,7 @@ step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/
 step "release build"; cargo build -q --release --bins --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
 docker_clean() {
-  docker rm -f rhcs-ci rhcs-zset-diff-redis rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
+  docker rm -f rhcs-ci rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
   docker volume rm -f rhcs-ci-data rhcs-cluster-a-data rhcs-cluster-b-data rhcs-cluster-c-data >/dev/null 2>&1
   true
 }
@@ -43,6 +43,12 @@ docker run -d --name rhcs-zset-diff-redis -p 127.0.0.1:16380:6379 redis:7.4 >/de
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16380) 2>/dev/null && break; sleep 0.1; done
 python3 scripts/zset_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16380
 ./target/release/kvbench --addr 127.0.0.1:16379 --conns 8 --requests 20000
+step "Redis 7.4 streams TCP differential"
+docker run -d --name rhcs-stream-diff-redis -p 127.0.0.1:16381:6379 redis:7.4 >/dev/null
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16381) 2>/dev/null && break; sleep 0.1; done
+python3 scripts/stream_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16381
+step "stream consumer-group at-least-once TCP test"
+python3 scripts/stream_at_least_once.py --addr 127.0.0.1:16379
 step "three-node cluster routing and Redis CLI smoke"
 docker run -d --entrypoint kvd --network host --name rhcs-cluster-a -v rhcs-cluster-a-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16400 --metrics "" --dir /data --cluster-enabled >/dev/null
 docker run -d --entrypoint kvd --network host --name rhcs-cluster-b -v rhcs-cluster-b-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16401 --metrics "" --dir /data --cluster-enabled >/dev/null

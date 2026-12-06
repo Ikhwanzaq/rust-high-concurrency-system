@@ -391,6 +391,123 @@ pub async fn serve_replica(
                                 );
                             }
                         }
+                        Value::Stream(stream) => {
+                            for (id, fields) in &stream.entries {
+                                let id = format!("{}-{}", id.ms, id.seq);
+                                let mut args = Vec::with_capacity(3 + fields.len() * 2);
+                                args.extend_from_slice(&[&b"XADD"[..], &k, id.as_bytes()]);
+                                for (field, value) in fields.iter() {
+                                    args.push(field);
+                                    args.push(value);
+                                }
+                                resp::encode_command(&mut out, &args);
+                            }
+                            if stream.entries.is_empty() {
+                                resp::encode_command(
+                                    &mut out,
+                                    &[
+                                        &b"XGROUPCREATE"[..],
+                                        &k,
+                                        b"\0kvd-resync-empty",
+                                        b"0-0",
+                                        b"-1",
+                                        b"1",
+                                    ],
+                                );
+                                resp::encode_command(
+                                    &mut out,
+                                    &[&b"XGROUPDESTROY"[..], &k, b"\0kvd-resync-empty"],
+                                );
+                            }
+                            for (group_name, group) in &stream.groups {
+                                let last_delivered = format!(
+                                    "{}-{}",
+                                    group.last_delivered.ms, group.last_delivered.seq
+                                );
+                                let entries_read = group
+                                    .entries_read
+                                    .map_or_else(|| "-1".into(), |v| v.to_string());
+                                resp::encode_command(
+                                    &mut out,
+                                    &[
+                                        &b"XGROUPCREATE"[..],
+                                        &k,
+                                        group_name,
+                                        last_delivered.as_bytes(),
+                                        entries_read.as_bytes(),
+                                        b"0",
+                                    ],
+                                );
+                                for (consumer_name, consumer) in &group.consumers {
+                                    let seen_ms = consumer.seen_ms.to_string();
+                                    resp::encode_command(
+                                        &mut out,
+                                        &[
+                                            &b"XCONSUMERCREATE"[..],
+                                            &k,
+                                            group_name,
+                                            consumer_name,
+                                            seen_ms.as_bytes(),
+                                        ],
+                                    );
+                                    for id in &consumer.pel {
+                                        let Some(pending) = group.pel.get(id) else {
+                                            continue;
+                                        };
+                                        let id = format!("{}-{}", id.ms, id.seq);
+                                        let delivery_ms = pending.delivery_ms.to_string();
+                                        let retries = pending.count.to_string();
+                                        resp::encode_command(
+                                            &mut out,
+                                            &[
+                                                &b"XCLAIMSET"[..],
+                                                &k,
+                                                group_name,
+                                                consumer_name,
+                                                delivery_ms.as_bytes(),
+                                                id.as_bytes(),
+                                                retries.as_bytes(),
+                                            ],
+                                        );
+                                    }
+                                    let active_ms = consumer.active_ms.to_string();
+                                    resp::encode_command(
+                                        &mut out,
+                                        &[
+                                            &b"XCONSUMERSTATE"[..],
+                                            &k,
+                                            group_name,
+                                            consumer_name,
+                                            seen_ms.as_bytes(),
+                                            active_ms.as_bytes(),
+                                        ],
+                                    );
+                                }
+                            }
+                            let last_id = format!("{}-{}", stream.last_id.ms, stream.last_id.seq);
+                            let max_deleted_id = format!(
+                                "{}-{}",
+                                stream.max_deleted_id.ms, stream.max_deleted_id.seq
+                            );
+                            let entries_added = stream.entries_added.to_string();
+                            resp::encode_command(
+                                &mut out,
+                                &[
+                                    &b"XSTREAMMETA"[..],
+                                    &k,
+                                    last_id.as_bytes(),
+                                    entries_added.as_bytes(),
+                                    max_deleted_id.as_bytes(),
+                                ],
+                            );
+                            if let Some(ms) = exp {
+                                let mut b = itoa::Buffer::new();
+                                resp::encode_command(
+                                    &mut out,
+                                    &[&b"PEXPIREAT"[..], &k, b.format(ms).as_bytes()],
+                                );
+                            }
+                        }
                     }
                 }
                 let shard = i.to_string();

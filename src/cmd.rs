@@ -230,9 +230,10 @@ pub fn execute(
                 | b"MSET" | b"HSET" | b"HSETNX" | b"HDEL" | b"HINCRBY" | b"HINCRBYFLOAT"
                 | b"ZADD" | b"ZINCRBY" | b"ZREM" | b"ZPOPMIN" | b"ZPOPMAX" | b"BZPOPMIN"
                 | b"BZPOPMAX" | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYLEX"
-                | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL" | b"FLUSHDB" | b"LPUSH"
-                | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP" | b"RPOP" | b"LSET" | b"LTRIM"
-                | b"LREM" | b"LMOVE" | b"BLPOP" | b"BRPOP" | b"BLMOVE"
+                | b"XADD" | b"XDEL" | b"XTRIM" | b"XGROUP" | b"XREADGROUP" | b"XACK"
+                | b"XCLAIM" | b"XAUTOCLAIM" | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL"
+                | b"FLUSHDB" | b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP" | b"RPOP"
+                | b"LSET" | b"LTRIM" | b"LREM" | b"LMOVE" | b"BLPOP" | b"BRPOP" | b"BLMOVE"
                     if cx.repl.is_replica() =>
                 {
                     Err("READONLY You can't write against a read only replica.".into())
@@ -242,7 +243,8 @@ pub fn execute(
                 | b"HVALS" | b"HSTRLEN" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"ZCARD"
                 | b"ZSCORE" | b"ZMSCORE" | b"ZRANK" | b"ZREVRANK" | b"ZCOUNT" | b"ZLEXCOUNT"
                 | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" | b"ZRANGEBYLEX"
-                | b"ZREVRANGEBYLEX" | b"ZREVRANGE"
+                | b"ZREVRANGEBYLEX" | b"ZREVRANGE" | b"XLEN" | b"XRANGE" | b"XREVRANGE"
+                | b"XREAD" | b"XPENDING" | b"XINFO"
                     if cx.repl.is_loading() =>
                 {
                     Err("LOADING kvd is loading the dataset from its leader".into())
@@ -251,6 +253,16 @@ pub fn execute(
             },
         }
     })();
+    if r.is_ok()
+        && matches!(
+            name,
+            b"SET" | b"DEL" | b"UNLINK" | b"MSET" | b"RESTORE" | b"EXPIRE" | b"PEXPIRE"
+        )
+    {
+        for key in command_keys(name, args).0 {
+            cx.store.serve_blocked(&key);
+        }
+    }
     if let Err(e) = r {
         tally.errors += 1;
         resp::error(out, &e);
@@ -466,6 +478,12 @@ fn is_readonly_command(command: &[u8]) -> bool {
             | b"ZRANGEBYLEX"
             | b"ZREVRANGEBYLEX"
             | b"ZREVRANGE"
+            | b"XLEN"
+            | b"XRANGE"
+            | b"XREVRANGE"
+            | b"XREAD"
+            | b"XPENDING"
+            | b"XINFO"
             | b"DUMP"
             | b"WATCH"
     )
@@ -590,14 +608,80 @@ fn cluster_slot_arg(arg: &[u8]) -> Result<u16, String> {
 }
 
 pub fn is_blocking_command(args: &[Bytes]) -> bool {
-    args.first().is_some_and(|name| {
-        name.eq_ignore_ascii_case(b"BLPOP")
-            || name.eq_ignore_ascii_case(b"BRPOP")
-            || name.eq_ignore_ascii_case(b"BLMOVE")
-            || name.eq_ignore_ascii_case(b"BZPOPMIN")
-            || name.eq_ignore_ascii_case(b"BZPOPMAX")
-            || name.eq_ignore_ascii_case(b"MIGRATE")
-    })
+    let Some(name) = args.first() else {
+        return false;
+    };
+    if name.eq_ignore_ascii_case(b"BLPOP")
+        || name.eq_ignore_ascii_case(b"BRPOP")
+        || name.eq_ignore_ascii_case(b"BLMOVE")
+        || name.eq_ignore_ascii_case(b"BZPOPMIN")
+        || name.eq_ignore_ascii_case(b"BZPOPMAX")
+        || name.eq_ignore_ascii_case(b"MIGRATE")
+    {
+        return true;
+    }
+    if !name.eq_ignore_ascii_case(b"XREAD") && !name.eq_ignore_ascii_case(b"XREADGROUP") {
+        return false;
+    }
+    let option_start = if name.eq_ignore_ascii_case(b"XREADGROUP") {
+        4
+    } else {
+        1
+    };
+    args.iter()
+        .skip(option_start)
+        .take_while(|arg| !arg.eq_ignore_ascii_case(b"STREAMS"))
+        .any(|arg| arg.eq_ignore_ascii_case(b"BLOCK"))
+}
+
+fn parse_blocking_stream_options(
+    args: &[Bytes],
+    option_start: usize,
+    is_group: bool,
+) -> Result<(Option<usize>, Option<Duration>, usize, bool), String> {
+    let Some(streams_at) = args
+        .iter()
+        .enumerate()
+        .skip(option_start)
+        .find_map(|(index, arg)| arg.eq_ignore_ascii_case(b"STREAMS").then_some(index))
+    else {
+        return Err("ERR syntax error".into());
+    };
+    let mut count = None;
+    let mut timeout = None;
+    let mut has_block = false;
+    let mut noack = false;
+    let mut index = option_start;
+    while index < streams_at {
+        if args[index].eq_ignore_ascii_case(b"COUNT") && count.is_none() {
+            count = Some(stream_count(
+                args.get(index + 1).ok_or("ERR syntax error")?,
+            )?);
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"BLOCK") && !has_block {
+            timeout = blocking_timeout(args.get(index + 1).ok_or("ERR syntax error")?)?;
+            has_block = true;
+            index += 2;
+        } else if is_group && args[index].eq_ignore_ascii_case(b"NOACK") && !noack {
+            noack = true;
+            index += 1;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    if !has_block {
+        return Err("ERR syntax error".into());
+    }
+    Ok((count, timeout, streams_at, noack))
+}
+
+fn emit_blocked_stream_read(out: &mut BytesMut, entries: &crate::store::StreamReadEntries) {
+    resp::array_len(out, entries.len());
+    for (key, stream_entries) in entries {
+        resp::array_len(out, 2);
+        resp::bulk(out, key);
+        emit_stream_entries(out, stream_entries);
+    }
 }
 
 pub async fn execute_blocking(
@@ -615,7 +699,7 @@ pub async fn execute_blocking(
         if cx.cluster.is_some() {
             cluster_command_slot(&normalized, args, cx, state, asking, false, false)?;
         }
-        if cx.repl.is_replica() {
+        if cx.repl.is_replica() && !is_readonly_command(&normalized) {
             return Err("READONLY You can't write against a read only replica.".into());
         }
         if name.eq_ignore_ascii_case(b"MIGRATE") {
@@ -655,6 +739,64 @@ pub async fn execute_blocking(
                 }
                 None => resp::null_array(out),
             }
+        } else if name.eq_ignore_ascii_case(b"XREAD") {
+            let (count, timeout, streams_at, _) = parse_blocking_stream_options(args, 1, false)?;
+            let (keys, ids) = stream_keys_and_ids(args, streams_at)?;
+            let streams = keys
+                .into_iter()
+                .zip(ids)
+                .map(|(key, id)| {
+                    let id = if id.as_ref() == b"$" {
+                        crate::store::StreamReadId::AtEnd
+                    } else if id.as_ref() == b"+" {
+                        crate::store::StreamReadId::Latest
+                    } else {
+                        crate::store::StreamReadId::After(parse_stream_id(&id)?)
+                    };
+                    Ok((key, id))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            let future = cx.store.blocking_stream_read(streams, count, timeout);
+            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+                Some(entries) => emit_blocked_stream_read(out, &entries),
+                None => resp::null_array(out),
+            }
+        } else if name.eq_ignore_ascii_case(b"XREADGROUP") {
+            arity(
+                args,
+                args.len() >= 7 && args[1].eq_ignore_ascii_case(b"GROUP"),
+            )?;
+            let (count, timeout, streams_at, noack) = parse_blocking_stream_options(args, 4, true)?;
+            let (keys, ids) = stream_keys_and_ids(args, streams_at)?;
+            if ids.iter().all(|id| id.as_ref() == b">") {
+                let future = cx.store.blocking_stream_group_read(
+                    keys,
+                    args[2].clone(),
+                    args[3].clone(),
+                    count,
+                    noack,
+                    timeout,
+                );
+                match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await?
+                {
+                    Some(entries) => emit_blocked_stream_read(out, &entries),
+                    None => resp::null_array(out),
+                }
+            } else {
+                let mut filtered = Vec::with_capacity(args.len());
+                let mut index = 0;
+                while index < args.len() {
+                    if args[index].eq_ignore_ascii_case(b"BLOCK") {
+                        index += 2;
+                    } else {
+                        filtered.push(args[index].clone());
+                        index += 1;
+                    }
+                }
+                let keys = command_keys(&normalized, &filtered).0;
+                let mut txn = cx.store.txn(&keys, false);
+                execute_stream_command(&normalized, &filtered, cx, &mut txn, out)?;
+            }
         } else {
             arity(args, args.len() == 6)?;
             let timeout = blocking_timeout(&args[5])?;
@@ -689,14 +831,23 @@ async fn await_blocking<T, F>(
 where
     F: Future<Output = Result<T, StoreError>>,
 {
+    let map_error = |error| {
+        if name == b"XREADGROUP" && matches!(&error, StoreError::NoSuchKey | StoreError::NoGroup) {
+            let keys = command_keys(name, args).0;
+            if let (Some(key), Some(group)) = (keys.first(), args.get(2)) {
+                return group_error(error, key, group);
+            }
+        }
+        store_err(error)
+    };
     let Some(cluster) = cx.cluster else {
-        return future.await.map_err(store_err);
+        return future.await.map_err(map_error);
     };
     let mut revision = cluster.subscribe();
     tokio::pin!(future);
     loop {
         tokio::select! {
-            result = &mut future => return result.map_err(store_err),
+            result = &mut future => return result.map_err(map_error),
             changed = revision.changed() => {
                 if changed.is_err() {
                     continue;
@@ -1175,6 +1326,26 @@ fn is_zset_command(name: &[u8]) -> bool {
     )
 }
 
+fn is_stream_command(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"XADD"
+            | b"XLEN"
+            | b"XRANGE"
+            | b"XREVRANGE"
+            | b"XDEL"
+            | b"XTRIM"
+            | b"XREAD"
+            | b"XGROUP"
+            | b"XREADGROUP"
+            | b"XACK"
+            | b"XPENDING"
+            | b"XCLAIM"
+            | b"XAUTOCLAIM"
+            | b"XINFO"
+    )
+}
+
 pub(crate) fn blocking_timeout(value: &[u8]) -> Result<Option<Duration>, String> {
     let seconds = std::str::from_utf8(value)
         .ok()
@@ -1220,6 +1391,14 @@ fn store_err(e: StoreError) -> String {
         }
         StoreError::NoSuchKey => "ERR no such key".into(),
         StoreError::IndexOutOfRange => "ERR index out of range".into(),
+        StoreError::InvalidStreamId => {
+            "ERR Invalid stream ID specified as stream command argument".into()
+        }
+        StoreError::StreamIdNotGreater => {
+            "ERR The ID specified in XADD is equal or smaller than the target stream top item"
+                .into()
+        }
+        StoreError::NoGroup => "NOGROUP No such key or consumer group".into(),
         StoreError::HashNotInteger => "ERR hash value is not an integer".into(),
         StoreError::HashNotFloat => "ERR hash value is not a valid float".into(),
         StoreError::HashFloatNonFinite => "ERR increment would produce NaN or Infinity".into(),
@@ -1235,6 +1414,7 @@ fn dump_payload(value: &Value, expires_at: Option<u64>) -> Result<Bytes, String>
         Value::Hash(_) => 1,
         Value::List(_) => 2,
         Value::ZSet(_) => 3,
+        Value::Stream(_) => 4,
     }]);
     match expires_at {
         Some(expires_at) => {
@@ -1270,10 +1450,58 @@ fn dump_payload(value: &Value, expires_at: Option<u64>) -> Result<Bytes, String>
                 out.extend_from_slice(&score.to_bits().to_be_bytes());
             }
         }
+        Value::Stream(stream) => {
+            dump_write_id(&mut out, stream.last_id);
+            out.extend_from_slice(&stream.entries_added.to_be_bytes());
+            dump_write_id(&mut out, stream.max_deleted_id);
+            dump_write_count(&mut out, stream.entries.len())?;
+            for (id, fields) in &stream.entries {
+                dump_write_id(&mut out, *id);
+                dump_write_count(&mut out, fields.len())?;
+                for (field, value) in fields.iter() {
+                    dump_write_bytes(&mut out, field)?;
+                    dump_write_bytes(&mut out, value)?;
+                }
+            }
+            dump_write_count(&mut out, stream.groups.len())?;
+            for (name, group) in &stream.groups {
+                dump_write_bytes(&mut out, name)?;
+                dump_write_id(&mut out, group.last_delivered);
+                match group.entries_read {
+                    Some(entries_read) => {
+                        out.extend_from_slice(&[1]);
+                        out.extend_from_slice(&entries_read.to_be_bytes());
+                    }
+                    None => out.extend_from_slice(&[0]),
+                }
+                dump_write_count(&mut out, group.pel.len())?;
+                for (id, pending) in &group.pel {
+                    dump_write_id(&mut out, *id);
+                    dump_write_bytes(&mut out, &pending.consumer)?;
+                    out.extend_from_slice(&pending.delivery_ms.to_be_bytes());
+                    out.extend_from_slice(&pending.count.to_be_bytes());
+                }
+                dump_write_count(&mut out, group.consumers.len())?;
+                for (consumer_name, consumer) in &group.consumers {
+                    dump_write_bytes(&mut out, consumer_name)?;
+                    out.extend_from_slice(&consumer.seen_ms.to_be_bytes());
+                    out.extend_from_slice(&consumer.active_ms.to_be_bytes());
+                    dump_write_count(&mut out, consumer.pel.len())?;
+                    for id in &consumer.pel {
+                        dump_write_id(&mut out, *id);
+                    }
+                }
+            }
+        }
     }
     let checksum = dump_checksum(&out);
     out.extend_from_slice(&checksum.to_be_bytes());
     Ok(out.freeze())
+}
+
+fn dump_write_id(out: &mut BytesMut, id: crate::stream::StreamId) {
+    out.extend_from_slice(&id.ms.to_be_bytes());
+    out.extend_from_slice(&id.seq.to_be_bytes());
 }
 
 fn dump_write_count(out: &mut BytesMut, count: usize) -> Result<(), String> {
@@ -1379,6 +1607,127 @@ fn decode_dump_payload(payload: &[u8]) -> Result<(Value, Option<u64>), String> {
             }
             Value::ZSet(values)
         }
+        4 => {
+            let read_id = |reader: &mut DumpReader<'_>| {
+                Some(crate::stream::StreamId {
+                    ms: reader.u64()?,
+                    seq: reader.u64()?,
+                })
+            };
+            let last_id = read_id(&mut reader).ok_or_else(|| INVALID.to_string())?;
+            let entries_added = reader.u64().ok_or_else(|| INVALID.to_string())?;
+            let max_deleted_id = read_id(&mut reader).ok_or_else(|| INVALID.to_string())?;
+            let count = reader.count().ok_or_else(|| INVALID.to_string())?;
+            let mut stream = crate::stream::Stream {
+                last_id,
+                entries_added,
+                max_deleted_id,
+                ..crate::stream::Stream::default()
+            };
+            for _ in 0..count {
+                let id = read_id(&mut reader).ok_or_else(|| INVALID.to_string())?;
+                let fields_count = reader.count().ok_or_else(|| INVALID.to_string())?;
+                let mut fields = Vec::with_capacity(fields_count);
+                for _ in 0..fields_count {
+                    fields.push((
+                        Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?),
+                        Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?),
+                    ));
+                }
+                if stream
+                    .entries
+                    .insert(id, fields.into_boxed_slice())
+                    .is_some()
+                {
+                    return Err(INVALID.into());
+                }
+            }
+            let groups_count = reader.count().ok_or_else(|| INVALID.to_string())?;
+            for _ in 0..groups_count {
+                let name =
+                    Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?);
+                let last_delivered = read_id(&mut reader).ok_or_else(|| INVALID.to_string())?;
+                let entries_read = match reader.byte().ok_or_else(|| INVALID.to_string())? {
+                    0 => None,
+                    1 => Some(reader.u64().ok_or_else(|| INVALID.to_string())?),
+                    _ => return Err(INVALID.into()),
+                };
+                let pel_count = reader.count().ok_or_else(|| INVALID.to_string())?;
+                let mut pel = std::collections::BTreeMap::new();
+                for _ in 0..pel_count {
+                    let id = read_id(&mut reader).ok_or_else(|| INVALID.to_string())?;
+                    let consumer =
+                        Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?);
+                    let delivery_ms = reader.u64().ok_or_else(|| INVALID.to_string())?;
+                    let count = reader.u64().ok_or_else(|| INVALID.to_string())?;
+                    if pel
+                        .insert(
+                            id,
+                            crate::stream::Pending {
+                                consumer,
+                                delivery_ms,
+                                count,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(INVALID.into());
+                    }
+                }
+                let consumers_count = reader.count().ok_or_else(|| INVALID.to_string())?;
+                let mut consumers = std::collections::BTreeMap::new();
+                for _ in 0..consumers_count {
+                    let consumer_name =
+                        Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?);
+                    let seen_ms = reader.u64().ok_or_else(|| INVALID.to_string())?;
+                    let active_ms = reader.u64().ok_or_else(|| INVALID.to_string())?;
+                    let consumer_pel_count = reader.count().ok_or_else(|| INVALID.to_string())?;
+                    let mut consumer_pel = std::collections::BTreeSet::new();
+                    for _ in 0..consumer_pel_count {
+                        if !consumer_pel
+                            .insert(read_id(&mut reader).ok_or_else(|| INVALID.to_string())?)
+                        {
+                            return Err(INVALID.into());
+                        }
+                    }
+                    if consumers
+                        .insert(
+                            consumer_name,
+                            crate::stream::Consumer {
+                                seen_ms,
+                                active_ms,
+                                pel: consumer_pel,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(INVALID.into());
+                    }
+                }
+                if stream
+                    .groups
+                    .insert(
+                        name,
+                        crate::stream::Group {
+                            last_delivered,
+                            entries_read,
+                            pel,
+                            consumers,
+                        },
+                    )
+                    .is_some()
+                {
+                    return Err(INVALID.into());
+                }
+            }
+            if !stream.pel_is_partitioned()
+                || stream.entries.keys().any(|id| *id > stream.last_id)
+                || stream.entries_added < stream.entries.len() as u64
+            {
+                return Err(INVALID.into());
+            }
+            Value::Stream(Box::new(stream))
+        }
         _ => return Err(INVALID.into()),
     };
     if reader.pos != reader.bytes.len() {
@@ -1483,6 +1832,14 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
                 | b"ZREMRANGEBYSCORE"
                 | b"ZREMRANGEBYRANK"
                 | b"ZREMRANGEBYLEX"
+                | b"XADD"
+                | b"XDEL"
+                | b"XTRIM"
+                | b"XGROUP"
+                | b"XREADGROUP"
+                | b"XACK"
+                | b"XCLAIM"
+                | b"XAUTOCLAIM"
                 | b"EXPIRE"
                 | b"PEXPIRE"
                 | b"PERSIST"
@@ -1532,6 +1889,9 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
     }
     if is_zset_command(name) {
         return validate_zset_command(name, a);
+    }
+    if is_stream_command(name) {
+        return validate_stream_command(name, a);
     }
     match name {
         b"PING" => arity(a, a.len() <= 2),
@@ -1795,6 +2155,26 @@ fn validate_zset_command(name: &[u8], args: &[Bytes]) -> R {
 
 fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
     match name {
+        b"MSET" => (a[1..].iter().step_by(2).cloned().collect(), false),
+        b"XREAD" | b"XREADGROUP" => {
+            let Some(streams) = a
+                .iter()
+                .position(|arg| arg.eq_ignore_ascii_case(b"STREAMS"))
+            else {
+                return (Vec::new(), false);
+            };
+            let remaining = a.len().saturating_sub(streams + 1);
+            if remaining == 0 || remaining % 2 != 0 {
+                return (Vec::new(), false);
+            }
+            let count = remaining / 2;
+            (a[streams + 1..streams + 1 + count].to_vec(), false)
+        }
+        b"XGROUP" | b"XINFO" => (a.get(2).cloned().into_iter().collect(), false),
+        b"XADD" | b"XLEN" | b"XRANGE" | b"XREVRANGE" | b"XDEL" | b"XTRIM" | b"XACK"
+        | b"XPENDING" | b"XCLAIM" | b"XAUTOCLAIM" => {
+            (a.get(1).cloned().into_iter().collect(), false)
+        }
         b"SET" | b"GET" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"PEXPIRE"
         | b"PERSIST" | b"TTL" | b"PTTL" | b"TYPE" | b"HSET" | b"HSETNX" | b"HGET" | b"HMGET"
         | b"HDEL" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS" | b"HVALS" | b"HSTRLEN"
@@ -1832,10 +2212,6 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
             }
             None => (Vec::new(), false),
         },
-        b"MSET" => (
-            a[1..].chunks(2).map(|pair| pair[0].clone()).collect(),
-            false,
-        ),
         b"DBSIZE" | b"INFO" | b"DEBUG" | b"FLUSHALL" | b"FLUSHDB" => (Vec::new(), true),
         _ => (Vec::new(), false),
     }
@@ -1907,8 +2283,13 @@ fn exec_transaction(
     for args in &multi.commands {
         let name = args[0].to_vec().to_ascii_uppercase();
         match &name[..] {
+            b"SET" | b"RESTORE" | b"EXPIRE" | b"PEXPIRE" => ready.push(args[1].clone()),
+            b"DEL" | b"UNLINK" => ready.extend(args[1..].iter().cloned()),
+            b"MSET" => ready.extend(args[1..].iter().step_by(2).cloned()),
             b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" => ready.push(args[1].clone()),
             b"ZADD" | b"ZINCRBY" => ready.push(args[1].clone()),
+            b"XADD" | b"XDEL" | b"XTRIM" => ready.push(args[1].clone()),
+            b"XGROUP" => ready.push(args[2].clone()),
             b"LMOVE" | b"BLMOVE" => ready.push(args[2].clone()),
             _ => {}
         }
@@ -1939,6 +2320,1245 @@ fn emit_zset_values(out: &mut BytesMut, values: Vec<(Bytes, f64)>, with_scores: 
     }
 }
 
+fn stream_id_text(id: crate::stream::StreamId) -> String {
+    format!("{}-{}", id.ms, id.seq)
+}
+
+fn parse_stream_id(value: &[u8]) -> Result<crate::stream::StreamId, String> {
+    crate::stream::StreamId::parse(value)
+        .or_else(|| {
+            std::str::from_utf8(value)
+                .ok()?
+                .parse::<u64>()
+                .ok()
+                .map(|ms| crate::stream::StreamId { ms, seq: 0 })
+        })
+        .ok_or_else(|| "ERR Invalid stream ID specified as stream command argument".into())
+}
+
+fn parse_range_bound(
+    value: &[u8],
+    lower: bool,
+) -> Result<Option<(crate::stream::StreamId, bool)>, String> {
+    if (lower && value == b"-") || (!lower && value == b"+") {
+        return Ok(None);
+    }
+    let exclusive = value.first() == Some(&b'(');
+    let value = if exclusive { &value[1..] } else { value };
+    Ok(Some((parse_stream_id(value)?, exclusive)))
+}
+
+fn stream_count(value: &[u8]) -> Result<usize, String> {
+    let count = int_arg(value)?;
+    usize::try_from(count).map_err(|_| "ERR value is out of range, must be positive".into())
+}
+
+fn validate_stream_command(name: &[u8], a: &[Bytes]) -> R {
+    match name {
+        b"XADD" => {
+            arity(a, a.len() >= 5)?;
+            let mut index = 2;
+            loop {
+                if index >= a.len() {
+                    return Err("ERR syntax error".into());
+                }
+                if a[index].eq_ignore_ascii_case(b"NOMKSTREAM") {
+                    index += 1;
+                } else if a[index].eq_ignore_ascii_case(b"MAXLEN")
+                    || a[index].eq_ignore_ascii_case(b"MINID")
+                {
+                    let is_maxlen = a[index].eq_ignore_ascii_case(b"MAXLEN");
+                    index += 1;
+                    if a.get(index)
+                        .is_some_and(|v| v.as_ref() == b"=" || v.as_ref() == b"~")
+                    {
+                        index += 1;
+                    }
+                    let threshold = a.get(index).ok_or("ERR syntax error")?;
+                    if is_maxlen {
+                        stream_count(threshold)?;
+                    } else {
+                        parse_stream_id(threshold)?;
+                    }
+                    index += 1;
+                    if a.get(index)
+                        .is_some_and(|v| v.eq_ignore_ascii_case(b"LIMIT"))
+                    {
+                        stream_count(a.get(index + 1).ok_or("ERR syntax error")?)?;
+                        index += 2;
+                    }
+                } else {
+                    break;
+                }
+            }
+            arity(a, a.len() >= index + 3 && (a.len() - index - 1) % 2 == 0)?;
+            crate::stream::StreamId::parse_spec(&a[index])
+                .ok_or("ERR Invalid stream ID specified as stream command argument")?;
+            Ok(())
+        }
+        b"XLEN" => arity(a, a.len() == 2),
+        b"XRANGE" | b"XREVRANGE" => {
+            arity(a, a.len() >= 4)?;
+            parse_range_bound(&a[2], name == b"XRANGE")?;
+            parse_range_bound(&a[3], name == b"XREVRANGE")?;
+            let mut index = 4;
+            while index < a.len() {
+                if a[index].eq_ignore_ascii_case(b"COUNT") && index + 1 < a.len() {
+                    stream_count(&a[index + 1])?;
+                    index += 2;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+            }
+            Ok(())
+        }
+        b"XDEL" | b"XACK" => {
+            let minimum = if name == b"XDEL" { 3 } else { 4 };
+            arity(a, a.len() >= minimum)?;
+            let start = if name == b"XDEL" { 2 } else { 3 };
+            for id in &a[start..] {
+                parse_stream_id(id)?;
+            }
+            Ok(())
+        }
+        b"XTRIM" => {
+            arity(a, a.len() >= 4)?;
+            if a[2].eq_ignore_ascii_case(b"MAXLEN") {
+                let mut index = 3;
+                if a.get(index)
+                    .is_some_and(|v| v.as_ref() == b"=" || v.as_ref() == b"~")
+                {
+                    index += 1;
+                }
+                stream_count(a.get(index).ok_or("ERR syntax error")?)?;
+                index += 1;
+                if a.get(index)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(b"LIMIT"))
+                {
+                    stream_count(a.get(index + 1).ok_or("ERR syntax error")?)?;
+                    index += 2;
+                }
+                arity(a, index == a.len())
+            } else if a[2].eq_ignore_ascii_case(b"MINID") {
+                let mut index = 3;
+                if a.get(index)
+                    .is_some_and(|v| v.as_ref() == b"=" || v.as_ref() == b"~")
+                {
+                    index += 1;
+                }
+                parse_stream_id(a.get(index).ok_or("ERR syntax error")?)?;
+                index += 1;
+                if a.get(index)
+                    .is_some_and(|v| v.eq_ignore_ascii_case(b"LIMIT"))
+                {
+                    stream_count(a.get(index + 1).ok_or("ERR syntax error")?)?;
+                    index += 2;
+                }
+                arity(a, index == a.len())
+            } else {
+                Err("ERR syntax error".into())
+            }
+        }
+        b"XGROUP" => {
+            arity(a, a.len() >= 2)?;
+            match a[1].to_ascii_uppercase().as_slice() {
+                b"CREATE" => arity(a, a.len() >= 5),
+                b"SETID" => arity(a, a.len() >= 5),
+                b"DESTROY" => arity(a, a.len() == 4),
+                b"CREATECONSUMER" | b"DELCONSUMER" => arity(a, a.len() == 5),
+                _ => Err("ERR syntax error".into()),
+            }
+        }
+        b"XREAD" | b"XREADGROUP" => {
+            let options_at = if name == b"XREADGROUP" {
+                arity(a, a.len() >= 7 && a[1].eq_ignore_ascii_case(b"GROUP"))?;
+                4
+            } else {
+                1
+            };
+            let Some(streams_at) = a
+                .iter()
+                .enumerate()
+                .skip(options_at)
+                .find_map(|(i, arg)| arg.eq_ignore_ascii_case(b"STREAMS").then_some(i))
+            else {
+                return Err("ERR syntax error".into());
+            };
+            let (keys, ids) = stream_keys_and_ids(a, streams_at)?;
+            if keys.is_empty() || keys.len() != ids.len() {
+                return Err("ERR syntax error".into());
+            }
+            for id in ids {
+                if id.as_ref() != b"$" && id.as_ref() != b"+" && id.as_ref() != b">" {
+                    parse_stream_id(&id)?;
+                }
+            }
+            Ok(())
+        }
+        b"XPENDING" => arity(a, a.len() >= 3),
+        b"XCLAIM" => arity(a, a.len() >= 6),
+        b"XAUTOCLAIM" => arity(a, a.len() >= 6),
+        b"XINFO" => arity(a, a.len() >= 3),
+        _ => Err("ERR unknown command".into()),
+    }
+}
+
+fn emit_stream_entries(out: &mut BytesMut, entries: &[crate::stream::StreamEntry]) {
+    resp::array_len(out, entries.len());
+    for (id, fields) in entries {
+        resp::array_len(out, 2);
+        resp::bulk(out, stream_id_text(*id).as_bytes());
+        resp::array_len(out, fields.len() * 2);
+        for (field, value) in fields.iter() {
+            resp::bulk(out, field);
+            resp::bulk(out, value);
+        }
+    }
+}
+
+fn trim_stream(
+    txn: &mut Txn<'_>,
+    key: &[u8],
+    max_len: Option<(usize, Option<usize>)>,
+    min_id: Option<(crate::stream::StreamId, Option<usize>)>,
+    now: Instant,
+) -> Result<usize, String> {
+    let ids = txn
+        .with_stream(key, now, |stream| {
+            stream.map_or_else(Vec::new, |stream| match (max_len, min_id) {
+                (Some((max_len, limit)), _) => stream.trim_maxlen(max_len, limit),
+                (_, Some((min_id, limit))) => stream.trim_minid(min_id, limit),
+                _ => Vec::new(),
+            })
+        })
+        .map_err(store_err)?;
+    txn.stream_delete_ids(key, &ids, now).map_err(store_err)
+}
+
+fn execute_stream_command(
+    name: &[u8],
+    a: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut BytesMut,
+) -> R {
+    let now = cx.now;
+    let now_ms = clock().unix_ms(now);
+    match name {
+        b"XADD" => {
+            arity(a, a.len() >= 5)?;
+            let mut index = 2;
+            let mut no_mkstream = false;
+            let mut max_len = None;
+            let mut min_id = None;
+            let syntax = || "ERR syntax error".to_string();
+            loop {
+                if index >= a.len() {
+                    return Err(syntax());
+                }
+                if a[index].eq_ignore_ascii_case(b"NOMKSTREAM") && !no_mkstream {
+                    no_mkstream = true;
+                    index += 1;
+                } else if a[index].eq_ignore_ascii_case(b"MAXLEN")
+                    || a[index].eq_ignore_ascii_case(b"MINID")
+                {
+                    if max_len.is_some() || min_id.is_some() {
+                        return Err(syntax());
+                    }
+                    let is_maxlen = a[index].eq_ignore_ascii_case(b"MAXLEN");
+                    index += 1;
+                    if a.get(index)
+                        .is_some_and(|v| v.as_ref() == b"=" || v.as_ref() == b"~")
+                    {
+                        index += 1;
+                    }
+                    let threshold = a.get(index).ok_or_else(syntax)?;
+                    if is_maxlen {
+                        max_len = Some((stream_count(threshold)?, None));
+                    } else {
+                        min_id = Some((parse_stream_id(threshold)?, None));
+                    }
+                    index += 1;
+                    if a.get(index)
+                        .is_some_and(|v| v.eq_ignore_ascii_case(b"LIMIT"))
+                    {
+                        let limit = stream_count(a.get(index + 1).ok_or_else(syntax)?)?;
+                        if let Some((max, _)) = max_len {
+                            max_len = Some((max, Some(limit)));
+                        }
+                        if let Some((min, _)) = min_id {
+                            min_id = Some((min, Some(limit)));
+                        }
+                        index += 2;
+                    }
+                } else {
+                    break;
+                }
+            }
+            arity(a, a.len() >= index + 3 && (a.len() - index - 1) % 2 == 0)?;
+            let spec = crate::stream::StreamId::parse_spec(&a[index])
+                .ok_or("ERR Invalid stream ID specified as stream command argument")?;
+            let key = a[1].clone();
+            if no_mkstream
+                && !txn
+                    .with_stream(&key, now, |stream| stream.is_some())
+                    .map_err(store_err)?
+            {
+                resp::null(out);
+                return Ok(());
+            }
+            let fields = a[index + 1..]
+                .chunks(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            let id = txn
+                .stream_add(key.clone(), spec, fields, now_ms, now)
+                .map_err(store_err)?;
+            if max_len.is_some() || min_id.is_some() {
+                trim_stream(txn, &key, max_len, min_id, now)?;
+            }
+            resp::bulk(out, stream_id_text(id).as_bytes());
+        }
+        b"XLEN" => {
+            arity(a, a.len() == 2)?;
+            let len = txn
+                .with_stream(&a[1], now, |stream| {
+                    stream.map_or(0, |stream| stream.entries.len())
+                })
+                .map_err(store_err)?;
+            resp::int(out, len as i64);
+        }
+        b"XRANGE" | b"XREVRANGE" => {
+            arity(a, a.len() >= 4)?;
+            let reverse = name == b"XREVRANGE";
+            let (min, max) = if reverse {
+                (
+                    parse_range_bound(&a[3], true)?,
+                    parse_range_bound(&a[2], false)?,
+                )
+            } else {
+                (
+                    parse_range_bound(&a[2], true)?,
+                    parse_range_bound(&a[3], false)?,
+                )
+            };
+            let mut count = None;
+            let mut index = 4;
+            while index < a.len() {
+                if a[index].eq_ignore_ascii_case(b"COUNT") && count.is_none() {
+                    count = Some(stream_count(a.get(index + 1).ok_or("ERR syntax error")?)?);
+                    index += 2;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+            }
+            let entries = txn
+                .with_stream(&a[1], now, |stream| {
+                    stream.map_or_else(Vec::new, |stream| stream.range(min, max, reverse, count))
+                })
+                .map_err(store_err)?;
+            emit_stream_entries(out, &entries);
+        }
+        b"XDEL" => {
+            arity(a, a.len() >= 3)?;
+            let ids = a[2..]
+                .iter()
+                .map(|id| parse_stream_id(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            let deleted = txn.stream_delete_ids(&a[1], &ids, now).map_err(store_err)?;
+            resp::int(out, deleted as i64);
+        }
+        b"XTRIM" => {
+            arity(a, a.len() >= 4)?;
+            let is_maxlen = if a[2].eq_ignore_ascii_case(b"MAXLEN") {
+                true
+            } else if a[2].eq_ignore_ascii_case(b"MINID") {
+                false
+            } else {
+                return Err("ERR syntax error".into());
+            };
+            let mut index = 3;
+            if a.get(index)
+                .is_some_and(|v| v.as_ref() == b"=" || v.as_ref() == b"~")
+            {
+                index += 1;
+            }
+            let threshold = a.get(index).ok_or("ERR syntax error")?;
+            index += 1;
+            let limit = if a
+                .get(index)
+                .is_some_and(|v| v.eq_ignore_ascii_case(b"LIMIT"))
+            {
+                index += 1;
+                Some(stream_count(a.get(index).ok_or("ERR syntax error")?)?)
+            } else {
+                None
+            };
+            arity(a, index == a.len())?;
+            let removed = if is_maxlen {
+                trim_stream(
+                    txn,
+                    &a[1],
+                    Some((stream_count(threshold)?, limit)),
+                    None,
+                    now,
+                )?
+            } else {
+                trim_stream(
+                    txn,
+                    &a[1],
+                    None,
+                    Some((parse_stream_id(threshold)?, limit)),
+                    now,
+                )?
+            };
+            resp::int(out, removed as i64);
+        }
+        _ => return execute_stream_group_read_command(name, a, txn, out, now, now_ms),
+    }
+    Ok(())
+}
+
+fn group_start_id(
+    value: &[u8],
+    current: crate::stream::StreamId,
+) -> Result<crate::stream::StreamId, String> {
+    if value == b"$" {
+        Ok(current)
+    } else if value == b"0" {
+        Ok(crate::stream::StreamId::ZERO)
+    } else {
+        parse_stream_id(value)
+    }
+}
+
+fn execute_stream_group_read_command(
+    name: &[u8],
+    a: &[Bytes],
+    txn: &mut Txn<'_>,
+    out: &mut BytesMut,
+    now: Instant,
+    now_ms: u64,
+) -> R {
+    match name {
+        b"XGROUP" => {
+            arity(a, a.len() >= 2)?;
+            let sub = a[1].to_ascii_uppercase();
+            match sub.as_slice() {
+                b"CREATE" => {
+                    arity(a, a.len() >= 5)?;
+                    let mut mkstream = false;
+                    let mut entries_read = None;
+                    let mut index = 5;
+                    while index < a.len() {
+                        if a[index].eq_ignore_ascii_case(b"MKSTREAM") && !mkstream {
+                            mkstream = true;
+                            index += 1;
+                        } else if a[index].eq_ignore_ascii_case(b"ENTRIESREAD")
+                            && entries_read.is_none()
+                        {
+                            let value = int_arg(a.get(index + 1).ok_or("ERR syntax error")?)?;
+                            entries_read = Some(
+                                u64::try_from(value)
+                                    .map_err(|_| "ERR value is out of range, must be positive")?,
+                            );
+                            index += 2;
+                        } else {
+                            return Err("ERR syntax error".into());
+                        }
+                    }
+                    let id = if a[4].as_ref() == b"$" {
+                        txn.with_stream(&a[2], now, |stream| {
+                            stream.map_or(crate::stream::StreamId::ZERO, |s| s.last_id)
+                        })
+                        .map_err(store_err)?
+                    } else {
+                        group_start_id(&a[4], crate::stream::StreamId::ZERO)?
+                    };
+                    if !mkstream
+                        && !txn
+                            .with_stream(&a[2], now, |stream| stream.is_some())
+                            .map_err(store_err)?
+                    {
+                        return Err(
+                            "ERR The XGROUP subcommand requires the key to exist. Note that you can use XGROUP CREATE with the MKSTREAM option to create it."
+                                .into(),
+                        );
+                    }
+                    if !txn
+                        .stream_create_group(
+                            a[2].clone(),
+                            a[3].clone(),
+                            id,
+                            entries_read,
+                            mkstream,
+                            now,
+                        )
+                        .map_err(|error| match error {
+                            StoreError::BusyKey => {
+                                "BUSYGROUP Consumer Group name already exists".into()
+                            }
+                            other => store_err(other),
+                        })?
+                    {
+                        return Err("BUSYGROUP Consumer Group name already exists".into());
+                    }
+                    resp::simple(out, "OK");
+                }
+                b"SETID" => {
+                    arity(a, a.len() >= 5)?;
+                    let current = txn
+                        .with_stream(&a[2], now, |stream| {
+                            stream.map_or(crate::stream::StreamId::ZERO, |s| s.last_id)
+                        })
+                        .map_err(store_err)?;
+                    let id = group_start_id(&a[4], current)?;
+                    let mut entries_read = None;
+                    let mut index = 5;
+                    if index < a.len() {
+                        if a[index].eq_ignore_ascii_case(b"ENTRIESREAD") && index + 1 < a.len() {
+                            entries_read = Some(
+                                u64::try_from(int_arg(&a[index + 1])?)
+                                    .map_err(|_| "ERR value is out of range, must be positive")?,
+                            );
+                            index += 2;
+                        } else {
+                            return Err("ERR syntax error".into());
+                        }
+                    }
+                    arity(a, index == a.len())?;
+                    txn.stream_group_set_id(&a[2], &a[3], id, entries_read, now)
+                        .map_err(store_err)?;
+                    resp::simple(out, "OK");
+                }
+                b"DESTROY" => {
+                    arity(a, a.len() == 4)?;
+                    let destroyed = txn
+                        .stream_group_destroy(&a[2], &a[3], now)
+                        .map_err(store_err)?;
+                    resp::int(out, i64::from(destroyed));
+                }
+                b"CREATECONSUMER" => {
+                    arity(a, a.len() == 5)?;
+                    let created = txn
+                        .stream_create_consumer(&a[2], &a[3], a[4].clone(), now_ms, now)
+                        .map_err(store_err)?;
+                    resp::int(out, i64::from(created));
+                }
+                b"DELCONSUMER" => {
+                    arity(a, a.len() == 5)?;
+                    let deleted = txn
+                        .stream_delete_consumer(&a[2], &a[3], &a[4], now)
+                        .map_err(store_err)?
+                        .unwrap_or(0);
+                    resp::int(out, deleted as i64);
+                }
+                _ => return Err("ERR syntax error".into()),
+            }
+        }
+        b"XACK" => {
+            arity(a, a.len() >= 4)?;
+            let ids = a[3..]
+                .iter()
+                .map(|id| parse_stream_id(id))
+                .collect::<Result<Vec<_>, _>>()?;
+            let acked = txn.stream_ack(&a[1], &a[2], &ids, now).map_err(store_err)?;
+            resp::int(out, acked as i64);
+        }
+        b"XPENDING" => {
+            arity(a, a.len() >= 3)?;
+            let rows: Option<Vec<(crate::stream::StreamId, crate::stream::Pending)>> = txn
+                .with_stream(&a[1], now, |stream| {
+                    stream
+                        .and_then(|stream| stream.groups.get(&a[2]))
+                        .map(|group| group.pel.iter().map(|(id, p)| (*id, p.clone())).collect())
+                })
+                .map_err(store_err)?;
+            let Some(rows) = rows else {
+                resp::array_len(out, 4);
+                resp::int(out, 0);
+                resp::null(out);
+                resp::null(out);
+                resp::array_len(out, 0);
+                return Ok(());
+            };
+            if a.len() == 3 {
+                let mut consumers = std::collections::BTreeMap::<Bytes, usize>::new();
+                for (_, pending) in &rows {
+                    *consumers.entry(pending.consumer.clone()).or_default() += 1;
+                }
+                resp::array_len(out, 4);
+                resp::int(out, rows.len() as i64);
+                if let Some((id, _)) = rows.first() {
+                    resp::bulk(out, stream_id_text(*id).as_bytes());
+                } else {
+                    resp::null(out);
+                }
+                if let Some((id, _)) = rows.last() {
+                    resp::bulk(out, stream_id_text(*id).as_bytes());
+                } else {
+                    resp::null(out);
+                }
+                resp::array_len(out, consumers.len());
+                for (consumer, count) in consumers {
+                    resp::array_len(out, 2);
+                    resp::bulk(out, &consumer);
+                    let mut buffer = itoa::Buffer::new();
+                    resp::bulk(out, buffer.format(count).as_bytes());
+                }
+            } else {
+                let mut index = 3;
+                let idle = if a
+                    .get(index)
+                    .is_some_and(|value| value.eq_ignore_ascii_case(b"IDLE"))
+                {
+                    index += 1;
+                    let ms = stream_count(a.get(index).ok_or("ERR syntax error")?)? as u64;
+                    index += 1;
+                    Some(ms)
+                } else {
+                    None
+                };
+                arity(a, a.len() == index + 3 || a.len() == index + 4)?;
+                let min = parse_range_bound(&a[index], true)?;
+                let max = parse_range_bound(&a[index + 1], false)?;
+                let count = stream_count(&a[index + 2])?;
+                let consumer_filter = a.get(index + 3);
+                let rows: Vec<_> =
+                    rows.into_iter()
+                        .filter(|(id, pending)| {
+                            min.map_or(
+                                true,
+                                |(bound, exclusive)| {
+                                    if exclusive {
+                                        *id > bound
+                                    } else {
+                                        *id >= bound
+                                    }
+                                },
+                            ) && max.map_or(true, |(bound, exclusive)| {
+                                if exclusive {
+                                    *id < bound
+                                } else {
+                                    *id <= bound
+                                }
+                            }) && idle.map_or(true, |idle| {
+                                now_ms.saturating_sub(pending.delivery_ms) >= idle
+                            }) && consumer_filter
+                                .map_or(true, |consumer| pending.consumer.as_ref() == &consumer[..])
+                        })
+                        .take(count)
+                        .collect();
+                resp::array_len(out, rows.len());
+                for (id, pending) in rows {
+                    resp::array_len(out, 4);
+                    resp::bulk(out, stream_id_text(id).as_bytes());
+                    resp::bulk(out, &pending.consumer);
+                    resp::int(
+                        out,
+                        now_ms
+                            .saturating_sub(pending.delivery_ms)
+                            .min(i64::MAX as u64) as i64,
+                    );
+                    resp::int(out, pending.count.min(i64::MAX as u64) as i64);
+                }
+            }
+        }
+        b"XREAD" | b"XREADGROUP" => {
+            return execute_stream_read(name, a, txn, out, now, now_ms);
+        }
+        b"XCLAIM" | b"XAUTOCLAIM" | b"XINFO" => {
+            return execute_stream_claim_info(name, a, txn, out, now, now_ms);
+        }
+        _ => return Err("ERR unknown command".into()),
+    }
+    Ok(())
+}
+
+fn stream_keys_and_ids(a: &[Bytes], streams_at: usize) -> Result<(Vec<Bytes>, Vec<Bytes>), String> {
+    let remaining = a.len().saturating_sub(streams_at + 1);
+    if remaining == 0 || remaining % 2 != 0 {
+        return Err("ERR syntax error".into());
+    }
+    let count = remaining / 2;
+    Ok((
+        a[streams_at + 1..streams_at + 1 + count].to_vec(),
+        a[streams_at + 1 + count..].to_vec(),
+    ))
+}
+
+fn execute_stream_read(
+    name: &[u8],
+    a: &[Bytes],
+    txn: &mut Txn<'_>,
+    out: &mut BytesMut,
+    now: Instant,
+    now_ms: u64,
+) -> R {
+    let is_group = name == b"XREADGROUP";
+    let (group_name, consumer_name, option_start) = if is_group {
+        arity(a, a.len() >= 7 && a[1].eq_ignore_ascii_case(b"GROUP"))?;
+        (Some(a[2].clone()), Some(a[3].clone()), 4)
+    } else {
+        (None, None, 1)
+    };
+    let Some(streams_at) = a
+        .iter()
+        .enumerate()
+        .skip(option_start)
+        .find_map(|(index, arg)| arg.eq_ignore_ascii_case(b"STREAMS").then_some(index))
+    else {
+        return Err("ERR syntax error".into());
+    };
+    let (keys, ids) = stream_keys_and_ids(a, streams_at)?;
+    let mut count = None;
+    let mut noack = false;
+    let mut index = option_start;
+    while index < streams_at {
+        if a[index].eq_ignore_ascii_case(b"COUNT") && count.is_none() {
+            count = Some(stream_count(a.get(index + 1).ok_or("ERR syntax error")?)?);
+            index += 2;
+        } else if a[index].eq_ignore_ascii_case(b"BLOCK") {
+            let _ = blocking_timeout(a.get(index + 1).ok_or("ERR syntax error")?)?;
+            index += 2;
+        } else if is_group && a[index].eq_ignore_ascii_case(b"NOACK") && !noack {
+            noack = true;
+            index += 1;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    let mut response = Vec::new();
+    for (key, id_arg) in keys.iter().zip(ids) {
+        if is_group {
+            let group = group_name.as_ref().expect("group command has a group");
+            let consumer = consumer_name
+                .as_ref()
+                .expect("group command has a consumer");
+            let _ = txn
+                .stream_create_consumer(key, group, consumer.clone(), now_ms, now)
+                .map_err(|error| group_error(error, key, group))?;
+            let group_state = txn
+                .with_stream(key, now, |stream| {
+                    stream.and_then(|stream| stream.groups.get(group)).cloned()
+                })
+                .map_err(store_err)?
+                .ok_or_else(|| group_error(StoreError::NoGroup, key, group))?;
+            if id_arg.as_ref() == b">" {
+                let entries = txn
+                    .with_stream(key, now, |stream| {
+                        stream.map_or_else(Vec::new, |stream| {
+                            stream.range(
+                                Some((group_state.last_delivered, true)),
+                                None,
+                                false,
+                                count,
+                            )
+                        })
+                    })
+                    .map_err(store_err)?;
+                if !entries.is_empty() {
+                    let delivered_ids = if noack {
+                        Vec::new()
+                    } else {
+                        entries.iter().map(|(id, _)| *id).collect()
+                    };
+                    let last_delivered = entries
+                        .last()
+                        .map_or(group_state.last_delivered, |(id, _)| *id);
+                    let entries_read = group_state
+                        .entries_read
+                        .map(|n| n.saturating_add(entries.len() as u64));
+                    txn.stream_deliver(
+                        key,
+                        group,
+                        consumer.clone(),
+                        &delivered_ids,
+                        now_ms,
+                        last_delivered,
+                        entries_read,
+                        now,
+                    )
+                    .map_err(|error| group_error(error, key, group))?;
+                    response.push((key, entries));
+                }
+            } else {
+                let bound = parse_range_bound(&id_arg, true)?;
+                let ids = group_state
+                    .consumers
+                    .get(consumer)
+                    .into_iter()
+                    .flat_map(|consumer| consumer.pel.iter())
+                    .filter(|id| {
+                        bound.map_or(true, |(bound, exclusive)| {
+                            if exclusive {
+                                **id > bound
+                            } else {
+                                **id >= bound
+                            }
+                        })
+                    })
+                    .take(count.unwrap_or(usize::MAX))
+                    .filter_map(|id| {
+                        group_state
+                            .pel
+                            .get(id)
+                            .map(|pending| (*id, pending.count + 1))
+                    })
+                    .collect::<Vec<_>>();
+                if !ids.is_empty() {
+                    let claimed = txn
+                        .stream_claim_set(key, group, consumer.clone(), now_ms, &ids, false, now)
+                        .map_err(|error| group_error(error, key, group))?;
+                    let entries = txn
+                        .with_stream(key, now, |stream| {
+                            stream.map_or_else(Vec::new, |stream| {
+                                claimed
+                                    .iter()
+                                    .filter_map(|id| {
+                                        stream.entries.get(id).map(|fields| (*id, fields.clone()))
+                                    })
+                                    .collect()
+                            })
+                        })
+                        .map_err(store_err)?;
+                    if !entries.is_empty() {
+                        response.push((key, entries));
+                    }
+                }
+            }
+        } else {
+            let parsed_id = if id_arg.as_ref() == b"$" || id_arg.as_ref() == b"+" {
+                None
+            } else {
+                Some(parse_stream_id(&id_arg)?)
+            };
+            let entries = txn
+                .with_stream(key, now, |stream| {
+                    let Some(stream) = stream else {
+                        return Vec::new();
+                    };
+                    if id_arg.as_ref() == b"+" {
+                        return stream
+                            .entries
+                            .last_key_value()
+                            .map(|(id, fields)| vec![(*id, fields.clone())])
+                            .unwrap_or_default();
+                    }
+                    let boundary = if id_arg.as_ref() == b"$" {
+                        stream.last_id
+                    } else {
+                        parsed_id.expect("stream ID was parsed before reading")
+                    };
+                    stream.range(Some((boundary, true)), None, false, count)
+                })
+                .map_err(store_err)?;
+            if !entries.is_empty() {
+                response.push((key, entries));
+            }
+        }
+    }
+    if response.is_empty() {
+        resp::null_array(out);
+        return Ok(());
+    }
+    resp::array_len(out, response.len());
+    for (key, entries) in response {
+        resp::array_len(out, 2);
+        resp::bulk(out, key);
+        emit_stream_entries(out, &entries);
+    }
+    Ok(())
+}
+
+fn group_error(error: StoreError, key: &[u8], group: &[u8]) -> String {
+    match error {
+        StoreError::NoSuchKey | StoreError::NoGroup => format!(
+            "NOGROUP No such key '{}' or consumer group '{}' in XREADGROUP with GROUP option",
+            String::from_utf8_lossy(key),
+            String::from_utf8_lossy(group)
+        ),
+        other => store_err(other),
+    }
+}
+
+fn execute_stream_claim_info(
+    name: &[u8],
+    a: &[Bytes],
+    txn: &mut Txn<'_>,
+    out: &mut BytesMut,
+    now: Instant,
+    now_ms: u64,
+) -> R {
+    match name {
+        b"XCLAIM" => {
+            arity(a, a.len() >= 6)?;
+            let min_idle = stream_count(&a[4])? as u64;
+            let mut index = 5;
+            let mut ids = Vec::new();
+            while index < a.len()
+                && !matches!(
+                    a[index].to_ascii_uppercase().as_slice(),
+                    b"IDLE" | b"TIME" | b"RETRYCOUNT" | b"FORCE" | b"JUSTID" | b"LASTID"
+                )
+            {
+                ids.push(parse_stream_id(&a[index])?);
+                index += 1;
+            }
+            if ids.is_empty() {
+                return Err("ERR syntax error".into());
+            }
+            let mut delivery_ms = now_ms;
+            let mut retry_count = None;
+            let mut force = false;
+            let mut just_id = false;
+            let mut last_id = None;
+            while index < a.len() {
+                if a[index].eq_ignore_ascii_case(b"IDLE") {
+                    delivery_ms = now_ms.saturating_sub(stream_count(
+                        a.get(index + 1).ok_or("ERR syntax error")?,
+                    )? as u64);
+                    index += 2;
+                } else if a[index].eq_ignore_ascii_case(b"TIME") {
+                    delivery_ms =
+                        u64::try_from(int_arg(a.get(index + 1).ok_or("ERR syntax error")?)?)
+                            .map_err(|_| "ERR value is out of range, must be positive")?;
+                    index += 2;
+                } else if a[index].eq_ignore_ascii_case(b"RETRYCOUNT") {
+                    retry_count =
+                        Some(stream_count(a.get(index + 1).ok_or("ERR syntax error")?)? as u64);
+                    index += 2;
+                } else if a[index].eq_ignore_ascii_case(b"FORCE") && !force {
+                    force = true;
+                    index += 1;
+                } else if a[index].eq_ignore_ascii_case(b"JUSTID") && !just_id {
+                    just_id = true;
+                    index += 1;
+                } else if a[index].eq_ignore_ascii_case(b"LASTID") && last_id.is_none() {
+                    last_id = Some(parse_stream_id(
+                        a.get(index + 1).ok_or("ERR syntax error")?,
+                    )?);
+                    index += 2;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+            }
+            let group = txn
+                .with_stream(&a[1], now, |stream| {
+                    stream.and_then(|stream| stream.groups.get(&a[2])).cloned()
+                })
+                .map_err(store_err)?
+                .ok_or_else(|| group_error(StoreError::NoGroup, &a[1], &a[2]))?;
+            let candidates = ids
+                .iter()
+                .filter_map(|id| {
+                    let existing = group.pel.get(id);
+                    let is_entry = txn
+                        .with_stream(&a[1], now, |stream| {
+                            stream.is_some_and(|stream| stream.entries.contains_key(id))
+                        })
+                        .ok()?;
+                    let count = match existing {
+                        Some(pending) if now_ms.saturating_sub(pending.delivery_ms) >= min_idle => {
+                            retry_count.unwrap_or_else(|| {
+                                pending.count.saturating_add(u64::from(!just_id))
+                            })
+                        }
+                        None if force && is_entry => retry_count.unwrap_or(1),
+                        _ => return None,
+                    };
+                    Some((*id, count))
+                })
+                .collect::<Vec<_>>();
+            let claimed = txn
+                .stream_claim_set(
+                    &a[1],
+                    &a[2],
+                    a[3].clone(),
+                    delivery_ms,
+                    &candidates,
+                    force,
+                    now,
+                )
+                .map_err(|error| group_error(error, &a[1], &a[2]))?;
+            if let Some(last_id) = last_id {
+                txn.stream_group_set_id(&a[1], &a[2], last_id, None, now)
+                    .map_err(|error| group_error(error, &a[1], &a[2]))?;
+            }
+            if just_id {
+                resp::array_len(out, claimed.len());
+                for id in claimed {
+                    resp::bulk(out, stream_id_text(id).as_bytes());
+                }
+            } else {
+                let entries = txn
+                    .with_stream(&a[1], now, |stream| {
+                        stream.map_or_else(Vec::new, |stream| {
+                            claimed
+                                .iter()
+                                .filter_map(|id| {
+                                    stream.entries.get(id).map(|fields| (*id, fields.clone()))
+                                })
+                                .collect()
+                        })
+                    })
+                    .map_err(store_err)?;
+                emit_stream_entries(out, &entries);
+            }
+        }
+        b"XAUTOCLAIM" => {
+            arity(a, a.len() >= 6)?;
+            let min_idle = stream_count(&a[4])? as u64;
+            let start = parse_stream_id(&a[5])?;
+            let mut count = 100;
+            let mut just_id = false;
+            let mut index = 6;
+            while index < a.len() {
+                if a[index].eq_ignore_ascii_case(b"COUNT") {
+                    count = stream_count(a.get(index + 1).ok_or("ERR syntax error")?)?;
+                    index += 2;
+                } else if a[index].eq_ignore_ascii_case(b"JUSTID") && !just_id {
+                    just_id = true;
+                    index += 1;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+            }
+            let group = txn
+                .with_stream(&a[1], now, |stream| {
+                    stream.and_then(|stream| stream.groups.get(&a[2])).cloned()
+                })
+                .map_err(store_err)?
+                .ok_or_else(|| group_error(StoreError::NoGroup, &a[1], &a[2]))?;
+            let mut candidates = Vec::new();
+            let mut deleted = Vec::new();
+            for (id, pending) in group.pel.range(start..) {
+                if now_ms.saturating_sub(pending.delivery_ms) < min_idle {
+                    continue;
+                }
+                let exists = txn
+                    .with_stream(&a[1], now, |stream| {
+                        stream.is_some_and(|stream| stream.entries.contains_key(id))
+                    })
+                    .map_err(store_err)?;
+                if exists {
+                    candidates.push((*id, pending.count.saturating_add(u64::from(!just_id))));
+                } else {
+                    deleted.push(*id);
+                }
+                if candidates.len() + deleted.len() >= count {
+                    break;
+                }
+            }
+            if !deleted.is_empty() {
+                txn.stream_ack(&a[1], &a[2], &deleted, now)
+                    .map_err(store_err)?;
+            }
+            let claimed = txn
+                .stream_claim_set(&a[1], &a[2], a[3].clone(), now_ms, &candidates, false, now)
+                .map_err(|error| group_error(error, &a[1], &a[2]))?;
+            let next = if candidates.len() + deleted.len() >= count {
+                candidates
+                    .last()
+                    .map_or(start, |(id, _)| next_stream_id(*id))
+            } else {
+                crate::stream::StreamId::ZERO
+            };
+            resp::array_len(out, 3);
+            resp::bulk(out, stream_id_text(next).as_bytes());
+            if just_id {
+                resp::array_len(out, claimed.len());
+                for id in claimed {
+                    resp::bulk(out, stream_id_text(id).as_bytes());
+                }
+            } else {
+                let entries = txn
+                    .with_stream(&a[1], now, |stream| {
+                        stream.map_or_else(Vec::new, |stream| {
+                            claimed
+                                .iter()
+                                .filter_map(|id| {
+                                    stream.entries.get(id).map(|fields| (*id, fields.clone()))
+                                })
+                                .collect()
+                        })
+                    })
+                    .map_err(store_err)?;
+                emit_stream_entries(out, &entries);
+            }
+            resp::array_len(out, deleted.len());
+            for id in deleted {
+                resp::bulk(out, stream_id_text(id).as_bytes());
+            }
+        }
+        b"XINFO" => {
+            arity(a, a.len() >= 3)?;
+            if a[1].eq_ignore_ascii_case(b"STREAM") {
+                arity(a, a.len() == 3)?;
+                txn.with_stream(&a[2], now, |stream| {
+                    let Some(stream) = stream else {
+                        resp::array_len(out, 0);
+                        return;
+                    };
+                    resp::array_len(out, 20);
+                    stream_info_pair(out, b"length", stream.entries.len() as i64);
+                    stream_info_pair(out, b"radix-tree-keys", stream.entries.len() as i64);
+                    stream_info_pair(
+                        out,
+                        b"radix-tree-nodes",
+                        (stream.entries.len() * 2 + 1) as i64,
+                    );
+                    stream_info_bulk(
+                        out,
+                        b"last-generated-id",
+                        stream_id_text(stream.last_id).as_bytes(),
+                    );
+                    stream_info_bulk(
+                        out,
+                        b"max-deleted-entry-id",
+                        stream_id_text(stream.max_deleted_id).as_bytes(),
+                    );
+                    stream_info_pair(out, b"entries-added", stream.entries_added as i64);
+                    stream_info_bulk(
+                        out,
+                        b"recorded-first-entry-id",
+                        stream
+                            .entries
+                            .first_key_value()
+                            .map_or_else(
+                                || stream_id_text(crate::stream::StreamId::ZERO),
+                                |(id, _)| stream_id_text(*id),
+                            )
+                            .as_bytes(),
+                    );
+                    stream_info_pair(out, b"groups", stream.groups.len() as i64);
+                    stream_info_entry(out, b"first-entry", stream.entries.first_key_value());
+                    stream_info_entry(out, b"last-entry", stream.entries.last_key_value());
+                })
+                .map_err(store_err)?;
+            } else if a[1].eq_ignore_ascii_case(b"GROUPS") {
+                arity(a, a.len() == 3)?;
+                txn.with_stream(&a[2], now, |stream| {
+                    let groups = stream.map_or(0, |stream| stream.groups.len());
+                    resp::array_len(out, groups);
+                    if let Some(stream) = stream {
+                        for (name, group) in &stream.groups {
+                            resp::array_len(out, 12);
+                            stream_info_bulk(out, b"name", name);
+                            stream_info_pair(out, b"consumers", group.consumers.len() as i64);
+                            stream_info_pair(out, b"pending", group.pel.len() as i64);
+                            stream_info_bulk(
+                                out,
+                                b"last-delivered-id",
+                                stream_id_text(group.last_delivered).as_bytes(),
+                            );
+                            stream_info_int_or_null(out, b"entries-read", group.entries_read);
+                            stream_info_int_or_null(
+                                out,
+                                b"lag",
+                                Some(
+                                    stream
+                                        .entries_added
+                                        .saturating_sub(group.entries_read.unwrap_or(0)),
+                                ),
+                            );
+                        }
+                    }
+                })
+                .map_err(store_err)?;
+            } else if a[1].eq_ignore_ascii_case(b"CONSUMERS") {
+                arity(a, a.len() == 4)?;
+                let result = txn
+                    .with_stream(&a[2], now, |stream| {
+                        stream
+                            .and_then(|stream| stream.groups.get(&a[3]))
+                            .map(|group| {
+                                group
+                                    .consumers
+                                    .iter()
+                                    .map(|(name, consumer)| {
+                                        (
+                                            name.clone(),
+                                            consumer.pel.len(),
+                                            now_ms.saturating_sub(consumer.active_ms),
+                                            now_ms.saturating_sub(consumer.seen_ms),
+                                        )
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                    })
+                    .map_err(store_err)?;
+                let consumers =
+                    result.ok_or_else(|| group_error(StoreError::NoGroup, &a[2], &a[3]))?;
+                resp::array_len(out, consumers.len());
+                for (name, pending, idle, inactive) in consumers {
+                    resp::array_len(out, 8);
+                    stream_info_bulk(out, b"name", &name);
+                    stream_info_pair(out, b"pending", pending as i64);
+                    stream_info_pair(out, b"idle", idle.min(i64::MAX as u64) as i64);
+                    stream_info_pair(out, b"inactive", inactive.min(i64::MAX as u64) as i64);
+                }
+            } else {
+                return Err("ERR syntax error".into());
+            }
+        }
+        _ => return Err("ERR unknown command".into()),
+    }
+    Ok(())
+}
+
+fn next_stream_id(id: crate::stream::StreamId) -> crate::stream::StreamId {
+    if id.seq == u64::MAX {
+        crate::stream::StreamId {
+            ms: id.ms.saturating_add(1),
+            seq: 0,
+        }
+    } else {
+        crate::stream::StreamId {
+            ms: id.ms,
+            seq: id.seq + 1,
+        }
+    }
+}
+
+fn stream_info_pair(out: &mut BytesMut, name: &[u8], value: i64) {
+    resp::bulk(out, name);
+    resp::int(out, value);
+}
+
+fn stream_info_bulk(out: &mut BytesMut, name: &[u8], value: &[u8]) {
+    resp::bulk(out, name);
+    resp::bulk(out, value);
+}
+
+fn stream_info_int_or_null(out: &mut BytesMut, name: &[u8], value: Option<u64>) {
+    resp::bulk(out, name);
+    match value {
+        Some(value) => resp::int(out, value.min(i64::MAX as u64) as i64),
+        None => resp::null(out),
+    }
+}
+
+fn stream_info_entry(
+    out: &mut BytesMut,
+    name: &[u8],
+    entry: Option<crate::stream::StreamEntryRef<'_>>,
+) {
+    resp::bulk(out, name);
+    match entry {
+        Some((id, fields)) => {
+            resp::array_len(out, 2);
+            resp::bulk(out, stream_id_text(*id).as_bytes());
+            resp::array_len(out, fields.len() * 2);
+            for (field, value) in fields.iter() {
+                resp::bulk(out, field);
+                resp::bulk(out, value);
+            }
+        }
+        None => resp::null_array(out),
+    }
+}
 fn execute_zset_command(
     name: &[u8],
     args: &[Bytes],
@@ -2365,6 +3985,14 @@ fn execute_txn_command(
                 | b"ZREMRANGEBYSCORE"
                 | b"ZREMRANGEBYRANK"
                 | b"ZREMRANGEBYLEX"
+                | b"XADD"
+                | b"XDEL"
+                | b"XTRIM"
+                | b"XGROUP"
+                | b"XREADGROUP"
+                | b"XACK"
+                | b"XCLAIM"
+                | b"XAUTOCLAIM"
                 | b"LPUSH"
                 | b"RPUSH"
                 | b"LPUSHX"
@@ -2422,9 +4050,18 @@ fn execute_txn_command(
                 | b"ZRANGEBYLEX"
                 | b"ZREVRANGEBYLEX"
                 | b"ZREVRANGE"
+                | b"XLEN"
+                | b"XRANGE"
+                | b"XREVRANGE"
+                | b"XREAD"
+                | b"XPENDING"
+                | b"XINFO"
         )
     {
         return Err("LOADING kvd is loading the dataset from its leader".into());
+    }
+    if is_stream_command(name) {
+        return execute_stream_command(name, a, cx, txn, out);
     }
     if is_zset_command(name) {
         return execute_zset_command(name, a, txn, now, out);
@@ -2573,6 +4210,7 @@ fn execute_txn_command(
                 Some(ValueType::Hash) => "hash",
                 Some(ValueType::List) => "list",
                 Some(ValueType::ZSet) => "zset",
+                Some(ValueType::Stream) => "stream",
             };
             resp::simple(out, kind);
         }
@@ -2787,6 +4425,18 @@ fn execute_txn_command(
 fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
     let st = cx.store;
     let now = cx.now;
+    if is_stream_command(name) {
+        let keys = command_keys(name, a).0;
+        let mut txn = st.txn(&keys, false);
+        let result = execute_stream_command(name, a, cx, &mut txn, out);
+        drop(txn);
+        if result.is_ok() && matches!(name, b"XADD" | b"XDEL" | b"XTRIM" | b"XGROUP") {
+            for key in keys {
+                st.serve_blocked(&key);
+            }
+        }
+        return result;
+    }
     if is_zset_command(name) {
         let keys = if matches!(name, b"BZPOPMIN" | b"BZPOPMAX") {
             if a.len() > 2 {
@@ -2832,6 +4482,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 Some(ValueType::Hash) => "hash",
                 Some(ValueType::List) => "list",
                 Some(ValueType::ZSet) => "zset",
+                Some(ValueType::Stream) => "stream",
             };
             resp::simple(out, kind);
         }
@@ -3365,6 +5016,33 @@ mod tests {
     }
 
     #[test]
+    fn large_stream_dump_fits_a_resp_bulk() {
+        let payload_value = Bytes::from(vec![b'x'; (16 << 20) + 1]);
+        let mut stream = crate::stream::Stream::default();
+        let id = crate::stream::StreamId { ms: 1, seq: 0 };
+        stream
+            .add(
+                id,
+                vec![(Bytes::from_static(b"field"), payload_value)].into_boxed_slice(),
+            )
+            .unwrap();
+        let value = Value::Stream(Box::new(stream));
+        let payload = dump_payload(&value, None).unwrap();
+        assert!(payload.len() > 16 << 20);
+        assert_eq!(decode_dump_payload(&payload), Ok((value, None)));
+
+        let mut frame = BytesMut::new();
+        resp::encode_command(
+            &mut frame,
+            &[&b"RESTORE"[..], b"large-stream", b"0", payload.as_ref()],
+        );
+        let parsed = resp::parse_command(&mut frame, &resp::Limits::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed[3], payload);
+    }
+
+    #[test]
     fn restore_preserves_all_types_and_absolute_expiry() {
         let store = Store::new(4);
         let now = Instant::now();
@@ -3395,6 +5073,59 @@ mod tests {
                 Some((value, expires_at))
             );
         }
+    }
+
+    #[test]
+    fn restore_preserves_stream_metadata_pel_and_consumer_timestamps() {
+        let store = Store::new(2);
+        let key = Bytes::from_static(b"restored-stream");
+        let id = crate::stream::StreamId { ms: 1, seq: 0 };
+        let last_id = crate::stream::StreamId { ms: 2, seq: 0 };
+        let mut stream = crate::stream::Stream::default();
+        stream
+            .add(
+                id,
+                vec![(Bytes::from_static(b"f"), Bytes::from_static(b"v"))].into_boxed_slice(),
+            )
+            .unwrap();
+        stream.last_id = last_id;
+        stream.entries_added = 4;
+        stream.max_deleted_id = id;
+        let consumer_name = Bytes::from_static(b"worker");
+        let mut group = crate::stream::Group {
+            last_delivered: last_id,
+            entries_read: Some(4),
+            ..Default::default()
+        };
+        group.pel.insert(
+            id,
+            crate::stream::Pending {
+                consumer: consumer_name.clone(),
+                delivery_ms: 77,
+                count: 3,
+            },
+        );
+        group.consumers.insert(
+            consumer_name,
+            crate::stream::Consumer {
+                seen_ms: 55,
+                active_ms: 77,
+                pel: std::collections::BTreeSet::from([id]),
+            },
+        );
+        stream.groups.insert(Bytes::from_static(b"workers"), group);
+        let value = Value::Stream(Box::new(stream));
+        let payload = dump_payload(&value, None).unwrap();
+        let (decoded, expires_at) = decode_dump_payload(&payload).unwrap();
+
+        store
+            .restore_value(key.clone(), decoded, expires_at, false, Instant::now())
+            .unwrap();
+
+        assert_eq!(
+            store.dump_value(&key, Instant::now()).unwrap(),
+            Some((value, None))
+        );
     }
 
     #[test]

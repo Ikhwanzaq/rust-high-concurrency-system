@@ -37,7 +37,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_bulk: 16 << 20,
+            max_bulk: 512 << 20,
             max_args: 1 << 20,
             max_inline: 64 << 10,
         }

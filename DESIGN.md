@@ -108,6 +108,28 @@ Zset memory accounts for the key, entry allowance, and 64 bytes plus member leng
 Growth is preflighted against the shard budget and zsets remain ordinary eviction candidates.
 `BZPOPMIN`/`BZPOPMAX` reuse the per-key FIFO waiter queue and cancellation lifecycle of list pops.
 
+### Streams and consumer groups
+
+Streams store entries and consumer-group state in ordered maps for deterministic digests and
+replay. Stream IDs are monotonic even when the clock moves backward; deleting or trimming the
+last entry preserves the stream and its ID metadata. Consumer PEL membership is maintained as a
+partition of each group's PEL, with entry, group, consumer, and pending-record memory included in
+the shard's budget.
+
+`XREAD` and `XREADGROUP` share the generic FIFO waiter queues. `$` is resolved to the current
+stream ID while registering the waiter under the shard lock. For `XREADGROUP ... >`, delivery,
+last-delivered advancement, and PEL creation happen together when the waiter is served, and the
+result is journaled before it is returned. `BLOCK 0` waits indefinitely; blocking commands inside
+`MULTI` execute once without waiting. XADD, deletion, type changes, and group destruction wake
+matching waiters after releasing the mutation locks.
+
+Stream journal records use explicit IDs and absolute PEL/consumer state so AOF replay and
+replication reproduce deliveries deterministically. Snapshots use `KVDSNAP5`; stream DUMP payloads
+preserve entries, groups, PELs, consumer timestamps, and stream metadata. The RESP bulk limit is
+512 MiB, allowing large stream payloads to pass through DUMP/RESTORE and cluster MIGRATE.
+`XINFO STREAM` keeps Redis' reply fields, but `radix-tree-keys` and `radix-tree-nodes` are
+representation-specific because KVD stores entries in ordered maps rather than Redis listpacks.
+
 ### Cluster mode
 
 Cluster mode is off by default. `--cluster-enabled` requires `--dir` and persists the local node ID,
@@ -265,12 +287,14 @@ in its snapshot; an effect at or after the mark is replayed. Multi-key records a
 filtered per shard, and later generations replay unfiltered. Legacy v1/v2 snapshots use zero marks.
 No fork, so no copy-on-write memory spike.
 
-Snapshots use `KVDSNAP4`: the header stores the source shard count and each shard's AOF watermark;
-each entry has a type tag (`0` for string, `1` for hash, `2` for list, `3` for sorted set).
+Snapshots use `KVDSNAP5`: the header stores the source shard count and each shard's AOF watermark;
+each entry has a type tag (`0` for string, `1` for hash, `2` for list, `3` for sorted set, `4` for
+stream). Stream entries include IDs and fields, group delivery metadata, the PEL, and consumer PEL
+membership and timestamps.
 Hash entries store a field count followed by length-delimited field/value pairs; list entries store
 an element count and length-delimited elements in order; sorted-set scores are little-endian
 IEEE-754 bits paired with length-delimited members. The loader also accepts `KVDSNAP1` through
-`KVDSNAP3`; unknown type tags are corruption.
+`KVDSNAP4`; unknown type tags are corruption.
 
 ### Recovery
 

@@ -166,6 +166,16 @@ def main():
                 expected.setdefault(slot, set()).add(key)
                 slots.add(slot)
                 seeded += 1
+        for index in range(100_000):
+            tag = f"stream-reshard-{index}".encode()
+            stream_key = b"cluster-stream{" + tag + b"}"
+            stream_slot = key_slot(stream_key)
+            if stream_slot < 2048:
+                expected.setdefault(stream_slot, set()).add(stream_key)
+                slots.add(stream_slot)
+                break
+        else:
+            raise SystemExit("could not find grouped stream in the migrated slots")
         counter_keys = []
         for index in range(args.counter_count):
             key = f"{args.counter_prefix}-{index}{{counter-{index}}}".encode()

@@ -15,4 +15,5 @@ pub mod replication;
 pub mod resp;
 pub mod server;
 pub mod store;
+pub mod stream;
 pub mod zset;
