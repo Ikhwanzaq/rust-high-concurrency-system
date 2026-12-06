@@ -94,9 +94,10 @@ Release measurements on this host:
 
 | Workload | Result |
 |---|---|
-| Snapshot 1M keys (16-byte keys, 100-byte values) | 316,426 µs shard-lock pause; 1.581 s total save; 133,000,029-byte file |
-| `kvbench`, 5M requests, 50 conns, P16, no `--dir` (3-run median) | 2,337,786 ops/s, p99 0.885 ms |
-| Same `kvbench` workload, `--dir` + 1-second periodic saves (3-run median) | 2,279,078 ops/s, p99 0.882 ms; each run observed a periodic save in progress |
+| Snapshot 1M keys before pre-sizing/parallel cloning (3-run median) | 314,311 µs shard-lock pause; 1.672 s total save |
+| Snapshot 1M keys with pre-sized parallel cloning (3-run median) | 74,894 µs shard-lock pause (53.5–157.1 ms range); 1.817 s total save; 133,000,029-byte file |
+| `kvbench`, 5M requests, 50 conns, P16, no `--dir` (3-run median; before snapshot optimization) | 2,337,786 ops/s, p99 0.885 ms |
+| Same `kvbench` workload, `--dir` + 1-second periodic saves (3-run median; before snapshot optimization) | 2,279,078 ops/s, p99 0.882 ms; each run observed a periodic save in progress |
 
 ## Commands
 

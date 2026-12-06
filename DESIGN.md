@@ -111,11 +111,13 @@ consistency boundary explicit and moves encoding and disk I/O off the async runt
 deferred because it requires a separate ordered mutation log and replay/recovery semantics; the
 current durability contract is periodic and explicit snapshots.
 
-The release measurement with 1M keys (16-byte keys, 100-byte values) held shard locks for
-316,426 µs and completed the durable save in 1.581 s; the file was 133,000,029 bytes. The
-P16 `kvbench` comparison measured a three-run median of 2,337,786 ops/s without `--dir` and
-2,279,078 ops/s with a one-second periodic save observed in progress during each run. The
-corresponding median p99 latencies were 0.885 ms and 0.882 ms.
+On the same host, three release runs with 1M keys (16-byte keys, 100-byte values) measured a
+314,311 µs median shard-lock pause and 1.672 s median total save before snapshot clone
+optimization. With pre-sized parallel cloning, the medians were 74,894 µs and 1.817 s,
+respectively; pause ranged from 53.5 to 157.1 ms. The snapshot file was 133,000,029 bytes.
+The P16 `kvbench` comparison was recorded before this optimization: its three-run medians were
+2,337,786 ops/s without `--dir` and 2,279,078 ops/s with a one-second periodic save observed
+in progress during each run. The corresponding median p99 latencies were 0.885 ms and 0.882 ms.
 
 ## Limits
 

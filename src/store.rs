@@ -345,7 +345,7 @@ pub struct Store {
 }
 
 pub(crate) struct Snapshot {
-    pub(crate) entries: Vec<(Bytes, Bytes, Option<Instant>)>,
+    pub(crate) chunks: Vec<Vec<(Bytes, Bytes, Option<Instant>)>>,
     pub(crate) captured_dirty: u64,
     pub(crate) pause: Duration,
 }
@@ -440,24 +440,59 @@ impl Store {
 
     /// Clones the live keyspace while holding all shard locks in ascending order.
     pub fn snapshot(&self) -> Vec<(Bytes, Bytes, Option<Instant>)> {
-        self.snapshot_for_save().entries
+        let snapshot = self.snapshot_for_save();
+        let count = snapshot.chunks.iter().map(Vec::len).sum();
+        let mut entries = Vec::with_capacity(count);
+        for chunk in snapshot.chunks {
+            entries.extend(chunk);
+        }
+        entries
     }
 
     pub(crate) fn snapshot_for_save(&self) -> Snapshot {
+        let worker_count = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(8)
+            .min(self.shards.len())
+            .max(1);
         let started = Instant::now();
         let guards: Vec<_> = self.shards.iter().map(|shard| shard.0.lock()).collect();
         let now = Instant::now();
-        let entries = guards
-            .iter()
-            .flat_map(|shard| shard.map.iter())
-            .filter(|(_, entry)| !entry.dead(now))
-            .map(|(key, entry)| (key.clone(), entry.val.clone(), entry.exp))
-            .collect();
+        let shard_refs: Vec<&Shard> = guards.iter().map(|guard| &**guard).collect();
+        let base_chunk_size = shard_refs.len() / worker_count;
+        let extra_shards = shard_refs.len() % worker_count;
+        let chunks = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            let mut start = 0;
+            for worker in 0..worker_count {
+                let chunk_size = base_chunk_size + if worker < extra_shards { 1 } else { 0 };
+                let shard_chunk = &shard_refs[start..start + chunk_size];
+                let capacity = shard_chunk.iter().map(|shard| shard.map.len()).sum();
+                handles.push(scope.spawn(move || {
+                    let mut entries = Vec::with_capacity(capacity);
+                    for shard in shard_chunk {
+                        for (key, entry) in &shard.map {
+                            if !entry.dead(now) {
+                                entries.push((key.clone(), entry.val.clone(), entry.exp));
+                            }
+                        }
+                    }
+                    entries
+                }));
+                start += chunk_size;
+            }
+            let mut chunks = Vec::with_capacity(worker_count);
+            for handle in handles {
+                chunks.push(handle.join().expect("snapshot clone worker panicked"));
+            }
+            chunks
+        });
+        drop(shard_refs);
         let dirty = self.dirty.load(Relaxed);
         drop(guards);
         let pause = started.elapsed();
         Snapshot {
-            entries,
+            chunks,
             captured_dirty: dirty,
             pause,
         }
@@ -1169,6 +1204,31 @@ mod tests {
         st.set(b("c"), b("3"), SetOpts::default(), now).unwrap();
         st.saved_changes(snapshot.captured_dirty);
         assert_eq!(st.changes_since_last_save(), 1);
+    }
+
+    #[test]
+    fn save_snapshot_chunks_cover_shards_and_entries() {
+        let st = Store::new(8);
+        let now = Instant::now();
+        for i in 0..64 {
+            st.set(
+                Bytes::from(format!("key-{i}")),
+                b"value".to_vec().into(),
+                SetOpts::default(),
+                now,
+            )
+            .unwrap();
+        }
+
+        let snapshot = st.snapshot_for_save();
+        let worker_count = std::thread::available_parallelism()
+            .map_or(1, |count| count.get())
+            .min(8)
+            .min(st.shard_count())
+            .max(1);
+        assert_eq!(snapshot.chunks.len(), worker_count);
+        assert_eq!(snapshot.chunks.iter().map(Vec::len).sum::<usize>(), 64);
+        assert_eq!(snapshot.captured_dirty, 64);
     }
 
     proptest! {

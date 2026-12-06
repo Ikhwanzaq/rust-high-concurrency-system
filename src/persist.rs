@@ -233,15 +233,14 @@ impl Persistence {
             let _guard = SaveGuard(persistence.clone());
             let started = Instant::now();
             let snapshot = store.snapshot_for_save();
-            let key_count = snapshot.entries.len() as u64;
+            let key_count = snapshot.chunks.iter().map(Vec::len).sum::<usize>();
             let captured_dirty = snapshot.captured_dirty;
             let pause = snapshot.pause;
             let wall_now = SystemTime::now();
             let instant_now = Instant::now();
-            let entries = snapshot
-                .entries
-                .into_iter()
-                .map(|(key, value, expiry)| {
+            let entries = (|| {
+                let mut entries = Vec::with_capacity(key_count);
+                for (key, value, expiry) in snapshot.chunks.into_iter().flatten() {
                     let expiry = expiry
                         .map(|at| {
                             wall_now
@@ -249,9 +248,10 @@ impl Persistence {
                                 .ok_or(PersistError::Corrupt)
                         })
                         .transpose()?;
-                    Ok((key, value, expiry))
-                })
-                .collect::<Result<Vec<_>, PersistError>>();
+                    entries.push((key, value, expiry));
+                }
+                Ok::<_, PersistError>(entries)
+            })();
             let result = entries.and_then(|entries| write_dump(&dir, &entries));
             let duration = elapsed_us(started.elapsed());
             persistence
@@ -268,7 +268,7 @@ impl Persistence {
                         .store(unix_seconds(SystemTime::now()), Ordering::Relaxed);
                     persistence
                         .last_save_keys
-                        .store(key_count, Ordering::Relaxed);
+                        .store(key_count as u64, Ordering::Relaxed);
                     persistence.last_bytes.store(bytes, Ordering::Relaxed);
                     persistence
                         .last_status_error
