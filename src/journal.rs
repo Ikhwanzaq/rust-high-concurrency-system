@@ -20,12 +20,14 @@
 //! before the first shard was copied.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use parking_lot::{Condvar, Mutex};
+use tokio::sync::watch;
 
 use crate::resp;
 
@@ -145,20 +147,102 @@ struct Inner {
     aof: Option<BytesMut>,
     /// Set by [`Journal::interrupt`]: the writer must not sleep.
     interrupted: bool,
+    /// The most recent records, kept for replicas; `None` until the first
+    /// replica connects.
+    backlog: Option<Backlog>,
 }
 
-#[derive(Default)]
+/// A bounded window over the end of the journal: bytes
+/// `[start, start + buf.len())` in journal offsets.
+struct Backlog {
+    buf: VecDeque<u8>,
+    start: u64,
+    cap: usize,
+}
+
+/// The requested offset is no longer (or not yet) in the backlog.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Lagged;
+
 pub struct Journal {
     /// False until something consumes the journal, so an in-memory server
     /// pays one relaxed load per write and nothing else.
     active: AtomicBool,
     inner: Mutex<Inner>,
     wake: Condvar,
+    /// Bumped by [`Journal::kick`] once a backlog exists; replica feeders
+    /// wait on it.
+    tick: watch::Sender<()>,
+    has_backlog: AtomicBool,
+}
+
+impl Default for Journal {
+    fn default() -> Journal {
+        Journal {
+            active: AtomicBool::new(false),
+            inner: Mutex::default(),
+            wake: Condvar::new(),
+            tick: watch::channel(()).0,
+            has_backlog: AtomicBool::new(false),
+        }
+    }
 }
 
 impl Journal {
     pub fn new() -> Journal {
         Journal::default()
+    }
+
+    /// Starts keeping the last `cap` bytes of records for replicas. A no-op
+    /// if a backlog already exists.
+    pub fn enable_backlog(&self, cap: usize) {
+        let mut g = self.inner.lock();
+        if g.backlog.is_none() {
+            g.backlog = Some(Backlog {
+                buf: VecDeque::new(),
+                start: g.offset,
+                cap: cap.max(1),
+            });
+        }
+        self.has_backlog.store(true, Relaxed);
+        self.active.store(true, Relaxed);
+    }
+
+    /// Whether a replica that has everything before `offset` can continue
+    /// from the backlog.
+    pub fn backlog_has(&self, offset: u64) -> bool {
+        let g = self.inner.lock();
+        g.backlog
+            .as_ref()
+            .is_some_and(|b| b.start <= offset && offset <= g.offset)
+    }
+
+    /// Copies up to `max` bytes of records starting at `from`; empty when
+    /// `from` is the current end.
+    pub fn read_backlog(&self, from: u64, max: usize) -> Result<Bytes, Lagged> {
+        let g = self.inner.lock();
+        let b = g.backlog.as_ref().ok_or(Lagged)?;
+        if from < b.start || from > g.offset {
+            return Err(Lagged);
+        }
+        let skip = (from - b.start) as usize;
+        let n = (b.buf.len() - skip).min(max);
+        let mut out = BytesMut::with_capacity(n);
+        let (a, z) = b.buf.as_slices();
+        if skip < a.len() {
+            let take = (a.len() - skip).min(n);
+            out.extend_from_slice(&a[skip..skip + take]);
+            out.extend_from_slice(&z[..n - take]);
+        } else {
+            let skip = skip - a.len();
+            out.extend_from_slice(&z[skip..skip + n]);
+        }
+        Ok(out.freeze())
+    }
+
+    /// Resolves after the next [`Journal::kick`].
+    pub fn subscribe(&self) -> watch::Receiver<()> {
+        self.tick.subscribe()
     }
 
     pub fn is_active(&self) -> bool {
@@ -199,6 +283,9 @@ impl Journal {
     /// Wakes the AOF writer. Called once per batch, not per record.
     pub fn kick(&self) {
         self.wake.notify_all();
+        if self.has_backlog.load(Relaxed) {
+            self.tick.send_replace(());
+        }
     }
 
     /// Makes the writer's current or next [`Journal::take_aof`] return
@@ -219,6 +306,14 @@ impl Journal {
         g.offset += g.scratch.len() as u64;
         if let Some(aof) = &mut g.aof {
             aof.extend_from_slice(&g.scratch);
+        }
+        if let Some(b) = &mut g.backlog {
+            b.buf.extend(&g.scratch[..]);
+            if b.buf.len() > b.cap {
+                let drop = b.buf.len() - b.cap;
+                b.buf.drain(..drop);
+                b.start += drop as u64;
+            }
         }
         MARK.set(g.offset);
     }

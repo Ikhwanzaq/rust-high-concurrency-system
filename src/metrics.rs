@@ -23,6 +23,7 @@ pub struct Metrics {
     pub bytes_written_total: AtomicU64,
     pub batches_total: AtomicU64,
     pub persist: Arc<PersistStats>,
+    pub repl: Arc<crate::replication::ReplStats>,
 }
 
 impl Metrics {
@@ -106,6 +107,49 @@ impl Metrics {
             "gauge",
             "Keyspace shards.",
             store.shard_count() as u64,
+        );
+        let r = &self.repl;
+        put(
+            "repl_is_replica",
+            "gauge",
+            "1 while this server follows a leader.",
+            g(&r.is_replica),
+        );
+        put(
+            "repl_link_up",
+            "gauge",
+            "1 while a replica is connected to its leader and past the initial sync.",
+            g(&r.link_up),
+        );
+        put(
+            "repl_link_drops_total",
+            "counter",
+            "Times a replica lost an established link to its leader.",
+            g(&r.link_drops),
+        );
+        put(
+            "repl_leader_offset",
+            "gauge",
+            "Leader journal offset a replica has applied.",
+            g(&r.leader_offset),
+        );
+        put(
+            "repl_connected_replicas",
+            "gauge",
+            "Replicas currently fed by this server.",
+            g(&r.replicas),
+        );
+        put(
+            "repl_full_syncs_total",
+            "counter",
+            "Full resyncs served to replicas.",
+            g(&r.full_syncs),
+        );
+        put(
+            "repl_partial_syncs_total",
+            "counter",
+            "Partial resyncs served from the backlog.",
+            g(&r.partial_syncs),
         );
         let p = &self.persist;
         if g(&p.enabled) == 1 {

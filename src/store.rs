@@ -17,7 +17,7 @@ use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::BuildHasher;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -86,12 +86,17 @@ pub struct Store {
     hasher: RandomState,
     expired: AtomicU64,
     journal: Option<Arc<Journal>>,
+    /// A replica never expires keys itself; see [`Store::set_replica`].
+    replica: AtomicBool,
 }
 
 impl Shard {
     /// Returns the live entry for `key`, deleting it first if it has expired.
     fn live(&mut self, key: &[u8], now: Instant, st: &Store) -> Option<&mut Entry> {
         if self.map.get(key).is_some_and(|e| e.dead(now)) {
+            if st.replica.load(Relaxed) {
+                return None;
+            }
             self.map.remove(key);
             st.expired.fetch_add(1, Relaxed);
             st.log(|j| j.del(&[key]));
@@ -134,6 +139,7 @@ impl Store {
             hasher: RandomState::new(),
             expired: AtomicU64::new(0),
             journal: None,
+            replica: AtomicBool::new(false),
         }
     }
 
@@ -341,6 +347,9 @@ impl Store {
     /// Active expiry: removes up to `budget` due keys per shard. Each shard is
     /// locked separately so a sweep never stalls the whole keyspace.
     pub fn sweep(&self, now: Instant, budget: usize) -> usize {
+        if self.replica.load(Relaxed) {
+            return 0;
+        }
         let mut removed = 0;
         for s in self.shards.iter() {
             let mut s = s.0.lock();
@@ -400,6 +409,31 @@ impl Store {
             }
             Effect::Flush => self.flush(),
         }
+    }
+
+    /// In replica mode an expired key is hidden from reads but stays until
+    /// the leader's `DEL` arrives. Expiring locally would diverge: with the
+    /// replica's clock ahead, it would drop a key the leader then `PERSIST`s.
+    pub fn set_replica(&self, on: bool) {
+        self.replica.store(on, Relaxed);
+    }
+
+    /// `(keys, digest)` of the raw contents, independent of shard layout and
+    /// insertion order. Two servers with equal digests hold the same keys,
+    /// values and deadlines (up to a 64-bit collision).
+    pub fn digest(&self) -> (usize, u64) {
+        use std::hash::{Hash, Hasher};
+        let (mut n, mut x) = (0, 0u64);
+        for i in 0..self.shards.len() {
+            for entry in self.dump_shard(i) {
+                // `DefaultHasher::new()` uses fixed keys: stable across processes.
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                entry.hash(&mut h);
+                x ^= h.finish();
+                n += 1;
+            }
+        }
+        (n, x)
     }
 
     /// Copies one shard for a snapshot: `(key, value, deadline in Unix ms)`.
