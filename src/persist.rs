@@ -694,6 +694,7 @@ impl Drop for Persistence {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::Eviction;
     use proptest::prelude::*;
     use std::collections::BTreeMap;
 
@@ -716,7 +717,12 @@ mod tests {
         cfg.fsync = Fsync::Always;
         f(&mut cfg);
         let journal = Arc::new(Journal::new());
-        let store = Arc::new(Store::with_journal(8, journal.clone()));
+        let store = Arc::new(Store::with_journal(
+            8,
+            0,
+            Eviction::NoEviction,
+            journal.clone(),
+        ));
         let p = Persistence::open(cfg, &store, journal, Arc::default())?;
         Ok(Node { store, p })
     }
@@ -988,7 +994,7 @@ mod tests {
         ) {
             let journal = Arc::new(Journal::new());
             journal.enable_aof();
-            let live = Store::with_journal(4, journal.clone());
+            let live = Store::with_journal(4, 0, Eviction::NoEviction, journal.clone());
             for o in before {
                 if let Op::Apply(e) = o { live.apply(e) }
             }
@@ -1027,11 +1033,20 @@ mod tests {
         #[test]
         fn journal_of_real_commands_replays_to_the_same_state(
             cmds in prop::collection::vec((0u8..10, 0u8..8, 0u8..8, 0u16..500, 0u64..400), 1..120),
+            limit in 0usize..4,
         ) {
             use crate::store::{Cond, SetOpts};
             let journal = Arc::new(Journal::new());
             journal.enable_aof();
-            let live = Store::with_journal(4, journal.clone());
+            // With a limit each shard holds two keys, so most writes evict
+            // (or are refused): evictions must replay as well.
+            let (maxmemory, policy) = [
+                (0, Eviction::NoEviction),
+                (600, Eviction::AllKeysLru),
+                (600, Eviction::VolatileLru),
+                (600, Eviction::AllKeysRandom),
+            ][limit];
+            let live = Store::with_journal(4, maxmemory, policy, journal.clone());
             let key = |k: u8| Bytes::from(format!("k{k}"));
             let mut now = Instant::now();
             for (kind, a, b, v, ms) in cmds {
@@ -1039,15 +1054,15 @@ mod tests {
                 let at = now + Duration::from_millis(ms);
                 let val = Bytes::from(v.to_string());
                 match kind {
-                    0 => { live.set(key(a), val, SetOpts::default(), now); }
+                    0 => { let _ = live.set(key(a), val, SetOpts::default(), now); }
                     1 => {
                         let cond = [Cond::Always, Cond::Nx, Cond::Xx][b as usize % 3];
                         let opts = SetOpts { expires_at: (b < 4).then_some(at), keep_ttl: b >= 6, cond };
-                        live.set(key(a), val, opts, now);
+                        let _ = live.set(key(a), val, opts, now);
                     }
                     2 => { let _ = live.incr_by(&key(a), i64::from(v) - 250, now); }
                     3 => { live.del(&[key(a), key(b)], now); }
-                    4 => live.mset(vec![(key(a), val.clone()), (key(b), val)]),
+                    4 => { let _ = live.mset(vec![(key(a), val.clone()), (key(b), val)], now); }
                     5 => { live.expire_at(&key(a), if b == 0 { now } else { at }, now); }
                     6 => { live.persist(&key(a), now); }
                     7 => { live.get(&key(a), now); live.exists(&[key(a), key(b)], now); }

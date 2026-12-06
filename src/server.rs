@@ -37,13 +37,15 @@ use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
 use crate::persist::{PersistConfig, Persistence};
 use crate::resp::{self, Limits};
-use crate::store::Store;
+use crate::store::{Eviction, Store};
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub addr: SocketAddr,
     pub metrics_addr: Option<SocketAddr>,
     pub shards: usize,
+    pub maxmemory: usize,
+    pub eviction: Eviction,
     pub max_clients: usize,
     pub limits: Limits,
     /// Unparsed input allowed per connection before it is closed.
@@ -68,6 +70,8 @@ impl Default for Config {
             addr: ([127, 0, 0, 1], 6379).into(),
             metrics_addr: None,
             shards: (cores * 16).next_power_of_two(),
+            maxmemory: 0,
+            eviction: Eviction::NoEviction,
             max_clients: 10_000,
             limits: Limits::default(),
             max_query_buffer: 64 << 20,
@@ -112,7 +116,7 @@ impl Server {
             None => None,
         };
         let journal = Arc::new(Journal::new());
-        let store = Store::with_journal(cfg.shards, journal.clone());
+        let store = Store::with_journal(cfg.shards, cfg.maxmemory, cfg.eviction, journal.clone());
         let metrics = Metrics::default();
         // Recovery finishes before the first connection is accepted; clients
         // that connect meanwhile wait in the listen backlog.

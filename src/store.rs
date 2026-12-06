@@ -10,12 +10,14 @@
 //! (`sweep` pops due deadlines from each shard's heap). Every method takes
 //! `now` explicitly so TTL behaviour is testable without sleeping.
 //!
-//! Every change is also appended to the [`Journal`] before the shard lock is
-//! released, which is what makes the journal order equal the visible order.
+//! Every change, including expiry and eviction, is also appended to the
+//! [`Journal`] before the shard lock is released, which is what makes the
+//! journal order equal the visible order.
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
+use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
@@ -30,7 +32,43 @@ use crate::journal::{clock, Effect, Journal};
 pub enum StoreError {
     NotInteger,
     Overflow,
+    Oom,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Eviction {
+    #[default]
+    #[value(name = "noeviction")]
+    NoEviction,
+    #[value(name = "allkeys-lru")]
+    AllKeysLru,
+    #[value(name = "volatile-lru")]
+    VolatileLru,
+    #[value(name = "allkeys-random")]
+    AllKeysRandom,
+}
+
+impl Eviction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Eviction::NoEviction => "noeviction",
+            Eviction::AllKeysLru => "allkeys-lru",
+            Eviction::VolatileLru => "volatile-lru",
+            Eviction::AllKeysRandom => "allkeys-random",
+        }
+    }
+}
+
+impl fmt::Display for Eviction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const ENTRY_OVERHEAD: usize = 64;
+const EVICTION_SAMPLES: usize = 5;
+const EVICTION_POOL: usize = 16;
+const EVICTION_SAMPLE_ROUNDS: usize = 2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Cond {
@@ -60,6 +98,8 @@ pub enum Ttl {
 struct Entry {
     val: Bytes,
     exp: Option<Instant>,
+    slot: u32,
+    last_access: Instant,
 }
 
 impl Entry {
@@ -68,16 +108,235 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
 struct Shard {
     map: HashMap<Bytes, Entry>,
+    keys: Vec<Bytes>,
     deadlines: BinaryHeap<Reverse<(Instant, Bytes)>>,
+    used: usize,
+    rng: u64,
+    eviction_pool: Vec<(Bytes, Instant)>,
+}
+
+impl Shard {
+    fn new(rng: u64) -> Shard {
+        Shard {
+            map: HashMap::new(),
+            keys: Vec::new(),
+            deadlines: BinaryHeap::new(),
+            used: 0,
+            rng: if rng == 0 { 0x9e37_79b9_7f4a_7c15 } else { rng },
+            eviction_pool: Vec::new(),
+        }
+    }
+
+    fn next_random(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    fn entry_size(key: &[u8], val: &[u8]) -> usize {
+        key.len() + val.len() + ENTRY_OVERHEAD
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Option<Entry> {
+        let entry = self.map.remove(key)?;
+        self.used -= Self::entry_size(key, &entry.val);
+        let slot = entry.slot as usize;
+        self.keys.swap_remove(slot);
+        if slot < self.keys.len() {
+            let moved = self.keys[slot].clone();
+            self.map
+                .get_mut(&moved)
+                .expect("key vector and map stay in sync")
+                .slot = slot as u32;
+        }
+        self.eviction_pool.retain(|(candidate, _)| candidate != key);
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: Bytes, val: Bytes, exp: Option<Instant>, now: Instant) {
+        self.remove(&key);
+        let slot = u32::try_from(self.keys.len()).expect("shard contains more than u32::MAX keys");
+        self.used += Self::entry_size(&key, &val);
+        self.keys.push(key.clone());
+        self.map.insert(
+            key,
+            Entry {
+                val,
+                exp,
+                slot,
+                last_access: now,
+            },
+        );
+        if let Some(at) = exp {
+            self.push_deadline(at, self.keys[slot as usize].clone());
+        }
+    }
+
+    fn replace_value(&mut self, key: &[u8], val: Bytes, now: Instant) {
+        let entry = self.map.get_mut(key).expect("live key");
+        self.used -= entry.val.len();
+        self.used += val.len();
+        entry.val = val;
+        entry.last_access = now;
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.keys.clear();
+        self.deadlines.clear();
+        self.used = 0;
+        self.eviction_pool.clear();
+    }
+
+    fn eligible_access(
+        &self,
+        key: &Bytes,
+        protected: &[Bytes],
+        victims: &[Bytes],
+        policy: Eviction,
+    ) -> Option<Instant> {
+        if protected.iter().any(|protected| protected == key)
+            || victims.iter().any(|victim| victim == key)
+        {
+            return None;
+        }
+        let entry = self.map.get(key)?;
+        if policy == Eviction::VolatileLru && entry.exp.is_none() {
+            return None;
+        }
+        Some(entry.last_access)
+    }
+
+    fn oldest_eligible(
+        &self,
+        protected: &[Bytes],
+        victims: &[Bytes],
+        policy: Eviction,
+    ) -> Option<(Bytes, Instant)> {
+        let mut oldest = None;
+        for key in &self.keys {
+            let Some(last_access) = self.eligible_access(key, protected, victims, policy) else {
+                continue;
+            };
+            if policy == Eviction::AllKeysRandom {
+                return Some((key.clone(), last_access));
+            }
+            if oldest
+                .as_ref()
+                .map_or(true, |(_, access)| last_access < *access)
+            {
+                oldest = Some((key.clone(), last_access));
+            }
+        }
+        oldest
+    }
+
+    fn eviction_plan(
+        &mut self,
+        target_used: usize,
+        protected: &[Bytes],
+        budget: usize,
+        policy: Eviction,
+    ) -> Option<Vec<Bytes>> {
+        if target_used <= budget {
+            return Some(Vec::new());
+        }
+        if policy == Eviction::NoEviction {
+            return None;
+        }
+
+        let mut victims = Vec::new();
+        let mut freed = 0usize;
+        'evict: while target_used.saturating_sub(freed) > budget {
+            if policy != Eviction::AllKeysRandom {
+                let mut pool = std::mem::take(&mut self.eviction_pool);
+                pool.retain(|(key, last_access)| {
+                    self.eligible_access(key, protected, &victims, policy) == Some(*last_access)
+                });
+                self.eviction_pool = pool;
+            }
+            let sample_rounds = if policy == Eviction::AllKeysRandom {
+                1
+            } else {
+                EVICTION_SAMPLE_ROUNDS
+            };
+            for _ in 0..sample_rounds {
+                let mut candidates = Vec::with_capacity(EVICTION_SAMPLES);
+                for _ in 0..(EVICTION_SAMPLES * 4) {
+                    if candidates.len() == EVICTION_SAMPLES || self.keys.is_empty() {
+                        break;
+                    }
+                    let index = self.next_random() as usize % self.keys.len();
+                    let key = self.keys[index].clone();
+                    let Some(last_access) = self.eligible_access(&key, protected, &victims, policy)
+                    else {
+                        continue;
+                    };
+                    if policy != Eviction::AllKeysRandom
+                        && self.eviction_pool.iter().any(|(pooled, _)| pooled == &key)
+                    {
+                        continue;
+                    }
+                    if candidates.iter().any(|(sampled, _)| sampled == &key) {
+                        continue;
+                    }
+                    candidates.push((key, last_access));
+                }
+
+                if policy == Eviction::AllKeysRandom {
+                    let victim = candidates
+                        .into_iter()
+                        .next()
+                        .or_else(|| {
+                            (self.keys.len() > protected.len() + victims.len())
+                                .then(|| self.oldest_eligible(protected, &victims, policy))
+                                .flatten()
+                        })?
+                        .0;
+                    let entry = self.map.get(&victim).expect("sampled key");
+                    freed += Self::entry_size(&victim, &entry.val);
+                    victims.push(victim);
+                    continue 'evict;
+                }
+                for candidate in candidates {
+                    if !self
+                        .eviction_pool
+                        .iter()
+                        .any(|(key, _)| key == &candidate.0)
+                    {
+                        self.eviction_pool.push(candidate);
+                    }
+                }
+                self.eviction_pool
+                    .sort_by_key(|(_, last_access)| *last_access);
+                self.eviction_pool.truncate(EVICTION_POOL);
+            }
+
+            let victim = if self.eviction_pool.is_empty() {
+                if self.keys.len() > protected.len() + victims.len() {
+                    self.oldest_eligible(protected, &victims, policy)?.0
+                } else {
+                    return None;
+                }
+            } else {
+                self.eviction_pool.remove(0).0
+            };
+            let entry = self.map.get(&victim).expect("sampled key");
+            freed += Self::entry_size(&victim, &entry.val);
+            victims.push(victim);
+        }
+        Some(victims)
+    }
 }
 
 /// Pads each shard to its own cache lines so neighbouring locks do not
 /// false-share.
 #[repr(align(128))]
-#[derive(Default)]
 struct Padded(Mutex<Shard>);
 
 pub struct Store {
@@ -85,6 +344,10 @@ pub struct Store {
     mask: usize,
     hasher: RandomState,
     expired: AtomicU64,
+    evicted: AtomicU64,
+    maxmemory: usize,
+    budget: Option<usize>,
+    eviction: Eviction,
     journal: Option<Arc<Journal>>,
 }
 
@@ -92,19 +355,12 @@ impl Shard {
     /// Returns the live entry for `key`, deleting it first if it has expired.
     fn live(&mut self, key: &[u8], now: Instant, st: &Store) -> Option<&mut Entry> {
         if self.map.get(key).is_some_and(|e| e.dead(now)) {
-            self.map.remove(key);
+            self.remove(key);
             st.expired.fetch_add(1, Relaxed);
             st.log(|j| j.del(&[key]));
             return None;
         }
         self.map.get_mut(key)
-    }
-
-    fn insert(&mut self, key: Bytes, val: Bytes, exp: Option<Instant>) {
-        if let Some(at) = exp {
-            self.push_deadline(at, key.clone());
-        }
-        self.map.insert(key, Entry { val, exp });
     }
 
     fn push_deadline(&mut self, at: Instant, key: Bytes) {
@@ -127,21 +383,38 @@ impl Shard {
 impl Store {
     /// Creates a store with `shards` rounded up to a power of two.
     pub fn new(shards: usize) -> Store {
+        Store::with_limits(shards, 0, Eviction::NoEviction)
+    }
+
+    pub fn with_limits(shards: usize, maxmemory: usize, eviction: Eviction) -> Store {
         let n = shards.max(1).next_power_of_two();
+        let hasher = RandomState::new();
+        let budget = (maxmemory > 0).then_some(maxmemory / n);
         Store {
-            shards: (0..n).map(|_| Padded::default()).collect(),
+            shards: (0..n)
+                .map(|i| Padded(Mutex::new(Shard::new(hasher.hash_one(i)))))
+                .collect(),
             mask: n - 1,
-            hasher: RandomState::new(),
+            hasher,
             expired: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            maxmemory,
+            budget,
+            eviction,
             journal: None,
         }
     }
 
     /// A store that appends every change to `journal`.
-    pub fn with_journal(shards: usize, journal: Arc<Journal>) -> Store {
+    pub fn with_journal(
+        shards: usize,
+        maxmemory: usize,
+        eviction: Eviction,
+        journal: Arc<Journal>,
+    ) -> Store {
         Store {
             journal: Some(journal),
-            ..Store::new(shards)
+            ..Store::with_limits(shards, maxmemory, eviction)
         }
     }
 
@@ -155,8 +428,37 @@ impl Store {
         }
     }
 
+    /// Removes eviction victims and journals them as one `DEL`, so a replay
+    /// or a follower drops exactly the keys this server dropped.
+    fn evict(&self, s: &mut Shard, victims: &[Bytes]) {
+        if victims.is_empty() {
+            return;
+        }
+        for victim in victims {
+            s.remove(victim);
+        }
+        self.evicted.fetch_add(victims.len() as u64, Relaxed);
+        self.log(|j| j.del(victims));
+    }
+
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    pub fn maxmemory(&self) -> usize {
+        self.maxmemory
+    }
+
+    pub fn eviction_policy(&self) -> Eviction {
+        self.eviction
+    }
+
+    pub fn evicted_total(&self) -> u64 {
+        self.evicted.load(Relaxed)
+    }
+
+    pub fn used_memory(&self) -> usize {
+        self.shards.iter().map(|s| s.0.lock().used).sum()
     }
 
     pub fn shard_of(&self, key: &[u8]) -> usize {
@@ -196,7 +498,10 @@ impl Store {
     }
 
     pub fn get(&self, key: &[u8], now: Instant) -> Option<Bytes> {
-        self.lock(key).live(key, now, self).map(|e| e.val.clone())
+        self.lock(key).live(key, now, self).map(|e| {
+            e.last_access = now;
+            e.val.clone()
+        })
     }
 
     /// `SET`. Returns whether the value was written and the previous value.
@@ -206,9 +511,12 @@ impl Store {
         val: Bytes,
         opts: SetOpts,
         now: Instant,
-    ) -> (bool, Option<Bytes>) {
+    ) -> Result<(bool, Option<Bytes>), StoreError> {
         let mut s = self.lock(&key);
-        let old = s.live(&key, now, self).map(|e| (e.val.clone(), e.exp));
+        let old = s.live(&key, now, self).map(|e| {
+            e.last_access = now;
+            (e.val.clone(), e.exp)
+        });
         let ok = match opts.cond {
             Cond::Always => true,
             Cond::Nx => old.is_none(),
@@ -220,25 +528,56 @@ impl Store {
                 (true, None) => None,
                 (false, _) => opts.expires_at,
             };
+            if let Some(budget) = self.budget {
+                let old_size = old
+                    .as_ref()
+                    .map_or(0, |(old_val, _)| Shard::entry_size(&key, old_val));
+                let target_used = s
+                    .used
+                    .checked_sub(old_size)
+                    .and_then(|used| used.checked_add(Shard::entry_size(&key, &val)))
+                    .ok_or(StoreError::Oom)?;
+                let protected = [key.clone()];
+                let victims = s
+                    .eviction_plan(target_used, &protected, budget, self.eviction)
+                    .ok_or(StoreError::Oom)?;
+                self.evict(&mut s, &victims);
+            }
             self.log(|j| j.set(&key, &val, exp));
-            s.insert(key, val, exp);
+            s.insert(key, val, exp, now);
         }
-        (ok, old.map(|(v, _)| v))
+        Ok((ok, old.map(|(v, _)| v)))
     }
 
     /// `INCRBY`. Keeps any existing TTL, like Redis.
     pub fn incr_by(&self, key: &[u8], delta: i64, now: Instant) -> Result<i64, StoreError> {
         let mut s = self.lock(key);
         let (cur, exp) = match s.live(key, now, self) {
-            Some(e) => (parse_i64(&e.val).ok_or(StoreError::NotInteger)?, e.exp),
+            Some(e) => {
+                e.last_access = now;
+                (parse_i64(&e.val).ok_or(StoreError::NotInteger)?, e.exp)
+            }
             None => (0, None),
         };
         let next = cur.checked_add(delta).ok_or(StoreError::Overflow)?;
         let val = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
+        if let Some(budget) = self.budget {
+            let old_size = s.map.get(key).map_or(0, |e| Shard::entry_size(key, &e.val));
+            let target_used = s
+                .used
+                .checked_sub(old_size)
+                .and_then(|used| used.checked_add(Shard::entry_size(key, &val)))
+                .ok_or(StoreError::Oom)?;
+            let protected = [Bytes::copy_from_slice(key)];
+            let victims = s
+                .eviction_plan(target_used, &protected, budget, self.eviction)
+                .ok_or(StoreError::Oom)?;
+            self.evict(&mut s, &victims);
+        }
         self.log(|j| j.set(key, &val, exp));
-        match s.map.get_mut(key) {
-            Some(e) => e.val = val,
-            None => s.insert(Bytes::copy_from_slice(key), val, exp),
+        match s.map.get(key) {
+            Some(_) => s.replace_value(key, val, now),
+            None => s.insert(Bytes::copy_from_slice(key), val, exp, now),
         }
         Ok(next)
     }
@@ -250,7 +589,7 @@ impl Store {
         for (i, k) in keys.iter().enumerate() {
             let s = m.shard(i);
             if s.live(k.as_ref(), now, self).is_some() {
-                s.map.remove(k.as_ref());
+                s.remove(k.as_ref());
                 gone.push(k.as_ref());
             }
         }
@@ -271,21 +610,84 @@ impl Store {
         let mut m = self.lock_many(keys);
         (0..keys.len())
             .map(|i| {
-                m.shard(i)
-                    .live(keys[i].as_ref(), now, self)
-                    .map(|e| e.val.clone())
+                m.shard(i).live(keys[i].as_ref(), now, self).map(|e| {
+                    e.last_access = now;
+                    e.val.clone()
+                })
             })
             .collect()
     }
 
     /// `MSET`: all pairs become visible at once. Clears TTLs, like Redis.
-    pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>) {
+    pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>, now: Instant) -> Result<(), StoreError> {
         let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| &k[..]).collect();
         let mut m = self.lock_many(&keys);
-        self.log(|j| j.mset(&pairs));
-        for (i, (k, v)) in pairs.into_iter().enumerate() {
-            m.shard(i).insert(k, v, None);
+        drop(keys);
+        let Some(budget) = self.budget else {
+            // Expiry first: its `DEL` records must precede the `MSET` record.
+            for (i, (key, _)) in pairs.iter().enumerate() {
+                m.shard(i).live(key, now, self);
+            }
+            self.log(|j| j.mset(&pairs));
+            for (i, (key, val)) in pairs.into_iter().enumerate() {
+                m.shard(i).insert(key, val, None, now);
+            }
+            return Ok(());
+        };
+
+        let mut by_shard: HashMap<usize, Vec<(Bytes, Bytes)>> = HashMap::new();
+        let record = pairs.clone();
+        for (i, (key, val)) in pairs.into_iter().enumerate() {
+            let entries = by_shard.entry(m.idx[i]).or_default();
+            if let Some((_, existing_val)) = entries.iter_mut().find(|(k, _)| *k == key) {
+                *existing_val = val;
+            } else {
+                entries.push((key, val));
+            }
         }
+
+        let mut plans = HashMap::new();
+        for (shard_id, shard) in &mut m.guards {
+            let Some(entries) = by_shard.get(shard_id) else {
+                continue;
+            };
+            let protected: Vec<Bytes> = entries.iter().map(|(key, _)| key.clone()).collect();
+            for (key, _) in entries {
+                shard.live(key, now, self);
+            }
+            let mut target_used = shard.used;
+            for (key, val) in entries {
+                let old_size = shard
+                    .map
+                    .get(key)
+                    .map_or(0, |e| Shard::entry_size(key, &e.val));
+                target_used = target_used
+                    .checked_sub(old_size)
+                    .and_then(|used| used.checked_add(Shard::entry_size(key, val)))
+                    .ok_or(StoreError::Oom)?;
+            }
+            let victims = shard
+                .eviction_plan(target_used, &protected, budget, self.eviction)
+                .ok_or(StoreError::Oom)?;
+            plans.insert(*shard_id, victims);
+        }
+
+        // Nothing is journalled before every shard's plan succeeded: an OOM
+        // above leaves both the store and the journal untouched.
+        for (shard_id, shard) in &mut m.guards {
+            if let Some(victims) = plans.get(shard_id) {
+                self.evict(shard, victims);
+            }
+        }
+        self.log(|j| j.mset(&record));
+        for (shard_id, shard) in &mut m.guards {
+            if let Some(entries) = by_shard.get(shard_id) {
+                for (key, val) in entries {
+                    shard.insert(key.clone(), val.clone(), None, now);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `EXPIRE`/`PEXPIRE` with an absolute deadline; a deadline at or before
@@ -296,7 +698,7 @@ impl Store {
             return false;
         }
         if at <= now {
-            s.map.remove(key);
+            s.remove(key);
             self.expired.fetch_add(1, Relaxed);
             self.log(|j| j.del(&[key]));
             return true;
@@ -334,7 +736,7 @@ impl Store {
         let mut all: Vec<_> = self.shards.iter().map(|s| s.0.lock()).collect();
         self.log(|j| j.flush());
         for s in all.iter_mut() {
-            **s = Shard::default();
+            s.clear();
         }
     }
 
@@ -352,7 +754,7 @@ impl Store {
                 let Reverse((at, key)) = s.deadlines.pop().expect("peeked");
                 // Skip stale deadlines left by overwrites, PERSIST or re-EXPIRE.
                 if s.map.get(&key).is_some_and(|e| e.exp == Some(at)) {
-                    s.map.remove(&key);
+                    s.remove(&key);
                     self.log(|j| j.del(&[&key]));
                     removed += 1;
                 }
@@ -365,21 +767,32 @@ impl Store {
     /// Applies a journal record (AOF replay, replication). Unlike the command
     /// methods this never consults the clock: a key whose deadline has passed
     /// is still a key until a `DEL` record or local expiry removes it, so a
-    /// replay reaches the same state whenever it runs.
+    /// replay reaches the same state whenever it runs. It also never evicts
+    /// or refuses: the journal already contains the evictions of the server
+    /// that wrote it, and dropping a record would diverge from it.
     pub fn apply(&self, e: Effect) {
+        let now = Instant::now();
         match e {
             Effect::Set { key, val, exp } => {
                 let exp = exp.map(|ms| clock().instant(ms));
                 let mut s = self.lock(&key);
                 self.log(|j| j.set(&key, &val, exp));
-                s.insert(key, val, exp);
+                s.insert(key, val, exp, now);
             }
-            Effect::MSet(pairs) => self.mset(pairs),
+            Effect::MSet(pairs) => {
+                let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| &k[..]).collect();
+                let mut m = self.lock_many(&keys);
+                drop(keys);
+                self.log(|j| j.mset(&pairs));
+                for (i, (key, val)) in pairs.into_iter().enumerate() {
+                    m.shard(i).insert(key, val, None, now);
+                }
+            }
             Effect::Del(keys) => {
                 let mut m = self.lock_many(&keys);
                 self.log(|j| j.del(&keys));
                 for (i, k) in keys.iter().enumerate() {
-                    m.shard(i).map.remove(k);
+                    m.shard(i).remove(k);
                 }
             }
             Effect::ExpireAt(key, ms) => {
@@ -419,15 +832,40 @@ impl Store {
             .collect()
     }
 
-    /// Inserts a snapshot entry without journalling it.
+    /// Inserts a snapshot entry without journalling it or enforcing the
+    /// memory budget.
     pub fn load(&self, key: Bytes, val: Bytes, exp: Option<u64>) {
         let exp = exp.map(|ms| clock().instant(ms));
-        self.lock(&key).insert(key, val, exp);
+        self.lock(&key).insert(key, val, exp, Instant::now());
     }
 
     #[cfg(test)]
     fn deadlines(&self) -> usize {
         self.shards.iter().map(|s| s.0.lock().deadlines.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn check_invariants(&self) {
+        for shard in &self.shards {
+            let shard = shard.0.lock();
+            assert_eq!(shard.keys.len(), shard.map.len());
+            let used: usize = shard
+                .map
+                .iter()
+                .map(|(key, entry)| Shard::entry_size(key, &entry.val))
+                .sum();
+            assert_eq!(shard.used, used);
+            for (key, entry) in &shard.map {
+                assert_eq!(shard.keys[entry.slot as usize], *key);
+            }
+            if let Some(budget) = self.budget {
+                assert!(
+                    shard.used <= budget,
+                    "shard used {} exceeds budget {budget}",
+                    shard.used
+                );
+            }
+        }
     }
 }
 
@@ -465,6 +903,7 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
     use std::sync::Arc;
 
     fn b(s: &str) -> Bytes {
@@ -484,10 +923,13 @@ mod tests {
             cond: Cond::Xx,
             ..Default::default()
         };
-        assert_eq!(st.set(b("k"), b("1"), xx, t), (false, None));
-        assert_eq!(st.set(b("k"), b("1"), nx, t), (true, None));
-        assert_eq!(st.set(b("k"), b("2"), nx, t), (false, Some(b("1"))));
-        assert_eq!(st.set(b("k"), b("3"), xx, t), (true, Some(b("1"))));
+        assert_eq!(st.set(b("k"), b("1"), xx, t).unwrap(), (false, None));
+        assert_eq!(st.set(b("k"), b("1"), nx, t).unwrap(), (true, None));
+        assert_eq!(
+            st.set(b("k"), b("2"), nx, t).unwrap(),
+            (false, Some(b("1")))
+        );
+        assert_eq!(st.set(b("k"), b("3"), xx, t).unwrap(), (true, Some(b("1"))));
         assert_eq!(st.get(b"k", t), Some(b("3")));
     }
 
@@ -503,13 +945,14 @@ mod tests {
                 ..Default::default()
             },
             t,
-        );
+        )
+        .unwrap();
         assert_eq!(st.ttl(b"k", t + S), Ttl::Expires(9 * S));
         let keep = SetOpts {
             keep_ttl: true,
             ..Default::default()
         };
-        st.set(b("k"), b("v2"), keep, t);
+        st.set(b("k"), b("v2"), keep, t).unwrap();
         assert_eq!(st.ttl(b"k", t), Ttl::Expires(10 * S));
         assert!(st.persist(b"k", t));
         assert!(!st.persist(b"k", t));
@@ -518,7 +961,7 @@ mod tests {
         assert_eq!(st.get(b"k", t + 5 * S), None);
         assert_eq!(st.ttl(b"k", t), Ttl::Missing);
         assert_eq!(st.expired_total(), 1);
-        st.set(b("x"), b("v"), SetOpts::default(), t);
+        st.set(b("x"), b("v"), SetOpts::default(), t).unwrap();
         assert!(st.expire_at(b"x", t, t));
         assert_eq!(st.get(b"x", t), None);
     }
@@ -531,10 +974,10 @@ mod tests {
             expires_at: Some(t + s * S),
             ..Default::default()
         };
-        st.set(b("a"), b("1"), ex(1), t);
-        st.set(b("b"), b("1"), ex(1), t);
-        st.set(b("b"), b("2"), ex(100), t); // stale 1s deadline remains in heap
-        st.set(b("c"), b("1"), ex(1), t);
+        st.set(b("a"), b("1"), ex(1), t).unwrap();
+        st.set(b("b"), b("1"), ex(1), t).unwrap();
+        st.set(b("b"), b("2"), ex(100), t).unwrap(); // stale 1s deadline remains in heap
+        st.set(b("c"), b("1"), ex(1), t).unwrap();
         st.persist(b"c", t);
         assert_eq!(st.sweep(t + 2 * S, 100), 1);
         assert_eq!(st.get(b"a", t), None);
@@ -556,9 +999,30 @@ mod tests {
                     ..Default::default()
                 },
                 t,
-            );
+            )
+            .unwrap();
         }
         assert!(st.deadlines() <= 1026, "{}", st.deadlines());
+    }
+
+    #[test]
+    fn deadline_heap_rebuild_keeps_newest_expiry() {
+        let st = Store::new(1);
+        let t = Instant::now();
+        for i in 0..=1024u32 {
+            st.set(
+                b("k"),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(t + S + Duration::from_nanos(i.into())),
+                    ..Default::default()
+                },
+                t,
+            )
+            .unwrap();
+        }
+        assert_eq!(st.sweep(t + 2 * S, 2048), 1);
+        assert_eq!(st.get(b"k", t + 2 * S), None);
     }
 
     #[test]
@@ -567,10 +1031,11 @@ mod tests {
         let t = Instant::now();
         assert_eq!(st.incr_by(b"n", 5, t), Ok(5));
         assert_eq!(st.incr_by(b"n", -7, t), Ok(-2));
-        st.set(b("n"), b(&i64::MAX.to_string()), SetOpts::default(), t);
+        st.set(b("n"), b(&i64::MAX.to_string()), SetOpts::default(), t)
+            .unwrap();
         assert_eq!(st.incr_by(b"n", 1, t), Err(StoreError::Overflow));
         for bad in ["x", "", " 1", "+1", "01", "-0", "1.5"] {
-            st.set(b("s"), b(bad), SetOpts::default(), t);
+            st.set(b("s"), b(bad), SetOpts::default(), t).unwrap();
             assert_eq!(
                 st.incr_by(b"s", 1, t),
                 Err(StoreError::NotInteger),
@@ -585,7 +1050,8 @@ mod tests {
                 ..Default::default()
             },
             t,
-        );
+        )
+        .unwrap();
         st.incr_by(b"e", 1, t).unwrap();
         assert_eq!(st.ttl(b"e", t), Ttl::Expires(S));
     }
@@ -597,7 +1063,7 @@ mod tests {
         let pairs: Vec<_> = (0..50)
             .map(|i| (b(&format!("k{i}")), b(&i.to_string())))
             .collect();
-        st.mset(pairs);
+        st.mset(pairs, t).unwrap();
         let keys: Vec<String> = (0..52).map(|i| format!("k{i}")).collect();
         let got = st.mget(&keys, t);
         assert_eq!(got[49], Some(b("49")));
@@ -649,7 +1115,11 @@ mod tests {
                     let mut i = 0u64;
                     while !stop.load(Relaxed) {
                         let v = b(&format!("{w}-{i}"));
-                        st.mset(keys.iter().map(|k| (k.clone(), v.clone())).collect());
+                        st.mset(
+                            keys.iter().map(|k| (k.clone(), v.clone())).collect(),
+                            Instant::now(),
+                        )
+                        .unwrap();
                         i += 1;
                     }
                 })
@@ -661,5 +1131,265 @@ mod tests {
         }
         stop.store(true, Relaxed);
         writers.into_iter().for_each(|h| h.join().unwrap());
+    }
+
+    proptest! {
+        #[test]
+        fn accounting_invariants_hold_after_random_operations(
+            ops in prop::collection::vec((0u8..9, 0u8..8, 0u8..32), 0..250)
+        ) {
+            let st = Store::new(4);
+            let base = Instant::now();
+            for (step, (op, key_id, value_id)) in ops.into_iter().enumerate() {
+                let now = base + Duration::from_millis(step as u64);
+                let key = b(&format!("k{key_id}"));
+                let value = b(&"v".repeat(value_id as usize));
+                match op {
+                    0 | 1 => {
+                        let opts = if op == 1 {
+                            SetOpts {
+                                expires_at: Some(now + Duration::from_millis(value_id as u64)),
+                                ..Default::default()
+                            }
+                        } else {
+                            SetOpts::default()
+                        };
+                        let _ = st.set(key, value, opts, now);
+                    }
+                    2 => {
+                        let _ = st.incr_by(&key, i64::from(value_id), now);
+                    }
+                    3 => {
+                        st.del(&[key], now);
+                    }
+                    4 => {
+                        let other = b(&format!("k{}", (key_id + 1) % 8));
+                        st.mset(vec![(key, value), (other, b("mset"))], now).unwrap();
+                    }
+                    5 => {
+                        let at = if value_id % 2 == 0 {
+                            now + Duration::from_millis(value_id as u64)
+                        } else {
+                            now.checked_sub(Duration::from_millis(value_id as u64)).unwrap_or(now)
+                        };
+                        st.expire_at(&key, at, now);
+                    }
+                    6 => {
+                        st.sweep(now, value_id as usize);
+                    }
+                    7 => {
+                        st.flush();
+                    }
+                    _ => {
+                        st.persist(&key, now);
+                    }
+                }
+                st.check_invariants();
+            }
+        }
+    }
+
+    #[test]
+    fn allkeys_lru_preserves_recently_accessed_keys() {
+        let budget = 1000 * Shard::entry_size(b"k0000", b"v");
+        let st = Store::with_limits(1, budget, Eviction::AllKeysLru);
+        let base = Instant::now();
+        for i in 0..1000 {
+            let key = b(&format!("k{i:04}"));
+            st.set(
+                key,
+                b("v"),
+                SetOpts::default(),
+                base + Duration::from_millis(i),
+            )
+            .unwrap();
+        }
+        let mut access = 0u64;
+        for _ in 0..5 {
+            for i in 0..500 {
+                let key = format!("k{i:04}");
+                st.get(
+                    key.as_bytes(),
+                    base + Duration::from_secs(10) + Duration::from_millis(access),
+                );
+                access += 1;
+            }
+        }
+        for i in 0..500 {
+            let key = b(&format!("n{i:04}"));
+            st.set(
+                key,
+                b("v"),
+                SetOpts::default(),
+                base + Duration::from_secs(20) + Duration::from_millis(i),
+            )
+            .unwrap();
+        }
+        let checked_at = base + Duration::from_secs(20_000);
+        let hot_survivors = (0..500)
+            .filter(|i| st.get(format!("k{i:04}").as_bytes(), checked_at).is_some())
+            .count();
+        let cold_survivors = (500..1000)
+            .filter(|i| st.get(format!("k{i:04}").as_bytes(), checked_at).is_some())
+            .count();
+        println!(
+            "LRU survivors: hot {hot_survivors}/500 ({:.1}%), cold {cold_survivors}/500 ({:.1}%)",
+            hot_survivors as f64 / 5.0,
+            cold_survivors as f64 / 5.0
+        );
+        assert!(
+            hot_survivors >= 450,
+            "hot LRU survivors: {hot_survivors}/500 ({:.1}%)",
+            hot_survivors as f64 / 5.0
+        );
+        assert!(
+            cold_survivors <= 200,
+            "cold LRU survivors: {cold_survivors}/500 ({:.1}%)",
+            cold_survivors as f64 / 5.0
+        );
+        st.check_invariants();
+    }
+
+    #[test]
+    fn sampled_lru_falls_back_when_draws_miss_the_only_eligible_key() {
+        let now = Instant::now();
+        let mut shard = Shard::new(6);
+        for i in 0..10 {
+            shard.insert(b(&format!("k{i:02}")), b("v"), None, now);
+        }
+        let protected: Vec<Bytes> = (0..9).map(|i| b(&format!("k{i:02}"))).collect();
+        let budget = shard.used;
+        let victims = shard
+            .eviction_plan(budget + 1, &protected, budget, Eviction::AllKeysLru)
+            .unwrap();
+        assert_eq!(victims, vec![b("k09")]);
+    }
+
+    #[test]
+    fn allkeys_lru_allows_a_large_write_that_needs_nine_evictions() {
+        let small_size = Shard::entry_size(b"k000", b"v");
+        let budget = 10 * small_size;
+        let st = Store::with_limits(1, budget, Eviction::AllKeysLru);
+        let now = Instant::now();
+        for i in 0..10 {
+            st.set(b(&format!("k{i:03}")), b("v"), SetOpts::default(), now)
+                .unwrap();
+        }
+
+        let large_key = b("large");
+        let large_value_len = 9 * small_size - large_key.len() - ENTRY_OVERHEAD;
+        let large_value = Bytes::from(vec![b'x'; large_value_len]);
+        assert_eq!(Shard::entry_size(&large_key, &large_value), 9 * small_size);
+        st.set(large_key.clone(), large_value, SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(st.used_memory(), budget);
+        assert_eq!(st.len(), 2);
+        assert_eq!(st.evicted_total(), 9);
+        st.check_invariants();
+    }
+
+    #[test]
+    fn noeviction_returns_oom_but_del_and_reads_still_work() {
+        let budget = Shard::entry_size(b"k", b"v");
+        let st = Store::with_limits(1, budget, Eviction::NoEviction);
+        let now = Instant::now();
+        st.set(b("k"), b("v"), SetOpts::default(), now).unwrap();
+        assert_eq!(st.get(b"k", now), Some(b("v")));
+        assert_eq!(
+            st.set(b("x"), b("v"), SetOpts::default(), now),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(st.del(&[b"k"], now), 1);
+        assert_eq!(
+            st.set(b("x"), b("v"), SetOpts::default(), now),
+            Ok((true, None))
+        );
+        st.check_invariants();
+    }
+
+    #[test]
+    fn volatile_lru_only_evicts_keys_with_a_ttl() {
+        let budget = Shard::entry_size(b"k", b"v");
+        let now = Instant::now();
+        let no_volatile = Store::with_limits(1, budget, Eviction::VolatileLru);
+        no_volatile
+            .set(b("k"), b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(
+            no_volatile.set(b("x"), b("v"), SetOpts::default(), now),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(no_volatile.get(b"k", now), Some(b("v")));
+
+        let with_volatile = Store::with_limits(1, budget, Eviction::VolatileLru);
+        with_volatile
+            .set(
+                b("k"),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(now + S),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        with_volatile
+            .set(b("x"), b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(with_volatile.get(b"k", now), None);
+        assert_eq!(with_volatile.evicted_total(), 1);
+        with_volatile.check_invariants();
+    }
+
+    #[test]
+    fn mset_does_not_write_any_key_if_one_shard_cannot_fit() {
+        let budget = Shard::entry_size(b"k0000", b"v");
+        let st = Store::with_limits(2, budget * 2, Eviction::NoEviction);
+        let keys: Vec<String> = (0..10_000).map(|i| format!("k{i:04}")).collect();
+        let existing = keys
+            .iter()
+            .find(|key| st.shard_of(key.as_bytes()) == 0)
+            .cloned()
+            .unwrap();
+        let empty_shard_key = keys
+            .iter()
+            .find(|key| st.shard_of(key.as_bytes()) == 1)
+            .cloned()
+            .unwrap();
+        let full_shard_key = keys
+            .iter()
+            .find(|key| st.shard_of(key.as_bytes()) == 0 && key.as_str() != existing.as_str())
+            .cloned()
+            .unwrap();
+        let now = Instant::now();
+        st.set(b(&existing), b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(
+            st.mset(
+                vec![(b(&empty_shard_key), b("v")), (b(&full_shard_key), b("v")),],
+                now,
+            ),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(st.get(empty_shard_key.as_bytes(), now), None);
+        assert_eq!(st.get(full_shard_key.as_bytes(), now), None);
+        assert_eq!(st.get(existing.as_bytes(), now), Some(b("v")));
+        st.check_invariants();
+    }
+
+    #[test]
+    fn successful_writes_respect_each_shard_budget() {
+        let st = Store::with_limits(4, 1024, Eviction::AllKeysRandom);
+        let now = Instant::now();
+        for i in 0..200 {
+            let key = b(&format!("k{i:04}"));
+            if st.set(key.clone(), b("v"), SetOpts::default(), now).is_ok() {
+                st.check_invariants();
+            }
+            if i % 10 == 0 {
+                let _ = st.incr_by(&key, 1, now);
+                st.check_invariants();
+            }
+        }
     }
 }

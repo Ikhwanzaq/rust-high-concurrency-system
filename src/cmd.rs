@@ -90,6 +90,7 @@ fn store_err(e: StoreError) -> String {
     match e {
         StoreError::NotInteger => NOT_INT.into(),
         StoreError::Overflow => "ERR increment or decrement would overflow".into(),
+        StoreError::Oom => "OOM command not allowed when used memory > 'maxmemory'.".into(),
     }
 }
 
@@ -138,7 +139,9 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 }
                 i += 1;
             }
-            let (ok, old) = st.set(a[1].clone(), a[2].clone(), opts, now);
+            let (ok, old) = st
+                .set(a[1].clone(), a[2].clone(), opts, now)
+                .map_err(store_err)?;
             match (get, ok, old) {
                 (true, _, Some(v)) => resp::bulk(out, &v),
                 (true, _, None) | (false, false, _) => resp::null(out),
@@ -186,7 +189,9 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                     .chunks(2)
                     .map(|p| (p[0].clone(), p[1].clone()))
                     .collect(),
-            );
+                now,
+            )
+            .map_err(store_err)?;
             resp::simple(out, "OK");
         }
         b"EXPIRE" | b"PEXPIRE" => {
@@ -238,9 +243,13 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
         }
         b"INFO" => {
             let mut s = format!(
-                "# Server\r\nrhcs_version:{}\r\nshards:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                "# Server\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
                 env!("CARGO_PKG_VERSION"),
                 st.shard_count(),
+                st.used_memory(),
+                st.maxmemory(),
+                st.eviction_policy(),
+                st.evicted_total(),
                 st.len(),
                 st.expired_total()
             );
