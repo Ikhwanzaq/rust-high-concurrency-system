@@ -9,6 +9,7 @@ consumers, connection limits, and a graceful shutdown that answers every command
 clients ─TCP─▶ accept loop ─(semaphore: max-clients)─▶ 1 task per connection
                                                        │ parse all buffered commands (zero-copy)
                                                        │ execute against the store
+                                                       │ MULTI/EXEC locks its shard set once
                                                        │ one write_all per batch
                                                        ▼
                        Store: 2^k shards × Mutex<HashMap + expiry heap>
@@ -75,6 +76,10 @@ competes for the same 8 cores, which caps both servers.
 | `maxmemory` evicts under pipelined writes and noeviction OOM keeps TCP open | [`maxmemory_allkeys_lru_evicts_during_pipelined_sets`](tests/server.rs), [`noeviction_oom_keeps_tcp_connection_open`](tests/server.rs) |
 | 32 clients × 1000 `INCR` return exactly `1..=32000`, no duplicates | [`concurrent_incr_is_linearizable`](tests/server.rs) |
 | `MGET` never observes a half-applied `MSET` across shards | [`mset_mget_are_atomic_over_tcp`](tests/server.rs) |
+| `EXEC` transfers a value across shards without a broken sum in concurrent `MGET`s | [`cross_shard_transfer_and_mget_preserve_the_sum`](tests/server.rs) |
+| 16 concurrent `WATCH` clients × 500 `INCR`s finish at exactly 8000 | [`concurrent_watch_incr_clients_reach_exact_total`](tests/transactions.rs) |
+| AOF `always` restart preserves a transaction; a torn `__TXN` record is dropped whole | [`transactions.rs`](tests/transactions.rs) |
+| Replication applies transfers atomically; `WAIT` then yields matching digests | [`replication_applies_transfers_atomically_and_converges_after_wait`](tests/transactions.rs) |
 | A client that never reads gets backpressure, others are not slowed | [`slow_consumer_gets_backpressure_and_is_isolated`](tests/server.rs) |
 | Shutdown mid-pipeline: answered == applied, idle clients see EOF | [`graceful_shutdown_answers_everything_it_executed`](tests/server.rs) |
 | Expired keys are reclaimed without being read | [`active_expiry_reclaims_untouched_keys`](tests/server.rs) |
@@ -124,14 +129,20 @@ applies the configured policy (eviction, or OOM under `noeviction`).
 
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
-REPLICAOF WAIT QUIT`, plus `COMMAND`, `CONFIG` and `CLIENT` stubs for client handshakes.
+REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG` and `CLIENT`
+stubs for client handshakes.
 `SET`, `MSET`, and new/growing increments respect the configured memory limit; reads and
 deletion commands remain available after OOM. Replies and error strings match Redis.
+
+`MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
+per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
+commands. A nonempty transaction is one internal journal record, so AOF recovery and replication
+apply its effects atomically.
 
 ## Docs
 
 - [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
 ## CI

@@ -107,6 +107,24 @@ impl Entry {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct WatchToken {
+    shard: usize,
+    key: Bytes,
+    version: u64,
+}
+
+impl WatchToken {
+    pub fn key(&self) -> &Bytes {
+        &self.key
+    }
+}
+
+struct WatchSlot {
+    refs: u32,
+    version: u64,
+}
+
 struct Shard {
     map: HashMap<Bytes, Entry>,
     keys: Vec<Bytes>,
@@ -114,6 +132,7 @@ struct Shard {
     used: usize,
     rng: u64,
     eviction_pool: Vec<(Bytes, Instant)>,
+    watches: HashMap<Bytes, WatchSlot>,
 }
 
 impl Shard {
@@ -125,6 +144,29 @@ impl Shard {
             used: 0,
             rng: if rng == 0 { 0x9e37_79b9_7f4a_7c15 } else { rng },
             eviction_pool: Vec::new(),
+            watches: HashMap::new(),
+        }
+    }
+
+    fn bump_watch(&mut self, key: &[u8]) {
+        if self.watches.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.watches.get_mut(key) {
+            slot.version = slot.version.wrapping_add(1);
+        }
+    }
+
+    fn unwatch(&mut self, key: &[u8]) {
+        let remove = match self.watches.get_mut(key) {
+            Some(slot) => {
+                slot.refs = slot.refs.saturating_sub(1);
+                slot.refs == 0
+            }
+            None => false,
+        };
+        if remove {
+            self.watches.remove(key);
         }
     }
 
@@ -143,6 +185,7 @@ impl Shard {
 
     fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.map.remove(key)?;
+        self.bump_watch(key);
         self.used -= Self::entry_size(key, &entry.val);
         let slot = entry.slot as usize;
         self.keys.swap_remove(slot);
@@ -159,6 +202,7 @@ impl Shard {
 
     fn insert(&mut self, key: Bytes, val: Bytes, exp: Option<Instant>, now: Instant) {
         self.remove(&key);
+        self.bump_watch(&key);
         let slot = u32::try_from(self.keys.len()).expect("shard contains more than u32::MAX keys");
         self.used += Self::entry_size(&key, &val);
         self.keys.push(key.clone());
@@ -177,11 +221,14 @@ impl Shard {
     }
 
     fn replace_value(&mut self, key: &[u8], val: Bytes, now: Instant) {
-        let entry = self.map.get_mut(key).expect("live key");
-        self.used -= entry.val.len();
-        self.used += val.len();
-        entry.val = val;
-        entry.last_access = now;
+        {
+            let entry = self.map.get_mut(key).expect("live key");
+            self.used -= entry.val.len();
+            self.used += val.len();
+            entry.val = val;
+            entry.last_access = now;
+        }
+        self.bump_watch(key);
     }
 
     fn clear(&mut self) {
@@ -190,6 +237,9 @@ impl Shard {
         self.deadlines.clear();
         self.used = 0;
         self.eviction_pool.clear();
+        for slot in self.watches.values_mut() {
+            slot.version = slot.version.wrapping_add(1);
+        }
     }
 
     fn eligible_access(
@@ -352,19 +402,276 @@ pub struct Store {
     replica: AtomicBool,
 }
 
+enum EffectSink<'a> {
+    Journal,
+    Buffer(&'a mut Vec<Effect>),
+}
+
+impl EffectSink<'_> {
+    fn set(&mut self, store: &Store, key: &[u8], val: &[u8], exp: Option<Instant>) {
+        match self {
+            Self::Journal => store.log(|journal| journal.set(key, val, exp)),
+            Self::Buffer(effects) => effects.push(Effect::Set {
+                key: Bytes::copy_from_slice(key),
+                val: Bytes::copy_from_slice(val),
+                exp: exp.map(|at| clock().unix_ms(at)),
+            }),
+        }
+    }
+
+    fn del<K: AsRef<[u8]>>(&mut self, store: &Store, keys: &[K]) {
+        if keys.is_empty() {
+            return;
+        }
+        match self {
+            Self::Journal => store.log(|journal| journal.del(keys)),
+            Self::Buffer(effects) => effects.push(Effect::Del(
+                keys.iter()
+                    .map(|key| Bytes::copy_from_slice(key.as_ref()))
+                    .collect(),
+            )),
+        }
+    }
+
+    fn mset(&mut self, store: &Store, pairs: &[(Bytes, Bytes)]) {
+        match self {
+            Self::Journal => store.log(|journal| journal.mset(pairs)),
+            Self::Buffer(effects) => effects.push(Effect::MSet(pairs.to_vec())),
+        }
+    }
+
+    fn expire_at(&mut self, store: &Store, key: &[u8], at: Instant) {
+        match self {
+            Self::Journal => store.log(|journal| journal.expire_at(key, at)),
+            Self::Buffer(effects) => effects.push(Effect::ExpireAt(
+                Bytes::copy_from_slice(key),
+                clock().unix_ms(at),
+            )),
+        }
+    }
+
+    fn persist(&mut self, store: &Store, key: &[u8]) {
+        match self {
+            Self::Journal => store.log(|journal| journal.persist(key)),
+            Self::Buffer(effects) => effects.push(Effect::Persist(Bytes::copy_from_slice(key))),
+        }
+    }
+
+    fn flush(&mut self, store: &Store) {
+        match self {
+            Self::Journal => store.log(|journal| journal.flush()),
+            Self::Buffer(effects) => effects.push(Effect::Flush),
+        }
+    }
+}
+
 impl Shard {
     /// Returns the live entry for `key`, deleting it first if it has expired.
-    fn live(&mut self, key: &[u8], now: Instant, st: &Store) -> Option<&mut Entry> {
+    fn live(
+        &mut self,
+        key: &[u8],
+        now: Instant,
+        st: &Store,
+        sink: &mut EffectSink<'_>,
+    ) -> Option<&mut Entry> {
         if self.map.get(key).is_some_and(|e| e.dead(now)) {
             if st.replica.load(Relaxed) {
                 return None;
             }
             self.remove(key);
             st.expired.fetch_add(1, Relaxed);
-            st.log(|j| j.del(&[key]));
+            sink.del(st, &[key]);
             return None;
         }
         self.map.get_mut(key)
+    }
+
+    fn get(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Option<Bytes> {
+        self.live(key, now, st, sink).map(|entry| {
+            entry.last_access = now;
+            entry.val.clone()
+        })
+    }
+
+    fn set(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        val: Bytes,
+        opts: SetOpts,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(bool, Option<Bytes>), StoreError> {
+        let old = self.live(&key, now, st, sink).map(|entry| {
+            entry.last_access = now;
+            (entry.val.clone(), entry.exp)
+        });
+        let ok = match opts.cond {
+            Cond::Always => true,
+            Cond::Nx => old.is_none(),
+            Cond::Xx => old.is_some(),
+        };
+        if ok {
+            let exp = match (opts.keep_ttl, &old) {
+                (true, Some((_, exp))) => *exp,
+                (true, None) => None,
+                (false, _) => opts.expires_at,
+            };
+            if let Some(budget) = st.budget {
+                let old_size = old
+                    .as_ref()
+                    .map_or(0, |(old_val, _)| Shard::entry_size(&key, old_val));
+                let target_used = self
+                    .used
+                    .checked_sub(old_size)
+                    .and_then(|used| used.checked_add(Shard::entry_size(&key, &val)))
+                    .ok_or(StoreError::Oom)?;
+                let protected = [key.clone()];
+                let victims = self
+                    .eviction_plan(target_used, &protected, budget, st.eviction)
+                    .ok_or(StoreError::Oom)?;
+                for victim in &victims {
+                    self.remove(victim);
+                }
+                if !victims.is_empty() {
+                    sink.del(st, &victims);
+                    st.evicted.fetch_add(victims.len() as u64, Relaxed);
+                }
+            }
+            sink.set(st, &key, &val, exp);
+            self.insert(key, val, exp, now);
+        }
+        Ok((ok, old.map(|(value, _)| value)))
+    }
+
+    fn incr_by(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        delta: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<i64, StoreError> {
+        let (cur, exp) = match self.live(key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                (
+                    parse_i64(&entry.val).ok_or(StoreError::NotInteger)?,
+                    entry.exp,
+                )
+            }
+            None => (0, None),
+        };
+        let next = cur.checked_add(delta).ok_or(StoreError::Overflow)?;
+        let val = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
+        if let Some(budget) = st.budget {
+            let old_size = self
+                .map
+                .get(key)
+                .map_or(0, |entry| Shard::entry_size(key, &entry.val));
+            let target_used = self
+                .used
+                .checked_sub(old_size)
+                .and_then(|used| used.checked_add(Shard::entry_size(key, &val)))
+                .ok_or(StoreError::Oom)?;
+            let protected = [Bytes::copy_from_slice(key)];
+            let victims = self
+                .eviction_plan(target_used, &protected, budget, st.eviction)
+                .ok_or(StoreError::Oom)?;
+            for victim in &victims {
+                self.remove(victim);
+            }
+            if !victims.is_empty() {
+                sink.del(st, &victims);
+                st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            }
+        }
+        sink.set(st, key, &val, exp);
+        match self.map.get(key) {
+            Some(_) => self.replace_value(key, val, now),
+            None => self.insert(Bytes::copy_from_slice(key), val, exp, now),
+        }
+        Ok(next)
+    }
+
+    fn del_key(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> bool {
+        if self.live(key, now, st, sink).is_some() {
+            self.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn exists(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> bool {
+        self.live(key, now, st, sink).is_some()
+    }
+
+    fn mget(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Option<Bytes> {
+        self.live(key, now, st, sink).map(|entry| {
+            entry.last_access = now;
+            entry.val.clone()
+        })
+    }
+
+    fn expire_at(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        at: Instant,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> bool {
+        if self.live(key, now, st, sink).is_none() {
+            return false;
+        }
+        if at <= now {
+            self.remove(key);
+            st.expired.fetch_add(1, Relaxed);
+            sink.del(st, &[key]);
+            return true;
+        }
+        sink.expire_at(st, key, at);
+        self.map.get_mut(key).expect("live").exp = Some(at);
+        self.push_deadline(at, Bytes::copy_from_slice(key));
+        self.bump_watch(key);
+        true
+    }
+
+    fn persist(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> bool {
+        match self.live(key, now, st, sink) {
+            Some(entry) if entry.exp.is_some() => {
+                entry.exp = None;
+                sink.persist(st, key);
+                self.bump_watch(key);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn ttl(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> Ttl {
+        match self.live(key, now, st, sink) {
+            None => Ttl::Missing,
+            Some(Entry { exp: None, .. }) => Ttl::Persistent,
+            Some(Entry { exp: Some(at), .. }) => Ttl::Expires(*at - now),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
     }
 
     fn push_deadline(&mut self, at: Instant, key: Bytes) {
@@ -471,6 +778,26 @@ impl Store {
         self.shards[self.shard_of(key)].0.lock()
     }
 
+    pub fn watch(&self, key: &[u8]) -> WatchToken {
+        let shard = self.shard_of(key);
+        let mut guard = self.shards[shard].0.lock();
+        let key = Bytes::copy_from_slice(key);
+        let slot = guard.watches.entry(key.clone()).or_insert(WatchSlot {
+            refs: 0,
+            version: 0,
+        });
+        slot.refs = slot.refs.saturating_add(1);
+        WatchToken {
+            shard,
+            key,
+            version: slot.version,
+        }
+    }
+
+    pub fn unwatch(&self, token: WatchToken) {
+        self.shards[token.shard].0.lock().unwatch(&token.key);
+    }
+
     /// Locks the shards of all `keys` in ascending order.
     fn lock_many<K: AsRef<[u8]>>(&self, keys: &[K]) -> Multi<'_> {
         let idx: Vec<usize> = keys.iter().map(|k| self.shard_of(k.as_ref())).collect();
@@ -484,6 +811,28 @@ impl Store {
         Multi { idx, guards }
     }
 
+    /// Locks all distinct key shards in ascending order, or every shard when
+    /// `global` is set.
+    pub fn txn(&self, keys: &[Bytes], global: bool) -> Txn<'_> {
+        let idx: Vec<usize> = keys.iter().map(|key| self.shard_of(key)).collect();
+        let mut order = if global {
+            (0..self.shards.len()).collect()
+        } else {
+            idx.clone()
+        };
+        order.sort_unstable();
+        order.dedup();
+        let guards = order
+            .iter()
+            .map(|&i| (i, self.shards[i].0.lock()))
+            .collect();
+        Txn {
+            store: self,
+            locked: Multi { idx, guards },
+            effects: Vec::new(),
+        }
+    }
+
     /// Keys expired so far, lazily or by `sweep`.
     pub fn expired_total(&self) -> u64 {
         self.expired.load(Relaxed)
@@ -491,7 +840,7 @@ impl Store {
 
     /// Number of stored keys, including expired keys not yet reclaimed.
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.0.lock().map.len()).sum()
+        self.shards.iter().map(|s| s.0.lock().len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -499,10 +848,8 @@ impl Store {
     }
 
     pub fn get(&self, key: &[u8], now: Instant) -> Option<Bytes> {
-        self.lock(key).live(key, now, self).map(|e| {
-            e.last_access = now;
-            e.val.clone()
-        })
+        let mut sink = EffectSink::Journal;
+        self.lock(key).get(self, key, now, &mut sink)
     }
 
     /// `SET`. Returns whether the value was written and the previous value.
@@ -513,121 +860,45 @@ impl Store {
         opts: SetOpts,
         now: Instant,
     ) -> Result<(bool, Option<Bytes>), StoreError> {
-        let mut s = self.lock(&key);
-        let old = s.live(&key, now, self).map(|e| {
-            e.last_access = now;
-            (e.val.clone(), e.exp)
-        });
-        let ok = match opts.cond {
-            Cond::Always => true,
-            Cond::Nx => old.is_none(),
-            Cond::Xx => old.is_some(),
-        };
-        if ok {
-            let exp = match (opts.keep_ttl, &old) {
-                (true, Some((_, exp))) => *exp,
-                (true, None) => None,
-                (false, _) => opts.expires_at,
-            };
-            if let Some(budget) = self.budget {
-                let old_size = old
-                    .as_ref()
-                    .map_or(0, |(old_val, _)| Shard::entry_size(&key, old_val));
-                let target_used = s
-                    .used
-                    .checked_sub(old_size)
-                    .and_then(|used| used.checked_add(Shard::entry_size(&key, &val)))
-                    .ok_or(StoreError::Oom)?;
-                let protected = [key.clone()];
-                let victims = s
-                    .eviction_plan(target_used, &protected, budget, self.eviction)
-                    .ok_or(StoreError::Oom)?;
-                for victim in &victims {
-                    s.remove(victim);
-                }
-                if !victims.is_empty() {
-                    self.log(|j| j.del(&victims));
-                    self.evicted.fetch_add(victims.len() as u64, Relaxed);
-                }
-            }
-            self.log(|j| j.set(&key, &val, exp));
-            s.insert(key, val, exp, now);
-        }
-        Ok((ok, old.map(|(v, _)| v)))
+        let mut sink = EffectSink::Journal;
+        self.lock(&key).set(self, key, val, opts, now, &mut sink)
     }
 
     /// `INCRBY`. Keeps any existing TTL, like Redis.
     pub fn incr_by(&self, key: &[u8], delta: i64, now: Instant) -> Result<i64, StoreError> {
-        let mut s = self.lock(key);
-        let (cur, exp) = match s.live(key, now, self) {
-            Some(e) => {
-                e.last_access = now;
-                (parse_i64(&e.val).ok_or(StoreError::NotInteger)?, e.exp)
-            }
-            None => (0, None),
-        };
-        let next = cur.checked_add(delta).ok_or(StoreError::Overflow)?;
-        let val = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
-        if let Some(budget) = self.budget {
-            let old_size = s.map.get(key).map_or(0, |e| Shard::entry_size(key, &e.val));
-            let target_used = s
-                .used
-                .checked_sub(old_size)
-                .and_then(|used| used.checked_add(Shard::entry_size(key, &val)))
-                .ok_or(StoreError::Oom)?;
-            let protected = [Bytes::copy_from_slice(key)];
-            let victims = s
-                .eviction_plan(target_used, &protected, budget, self.eviction)
-                .ok_or(StoreError::Oom)?;
-            for victim in &victims {
-                s.remove(victim);
-            }
-            if !victims.is_empty() {
-                self.log(|j| j.del(&victims));
-                self.evicted.fetch_add(victims.len() as u64, Relaxed);
-            }
-        }
-        self.log(|j| j.set(key, &val, exp));
-        match s.map.get(key) {
-            Some(_) => s.replace_value(key, val, now),
-            None => s.insert(Bytes::copy_from_slice(key), val, exp, now),
-        }
-        Ok(next)
+        let mut sink = EffectSink::Journal;
+        self.lock(key).incr_by(self, key, delta, now, &mut sink)
     }
 
     /// `DEL`: removes all keys atomically, returning how many existed.
     pub fn del<K: AsRef<[u8]>>(&self, keys: &[K], now: Instant) -> i64 {
         let mut m = self.lock_many(keys);
+        let mut sink = EffectSink::Journal;
         let mut gone: Vec<Bytes> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
-            let s = m.shard(i);
-            if s.live(k.as_ref(), now, self).is_some() {
-                s.remove(k.as_ref());
+            if m.shard(i).del_key(self, k.as_ref(), now, &mut sink) {
                 gone.push(Bytes::copy_from_slice(k.as_ref()));
             }
         }
-        self.log(|j| j.del(&gone));
+        sink.del(self, &gone);
         gone.len() as i64
     }
 
     /// `EXISTS`: counts live keys; repeated keys count repeatedly.
     pub fn exists<K: AsRef<[u8]>>(&self, keys: &[K], now: Instant) -> i64 {
         let mut m = self.lock_many(keys);
+        let mut sink = EffectSink::Journal;
         (0..keys.len())
-            .filter(|&i| m.shard(i).live(keys[i].as_ref(), now, self).is_some())
+            .filter(|&i| m.shard(i).exists(self, keys[i].as_ref(), now, &mut sink))
             .count() as i64
     }
 
     /// `MGET`: a consistent snapshot of all keys.
     pub fn mget<K: AsRef<[u8]>>(&self, keys: &[K], now: Instant) -> Vec<Option<Bytes>> {
         let mut m = self.lock_many(keys);
+        let mut sink = EffectSink::Journal;
         (0..keys.len())
-            .map(|i| {
-                m.shard(i).live(keys[i].as_ref(), now, self).map(|e| {
-                    e.last_access = now;
-                    e.val.clone()
-                })
-            })
+            .map(|i| m.shard(i).mget(self, keys[i].as_ref(), now, &mut sink))
             .collect()
     }
 
@@ -639,22 +910,32 @@ impl Store {
         let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| &k[..]).collect();
         let mut m = self.lock_many(&keys);
         drop(keys);
+        let mut sink = EffectSink::Journal;
+        self.mset_locked(&mut m, pairs, now, &mut sink)
+    }
 
+    fn mset_locked(
+        &self,
+        m: &mut Multi<'_>,
+        pairs: Vec<(Bytes, Bytes)>,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
         let Some(budget) = self.budget else {
-            for (i, (key, _)) in pairs.iter().enumerate() {
-                m.shard(i).live(key, now, self);
+            for (key, _) in &pairs {
+                m.shard_id(self.shard_of(key)).live(key, now, self, sink);
             }
-            self.log(|j| j.mset(&pairs));
-            for (i, (key, val)) in pairs.into_iter().enumerate() {
-                let shard = m.shard(i);
+            sink.mset(self, &pairs);
+            for (key, val) in pairs {
+                let shard = m.shard_id(self.shard_of(&key));
                 shard.insert(key, val, None, now);
             }
             return Ok(());
         };
 
         let mut by_shard: HashMap<usize, Vec<(Bytes, Bytes)>> = HashMap::new();
-        for (i, (key, val)) in pairs.iter().enumerate() {
-            let entries = by_shard.entry(m.idx[i]).or_default();
+        for (key, val) in &pairs {
+            let entries = by_shard.entry(self.shard_of(key)).or_default();
             if let Some((_, existing_val)) = entries.iter_mut().find(|(k, _)| k == key) {
                 *existing_val = val.clone();
             } else {
@@ -685,17 +966,17 @@ impl Store {
             plans.insert(*shard_id, victims);
         }
 
-        for (i, (key, _)) in pairs.iter().enumerate() {
-            m.shard(i).live(key, now, self);
+        for (key, _) in &pairs {
+            m.shard_id(self.shard_of(key)).live(key, now, self, sink);
         }
         let victims: Vec<Bytes> = plans
             .values()
             .flat_map(|shard_victims| shard_victims.iter().cloned())
             .collect();
         if !victims.is_empty() {
-            self.log(|j| j.del(&victims));
+            sink.del(self, &victims);
         }
-        self.log(|j| j.mset(&pairs));
+        sink.mset(self, &pairs);
 
         let mut evicted = 0;
         for (shard_id, shard) in &mut m.guards {
@@ -720,48 +1001,27 @@ impl Store {
     /// `EXPIRE`/`PEXPIRE` with an absolute deadline; a deadline at or before
     /// `now` deletes the key. Returns whether the key existed.
     pub fn expire_at(&self, key: &[u8], at: Instant, now: Instant) -> bool {
-        let mut s = self.lock(key);
-        if s.live(key, now, self).is_none() {
-            return false;
-        }
-        if at <= now {
-            s.remove(key);
-            self.expired.fetch_add(1, Relaxed);
-            self.log(|j| j.del(&[key]));
-            return true;
-        }
-        self.log(|j| j.expire_at(key, at));
-        s.map.get_mut(key).expect("live").exp = Some(at);
-        s.push_deadline(at, Bytes::copy_from_slice(key));
-        true
+        let mut sink = EffectSink::Journal;
+        self.lock(key).expire_at(self, key, at, now, &mut sink)
     }
 
     /// `PERSIST`: returns whether a TTL was removed.
     pub fn persist(&self, key: &[u8], now: Instant) -> bool {
-        let mut s = self.lock(key);
-        match s.live(key, now, self) {
-            Some(e) if e.exp.is_some() => {
-                e.exp = None;
-                self.log(|j| j.persist(key));
-                true
-            }
-            _ => false,
-        }
+        let mut sink = EffectSink::Journal;
+        self.lock(key).persist(self, key, now, &mut sink)
     }
 
     pub fn ttl(&self, key: &[u8], now: Instant) -> Ttl {
-        match self.lock(key).live(key, now, self) {
-            None => Ttl::Missing,
-            Some(Entry { exp: None, .. }) => Ttl::Persistent,
-            Some(Entry { exp: Some(at), .. }) => Ttl::Expires(*at - now),
-        }
+        let mut sink = EffectSink::Journal;
+        self.lock(key).ttl(self, key, now, &mut sink)
     }
 
     /// `FLUSHALL`. Holds every shard lock so the journal sees one cut: no
     /// concurrent write lands on both sides of it.
     pub fn flush(&self) {
         let mut all: Vec<_> = self.shards.iter().map(|s| s.0.lock()).collect();
-        self.log(|j| j.flush());
+        let mut sink = EffectSink::Journal;
+        sink.flush(self);
         for s in all.iter_mut() {
             s.clear();
         }
@@ -809,7 +1069,12 @@ impl Store {
                 let mut m = self.lock_many(&keys);
                 self.log(|j| j.del(&keys));
                 for (i, k) in keys.iter().enumerate() {
-                    m.shard(i).remove(k);
+                    let shard = m.shard(i);
+                    if shard.map.contains_key(k) {
+                        shard.remove(k);
+                    } else {
+                        shard.bump_watch(k);
+                    }
                 }
             }
             Effect::ExpireAt(key, ms) => {
@@ -818,7 +1083,10 @@ impl Store {
                 if let Some(e) = s.map.get_mut(&key) {
                     self.log(|j| j.expire_at(&key, at));
                     e.exp = Some(at);
+                    s.bump_watch(&key);
                     s.push_deadline(at, key);
+                } else {
+                    s.bump_watch(&key);
                 }
             }
             Effect::Persist(key) => {
@@ -826,10 +1094,32 @@ impl Store {
                 if let Some(e) = s.map.get_mut(&key) {
                     e.exp = None;
                     self.log(|j| j.persist(&key));
+                    s.bump_watch(&key);
+                } else {
+                    s.bump_watch(&key);
                 }
             }
             Effect::Flush => self.flush(),
+            Effect::Txn(effects) => self.apply_txn(effects),
         }
+    }
+
+    fn apply_txn(&self, effects: Vec<Effect>) {
+        let mut keys = Vec::new();
+        let mut global = false;
+        for effect in &effects {
+            match effect {
+                Effect::Set { key, .. } | Effect::ExpireAt(key, _) | Effect::Persist(key) => {
+                    keys.push(key.clone())
+                }
+                Effect::MSet(pairs) => keys.extend(pairs.iter().map(|(key, _)| key.clone())),
+                Effect::Del(del_keys) => keys.extend(del_keys.iter().cloned()),
+                Effect::Flush => global = true,
+                Effect::Txn(_) => unreachable!("nested transaction effect"),
+            }
+        }
+        let mut txn = self.txn(&keys, global);
+        txn.apply_record(&effects);
     }
 
     fn apply_mset(&self, pairs: Vec<(Bytes, Bytes)>) {
@@ -937,11 +1227,268 @@ impl Multi<'_> {
     /// The locked shard holding the `i`-th key.
     fn shard(&mut self, i: usize) -> &mut Shard {
         let want = self.idx[i];
+        self.shard_id(want)
+    }
+
+    fn shard_id(&mut self, want: usize) -> &mut Shard {
         let at = self
             .guards
             .binary_search_by_key(&want, |(i, _)| *i)
             .expect("locked");
         &mut self.guards[at].1
+    }
+}
+
+pub struct Txn<'a> {
+    store: &'a Store,
+    locked: Multi<'a>,
+    effects: Vec<Effect>,
+}
+
+impl Txn<'_> {
+    pub fn get(&mut self, key: &[u8], now: Instant) -> Option<Bytes> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .get(store, key, now, &mut sink)
+    }
+
+    pub fn set(
+        &mut self,
+        key: Bytes,
+        val: Bytes,
+        opts: SetOpts,
+        now: Instant,
+    ) -> Result<(bool, Option<Bytes>), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(&key))
+            .set(store, key, val, opts, now, &mut sink)
+    }
+
+    pub fn incr_by(&mut self, key: &[u8], delta: i64, now: Instant) -> Result<i64, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .incr_by(store, key, delta, now, &mut sink)
+    }
+
+    pub fn del<K: AsRef<[u8]>>(&mut self, keys: &[K], now: Instant) -> i64 {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let mut gone = Vec::new();
+        for key in keys {
+            let key = key.as_ref();
+            if self
+                .locked
+                .shard_id(store.shard_of(key))
+                .del_key(store, key, now, &mut sink)
+            {
+                gone.push(Bytes::copy_from_slice(key));
+            }
+        }
+        sink.del(store, &gone);
+        gone.len() as i64
+    }
+
+    pub fn exists<K: AsRef<[u8]>>(&mut self, keys: &[K], now: Instant) -> i64 {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        keys.iter()
+            .filter(|key| {
+                self.locked.shard_id(store.shard_of(key.as_ref())).exists(
+                    store,
+                    key.as_ref(),
+                    now,
+                    &mut sink,
+                )
+            })
+            .count() as i64
+    }
+
+    pub fn mget<K: AsRef<[u8]>>(&mut self, keys: &[K], now: Instant) -> Vec<Option<Bytes>> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        keys.iter()
+            .map(|key| {
+                self.locked.shard_id(store.shard_of(key.as_ref())).mget(
+                    store,
+                    key.as_ref(),
+                    now,
+                    &mut sink,
+                )
+            })
+            .collect()
+    }
+
+    pub fn mset(&mut self, pairs: Vec<(Bytes, Bytes)>, now: Instant) -> Result<(), StoreError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        store.mset_locked(&mut self.locked, pairs, now, &mut sink)
+    }
+
+    pub fn expire_at(&mut self, key: &[u8], at: Instant, now: Instant) -> bool {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .expire_at(store, key, at, now, &mut sink)
+    }
+
+    pub fn persist(&mut self, key: &[u8], now: Instant) -> bool {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .persist(store, key, now, &mut sink)
+    }
+
+    pub fn ttl(&mut self, key: &[u8], now: Instant) -> Ttl {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .ttl(store, key, now, &mut sink)
+    }
+
+    pub fn flush(&mut self) {
+        assert_eq!(self.locked.guards.len(), self.store.shards.len());
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        sink.flush(self.store);
+        for (_, shard) in &mut self.locked.guards {
+            shard.clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        assert_eq!(self.locked.guards.len(), self.store.shards.len());
+        self.locked
+            .guards
+            .iter()
+            .map(|(_, shard)| shard.len())
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn used_memory(&self) -> usize {
+        assert_eq!(self.locked.guards.len(), self.store.shards.len());
+        self.locked.guards.iter().map(|(_, shard)| shard.used).sum()
+    }
+
+    pub fn digest(&self) -> (usize, u64) {
+        use std::hash::{Hash, Hasher};
+        assert_eq!(self.locked.guards.len(), self.store.shards.len());
+        let (mut count, mut digest) = (0, 0u64);
+        for (_, shard) in &self.locked.guards {
+            for (key, entry) in &shard.map {
+                let item = (
+                    key.clone(),
+                    entry.val.clone(),
+                    entry.exp.map(|at| clock().unix_ms(at)),
+                );
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                item.hash(&mut hasher);
+                digest ^= hasher.finish();
+                count += 1;
+            }
+        }
+        (count, digest)
+    }
+
+    pub fn watches_valid(&mut self, tokens: &[WatchToken]) -> bool {
+        tokens.iter().all(|token| {
+            self.locked
+                .shard_id(token.shard)
+                .watches
+                .get(&token.key)
+                .is_some_and(|slot| slot.version == token.version)
+        })
+    }
+
+    pub fn unwatch(&mut self, tokens: &[WatchToken]) {
+        for token in tokens {
+            self.locked.shard_id(token.shard).unwatch(&token.key);
+        }
+    }
+
+    fn apply_record(&mut self, effects: &[Effect]) {
+        let now = Instant::now();
+        for effect in effects {
+            match effect {
+                Effect::Set { key, val, exp } => {
+                    self.locked.shard_id(self.store.shard_of(key)).insert(
+                        key.clone(),
+                        val.clone(),
+                        exp.map(|ms| clock().instant(ms)),
+                        now,
+                    )
+                }
+                Effect::MSet(pairs) => {
+                    for (key, val) in pairs {
+                        self.locked.shard_id(self.store.shard_of(key)).insert(
+                            key.clone(),
+                            val.clone(),
+                            None,
+                            now,
+                        );
+                    }
+                }
+                Effect::Del(keys) => {
+                    for key in keys {
+                        let shard = self.locked.shard_id(self.store.shard_of(key));
+                        if shard.map.contains_key(key) {
+                            shard.remove(key);
+                        } else {
+                            shard.bump_watch(key);
+                        }
+                    }
+                }
+                Effect::ExpireAt(key, ms) => {
+                    let at = clock().instant(*ms);
+                    let shard = self.locked.shard_id(self.store.shard_of(key));
+                    if let Some(entry) = shard.map.get_mut(key) {
+                        entry.exp = Some(at);
+                        shard.bump_watch(key);
+                        shard.push_deadline(at, key.clone());
+                    } else {
+                        shard.bump_watch(key);
+                    }
+                }
+                Effect::Persist(key) => {
+                    let shard = self.locked.shard_id(self.store.shard_of(key));
+                    if let Some(entry) = shard.map.get_mut(key) {
+                        entry.exp = None;
+                        shard.bump_watch(key);
+                    } else {
+                        shard.bump_watch(key);
+                    }
+                }
+                Effect::Flush => {
+                    for (_, shard) in &mut self.locked.guards {
+                        shard.clear();
+                    }
+                }
+                Effect::Txn(_) => unreachable!("nested transaction effect"),
+            }
+        }
+        self.effects.extend_from_slice(effects);
+    }
+}
+
+impl Drop for Txn<'_> {
+    fn drop(&mut self) {
+        if !self.effects.is_empty() {
+            self.store.log(|journal| journal.txn(&self.effects));
+        }
     }
 }
 
@@ -1163,6 +1710,205 @@ mod tests {
         assert_eq!(st.exists(&["k1", "k1", "nope"], t), 2);
         assert_eq!(st.del(&["k1", "k1", "k2", "nope"], t), 2);
         assert_eq!(st.len(), 48);
+    }
+
+    #[test]
+    fn txn_locks_distinct_shards_in_ascending_order() {
+        let st = Store::new(8);
+        let mut first = None;
+        let mut second = None;
+        for i in 0..1000 {
+            let key = b(&format!("k{i}"));
+            let shard = st.shard_of(&key);
+            if let Some((_, first_shard)) = first.as_ref() {
+                if shard != *first_shard {
+                    second = Some((key, shard));
+                    break;
+                }
+            } else {
+                first = Some((key, shard));
+            }
+        }
+        let (first_key, first_shard) = first.unwrap();
+        let (second_key, second_shard) = second.unwrap();
+        let keys = [second_key, first_key];
+        let txn = st.txn(&keys, false);
+        let locked: Vec<_> = txn.locked.guards.iter().map(|(i, _)| *i).collect();
+        assert_eq!(
+            locked,
+            vec![first_shard.min(second_shard), first_shard.max(second_shard)]
+        );
+    }
+
+    #[test]
+    fn txn_is_one_journal_record_and_replays_atomically() {
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let store = Store::with_journal(8, journal.clone());
+        let now = Instant::now();
+        let keys = [b("a"), b("b")];
+        let empty = store.txn(&[], false);
+        drop(empty);
+        assert_eq!(journal.offset(), 0);
+        {
+            let mut txn = store.txn(&keys, false);
+            txn.set(b("a"), b("1"), SetOpts::default(), now).unwrap();
+            txn.incr_by(b"b", 2, now).unwrap();
+        }
+        let (mut bytes, _) = journal.take_aof(Duration::ZERO);
+        let args = parse_command(&mut bytes, &Limits::default())
+            .unwrap()
+            .unwrap();
+        let effect = Effect::parse(&args).unwrap();
+        assert_eq!(
+            effect,
+            Effect::Txn(vec![
+                Effect::Set {
+                    key: b("a"),
+                    val: b("1"),
+                    exp: None,
+                },
+                Effect::Set {
+                    key: b("b"),
+                    val: b("2"),
+                    exp: None,
+                },
+            ])
+        );
+        assert!(bytes.is_empty());
+
+        let replica_journal = Arc::new(Journal::new());
+        replica_journal.enable_aof();
+        let replica = Store::with_journal(8, replica_journal.clone());
+        replica.apply(effect);
+        assert_eq!(replica.get(b"a", now), Some(b("1")));
+        assert_eq!(replica.get(b"b", now), Some(b("2")));
+        let (mut replica_bytes, _) = replica_journal.take_aof(Duration::ZERO);
+        let replicated = parse_command(&mut replica_bytes, &Limits::default())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(Effect::parse(&replicated), Some(Effect::Txn(_))));
+        assert!(replica_bytes.is_empty());
+    }
+
+    fn watch_is_valid(store: &Store, token: &WatchToken) -> bool {
+        let keys = [token.key.clone()];
+        let mut txn = store.txn(&keys, false);
+        let valid = txn.watches_valid(std::slice::from_ref(token));
+        txn.unwatch(std::slice::from_ref(token));
+        valid
+    }
+
+    #[test]
+    fn watch_versions_track_key_mutations_but_not_same_shard_neighbors() {
+        let store = Store::new(8);
+        let now = Instant::now();
+        let watched = b("watched");
+        let unrelated = (0..1000)
+            .map(|i| b(&format!("unrelated-{i}")))
+            .find(|key| store.shard_of(key) == store.shard_of(&watched))
+            .unwrap();
+        let token = store.watch(&watched);
+        store
+            .set(unrelated, b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert!(watch_is_valid(&store, &token));
+        store.set(watched, b("v"), SetOpts::default(), now).unwrap();
+        assert!(!watch_is_valid(&store, &token));
+
+        let expiring = b("expiring");
+        store
+            .set(
+                expiring.clone(),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(now + S),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let lazy = store.watch(&expiring);
+        store.get(&expiring, now + 2 * S);
+        assert!(!watch_is_valid(&store, &lazy));
+
+        let swept = b("swept");
+        store
+            .set(
+                swept.clone(),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(now + S),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let sweep_token = store.watch(&swept);
+        store.sweep(now + 2 * S, 16);
+        assert!(!watch_is_valid(&store, &sweep_token));
+
+        let persistent = b("persistent");
+        store
+            .set(
+                persistent.clone(),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(now + 10 * S),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let persist_token = store.watch(&persistent);
+        store.persist(&persistent, now);
+        assert!(!watch_is_valid(&store, &persist_token));
+    }
+
+    #[test]
+    fn watch_versions_include_eviction_flush_and_applied_effects() {
+        let now = Instant::now();
+        let store = Store::with_limits(1, 80, Eviction::AllKeysRandom);
+        let key = b("k");
+        store
+            .set(key.clone(), b("v"), SetOpts::default(), now)
+            .unwrap();
+        let evicted = store.watch(&key);
+        store
+            .set(b("next"), b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert!(!watch_is_valid(&store, &evicted));
+
+        let flushed = store.watch(b"next");
+        store.flush();
+        assert!(!watch_is_valid(&store, &flushed));
+
+        let applied = store.watch(b"applied");
+        store.apply(Effect::Set {
+            key: b("applied"),
+            val: b("v"),
+            exp: None,
+        });
+        assert!(!watch_is_valid(&store, &applied));
+
+        store
+            .set(b("ttl"), b("v"), SetOpts::default(), now)
+            .unwrap();
+        let expire_applied = store.watch(b"ttl");
+        store.apply(Effect::ExpireAt(b("ttl"), clock().unix_ms(now + S)));
+        assert!(!watch_is_valid(&store, &expire_applied));
+
+        let persist_applied = store.watch(b"ttl");
+        store.apply(Effect::Persist(b("ttl")));
+        assert!(!watch_is_valid(&store, &persist_applied));
+
+        let txn_applied = store.watch(b"txn-applied");
+        store.apply(Effect::Txn(vec![Effect::Set {
+            key: b("txn-applied"),
+            val: b("v"),
+            exp: None,
+        }]));
+        assert!(!watch_is_valid(&store, &txn_applied));
     }
 
     #[test]

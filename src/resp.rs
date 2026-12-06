@@ -189,6 +189,10 @@ pub fn null(out: &mut BytesMut) {
     out.put_slice(b"$-1\r\n");
 }
 
+pub fn null_array(out: &mut BytesMut) {
+    out.put_slice(b"*-1\r\n");
+}
+
 pub fn array_len(out: &mut BytesMut, n: usize) {
     header(out, b'*', n as i64);
 }

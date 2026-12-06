@@ -8,7 +8,7 @@ step() { printf '\n== %s\n' "$*"; }
 step "cargo fmt";    cargo fmt --all -- --check
 step "cargo clippy"; cargo clippy -q --all-targets --locked -- -D warnings
 step "cargo test";   cargo test -q --locked
-step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication
+step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication --test transactions
 step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/null
 step "release build"; cargo build -q --release --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
@@ -17,6 +17,11 @@ docker_clean
 trap docker_clean EXIT
 docker run -d --name rhcs-ci -p 16379:6379 -v rhcs-ci-data:/data rust-high-concurrency-system:ci --dir /data >/dev/null
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16379) 2>/dev/null && break; sleep 0.1; done
+step "redis-cli MULTI/INCR/EXEC smoke"
+txn_reply=$(printf 'MULTI\nINCR rhcs:txn-smoke\nEXEC\n' | docker run --rm -i --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379)
+txn_reply=${txn_reply//$'\r'/}
+printf '%s\n' "$txn_reply"
+[[ "$txn_reply" == $'OK\nQUEUED\n1' ]]
 ./target/release/kvbench --addr 127.0.0.1:16379 --conns 8 --requests 20000
 docker stop -t 10 rhcs-ci >/dev/null
 docker logs rhcs-ci 2>&1 | grep -q "shutdown complete"

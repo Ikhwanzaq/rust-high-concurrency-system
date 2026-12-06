@@ -2,7 +2,7 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -233,6 +233,84 @@ async fn mset_mget_are_atomic_over_tcp() {
     for t in tasks {
         t.await.unwrap();
     }
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn cross_shard_transfer_and_mget_preserve_the_sum() {
+    let srv = start(cfg()).await;
+    let source = "transfer:source".to_string();
+    let dest = (0..1000)
+        .map(|i| format!("transfer:dest:{i}"))
+        .find(|key| {
+            srv.shared.store.shard_of(source.as_bytes())
+                != srv.shared.store.shard_of(key.as_bytes())
+        })
+        .unwrap();
+    assert_ne!(
+        srv.shared.store.shard_of(source.as_bytes()),
+        srv.shared.store.shard_of(dest.as_bytes())
+    );
+    let mut setup = Client::connect(srv.addr).await;
+    assert_eq!(setup.cmd(&["SET", &source, "500"]).await, Reply::ok());
+    assert_eq!(setup.cmd(&["SET", &dest, "0"]).await, Reply::ok());
+
+    let done = Arc::new(AtomicBool::new(false));
+    let reader_done = done.clone();
+    let (addr, read_source, read_dest) = (srv.addr, source.clone(), dest.clone());
+    let reader = tokio::spawn(async move {
+        let mut client = Client::connect(addr).await;
+        let mut samples = 0;
+        while !reader_done.load(Relaxed) || samples == 0 {
+            let reply = client.cmd(&["MGET", &read_source, &read_dest]).await;
+            let Reply::Array(Some(values)) = reply else {
+                panic!("MGET: {reply:?}");
+            };
+            let value = |reply: &Reply| match reply {
+                Reply::Bulk(Some(bytes)) => {
+                    std::str::from_utf8(bytes).unwrap().parse::<i64>().unwrap()
+                }
+                other => panic!("MGET value: {other:?}"),
+            };
+            assert_eq!(value(&values[0]) + value(&values[1]), 500);
+            samples += 1;
+        }
+        samples
+    });
+
+    let writer_done = done.clone();
+    let (addr, write_source, write_dest) = (srv.addr, source, dest);
+    let writer = tokio::spawn(async move {
+        let mut client = Client::connect(addr).await;
+        for i in 0..1000 {
+            let (from, to) = if i % 2 == 0 {
+                (&write_source, &write_dest)
+            } else {
+                (&write_dest, &write_source)
+            };
+            client
+                .send(&[
+                    c(&["MULTI"]),
+                    c(&["DECRBY", from, "1"]),
+                    c(&["INCRBY", to, "1"]),
+                    c(&["EXEC"]),
+                ])
+                .await;
+            assert_eq!(client.read().await, Some(Reply::ok()));
+            assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+            assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+            assert!(matches!(
+                client.read().await,
+                Some(Reply::Array(Some(values)))
+                    if values.len() == 2
+                        && matches!(values[0], Reply::Int(_))
+                        && matches!(values[1], Reply::Int(_))
+            ));
+        }
+        writer_done.store(true, Relaxed);
+    });
+    writer.await.unwrap();
+    assert!(reader.await.unwrap() > 0);
     srv.stop().await;
 }
 
