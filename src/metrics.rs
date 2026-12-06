@@ -6,7 +6,9 @@
 
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 
+use crate::persist::PersistStats;
 use crate::store::Store;
 
 #[derive(Default)]
@@ -20,6 +22,7 @@ pub struct Metrics {
     pub bytes_read_total: AtomicU64,
     pub bytes_written_total: AtomicU64,
     pub batches_total: AtomicU64,
+    pub persist: Arc<PersistStats>,
 }
 
 impl Metrics {
@@ -104,6 +107,69 @@ impl Metrics {
             "Keyspace shards.",
             store.shard_count() as u64,
         );
+        let p = &self.persist;
+        if g(&p.enabled) == 1 {
+            put(
+                "aof_size_bytes",
+                "gauge",
+                "Size of the current append-only file.",
+                g(&p.aof_size),
+            );
+            put(
+                "aof_fsyncs_total",
+                "counter",
+                "fsync calls on the append-only file.",
+                g(&p.aof_fsyncs),
+            );
+            put(
+                "aof_write_errors_total",
+                "counter",
+                "Failed writes to the append-only file (retried).",
+                g(&p.aof_write_errors),
+            );
+            put(
+                "snapshot_size_bytes",
+                "gauge",
+                "Size of the newest snapshot.",
+                g(&p.snapshot_size),
+            );
+            put(
+                "rewrites_total",
+                "counter",
+                "Completed snapshots / AOF rewrites.",
+                g(&p.rewrites),
+            );
+            put(
+                "rewrite_failures_total",
+                "counter",
+                "Failed snapshots / AOF rewrites.",
+                g(&p.rewrite_failures),
+            );
+            put(
+                "last_save_timestamp_seconds",
+                "gauge",
+                "Unix time of the last completed snapshot (0 = none since start).",
+                g(&p.last_save_unix),
+            );
+            put(
+                "recovery_snapshot_keys",
+                "gauge",
+                "Keys loaded from the snapshot at startup.",
+                g(&p.loaded_keys),
+            );
+            put(
+                "recovery_aof_records",
+                "gauge",
+                "AOF records replayed at startup.",
+                g(&p.replayed_records),
+            );
+            put(
+                "recovery_truncated_bytes",
+                "gauge",
+                "Bytes of an incomplete last AOF record dropped at startup.",
+                g(&p.truncated_bytes),
+            );
+        }
         out
     }
 }

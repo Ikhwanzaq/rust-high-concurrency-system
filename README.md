@@ -17,17 +17,50 @@ clients ─TCP─▶ accept loop ─(semaphore: max-clients)─▶ 1 task per co
 
 ## Results
 
-Same 8 vCPU VM for server and client, 1M requests, 80% GET / 20% SET, 32 B values, 100k keys.
-Redis 7.4 runs with persistence off. Numbers are from [`scripts/bench.sh`](scripts/bench.sh);
-rerun it on your machine before quoting them.
+Same 8 vCPU VM for server and client, 32 B values, 100k keys, 80% GET / 20% SET unless noted.
+2M requests per row (200k under `always`). Both servers write their AOF to the same ext4 virtual
+disk. Numbers are one run of [`scripts/bench.sh`](scripts/bench.sh) (`./ci/local.sh --bench`);
+rerun it on your machine before quoting them. ops/s, p99 in parentheses.
+
+**Persistence off**
 
 | Client load | kvd | Redis 7.4 |
 |---|---|---|
-| kvbench, 50 conns, no pipelining | 202k ops/s, p99 0.53 ms | 120k ops/s, p99 0.84 ms |
-| kvbench, 50 conns, pipeline 16 | 2.11M ops/s, p99 0.93 ms | 0.73M ops/s, p99 2.08 ms |
-| kvbench, 200 conns, pipeline 16 | 0.87M ops/s, p99 1.80 ms | 0.61M ops/s, p99 15.4 ms |
-| redis-benchmark SET, 50 conns, P16 | 790k rps | 600k rps |
-| redis-benchmark GET, 50 conns, P16 | 847k rps | 706k rps |
+| kvbench, 50 conns, no pipelining | 174k (0.64 ms) | 92k (3.98 ms) |
+| kvbench, 50 conns, pipeline 16 | 1.45M (3.62 ms) | 0.62M (6.72 ms) |
+| kvbench, 200 conns, pipeline 16 | 1.74M (10.6 ms) | 0.59M (17.6 ms) |
+| kvbench, 200 conns, pipeline 16, 100% SET | 2.29M (5.01 ms) | 0.66M (14.8 ms) |
+| redis-benchmark SET, 50 conns, P16 | 824k rps | 642k rps |
+| redis-benchmark GET, 50 conns, P16 | 819k rps | 747k rps |
+
+**AOF, `appendfsync everysec`** (kvd `--dir`, Redis `--appendonly yes`)
+
+| Client load | kvd | Redis 7.4 |
+|---|---|---|
+| 50 conns, no pipelining | 165k (0.78 ms) | 103k (1.91 ms) |
+| 50 conns, pipeline 16 | 1.68M (1.23 ms) | 0.58M (5.27 ms) |
+| 200 conns, pipeline 16 | 2.11M (3.69 ms) | 0.66M (10.6 ms) |
+| 200 conns, pipeline 16, 100% SET | 0.39M (49.6 ms) | 0.45M (17.6 ms) |
+
+**AOF, `appendfsync always`** (every reply waits for an fsync)
+
+| Client load | kvd | Redis 7.4 |
+|---|---|---|
+| 50 conns, no pipelining | 95k (5.42 ms) | 47k (7.24 ms) |
+| 50 conns, pipeline 16 | 0.77M (5.23 ms) | 0.39M (5.50 ms) |
+| 200 conns, pipeline 16 | 1.27M (8.69 ms) | 0.46M (25.2 ms) |
+| 200 conns, pipeline 16, 100% SET | 1.05M (11.1 ms) | 0.30M (32.5 ms) |
+
+Read these with care:
+
+- Run-to-run spread on this VM is large, up to about ±30% on most rows. The `everysec` 100% SET
+  row is the least stable: four more runs of it gave kvd 0.64M to 1.06M and Redis 0.39M to 0.49M,
+  and the slow kvd runs show a single stall of about 0.4 s (p99.9), most likely `write` blocked
+  behind the background fsync of the same file. It is the one row where kvd lost to Redis.
+- The disk is virtual; an fsync here costs well under a millisecond. On a disk with slower or
+  honest fsync the `always` rows drop for both servers.
+- `always` with group commit is faster than Redis mostly because many connections share one
+  fsync; with a single unpipelined connection there is nothing to share.
 
 Redis is single-threaded on purpose; the point is not "faster than Redis" but that the
 lock-striped design scales with cores without giving up atomic multi-key commands. The client
@@ -45,11 +78,18 @@ competes for the same 8 cores, which caps both servers.
 | Expired keys are reclaimed without being read | [`active_expiry_reclaims_untouched_keys`](tests/server.rs) |
 | Max-clients rejects with a Redis error and recovers | [`max_clients_rejects_then_recovers`](tests/server.rs) |
 | Oversized/malformed frames close the connection with an error | [`protocol_errors_and_limits_close_the_connection`](tests/server.rs) |
+| `kill -9` under load, repeatedly: every acknowledged write is there after restart, no `MSET` torn | [`kill9_keeps_every_acknowledged_write`](tests/persistence.rs) |
+| Same while snapshots/AOF rewrites run back to back | [`kill9_during_rewrites_keeps_every_acknowledged_write`](tests/persistence.rs) |
+| A crash after each step of a rewrite recovers the exact state | [`crash_at_every_rewrite_step_loses_nothing`](src/persist.rs) |
+| Torn last record is truncated at every cut point; other damage refuses to start | [`torn_tail_is_truncated_but_corruption_is_refused`](src/persist.rs), [`damaged_snapshot_is_refused`](src/persist.rs) |
+| Journal of real commands replays to the same state; shard-by-shard snapshot + journal suffix equals live state | [`persist.rs`](src/persist.rs) (proptest) |
+| `appendfsync always` acknowledges only after the fsync | [`always_commits_only_after_fsync`](src/persist.rs) |
 
 ## Quick start
 
 ```bash
 cargo run --release -- --bind 127.0.0.1:6379      # metrics on 127.0.0.1:9121
+cargo run --release -- --dir ./data               # + AOF and snapshots, recovered at startup
 redis-cli SET k v EX 10 && redis-cli TTL k
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
 ./ci/local.sh            # merge gate: fmt, clippy, tests, docker build + SIGTERM smoke, links
@@ -61,14 +101,15 @@ Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
 ## Commands
 
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
-EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO QUIT`, plus `COMMAND`,
+EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
+QUIT`, plus `COMMAND`,
 `CONFIG` and `CLIENT` stubs for client handshakes. Replies and error strings match Redis.
 
 ## Docs
 
-- [DESIGN.md](DESIGN.md) — connection model, store, expiry, limits, shutdown
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close
-- [Runbook](docs/runbook.md) — flags, metrics, alerts
+- [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, limits, shutdown
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal
+- [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence operations
 
 ## CI
 

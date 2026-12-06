@@ -12,6 +12,11 @@
 | `--max-bulk` | 16 MiB | Largest value/argument |
 | `--idle-timeout` | 0 (off) | Seconds |
 | `--shutdown-grace` | 5 | Seconds to drain on SIGTERM |
+| `--dir` | unset (memory only) | Data directory; enables persistence and recovery at startup |
+| `--appendonly` | `yes` | `no`: snapshots only (`--snapshot-interval`, `BGSAVE`, shutdown) |
+| `--appendfsync` | `everysec` | `always` / `everysec` / `no`; see the table in [DESIGN](../DESIGN.md#aof-and-group-commit) |
+| `--aof-rewrite-min-size` | 64 MiB | Rewrite when the AOF reaches this and the last snapshot's size; 0 = never |
+| `--snapshot-interval` | 60 | Seconds, only with `--appendonly no`; 0 = never |
 
 Logging: `RUST_LOG=debug` (default `info`).
 
@@ -25,11 +30,33 @@ Logging: `RUST_LOG=debug` (default `info`).
 | `kv_command_errors_total` / `kv_commands_total` | ratio > 1% | Clients sending wrong types/arity |
 | `kv_keys` | growth without bound | No TTLs on keys; there is no eviction yet |
 | `kv_commands_total / kv_batches_total` | — | Average pipeline depth; ~1 means clients do not pipeline |
+| `kv_aof_write_errors_total` | rate > 0 | AOF `write` failing (disk full?). Writes stall until it succeeds; free space |
+| `kv_rewrite_failures_total` | rate > 0 | Snapshot failed; the AOF keeps growing. Check disk space and the log |
+| `kv_aof_size_bytes` | far above `--aof-rewrite-min-size` | Rewrites are not completing |
+| `kv_last_save_timestamp_seconds` | — | Last completed snapshot (0 = none since start) |
+| `kv_recovery_truncated_bytes` | > 0 after a start | The previous run died mid-write; the torn record was dropped |
+| `kv_aof_fsyncs_total`, `kv_snapshot_size_bytes`, `kv_rewrites_total`, `kv_recovery_snapshot_keys`, `kv_recovery_aof_records` | — | Informational |
 
 ## Operations
 
-- **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s. Data is in memory
-  only; a restart empties the store.
+- **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s, plus the final
+  fsync or snapshot. Without `--dir` data is in memory only and a restart empties the store.
+- **Persistence**: `kvd --dir /var/lib/kvd`. In Docker mount a volume and pass the flag:
+  `docker run -v kvd-data:/data kvd --dir /data`. The image runs as uid 65532 and ships an empty
+  `/data` owned by it, so a named volume works as is; a bind-mounted host directory must be
+  writable by that uid.
+- **Backup**: `redis-cli BGSAVE`, wait for `LASTSAVE` to change, copy `snapshot.*.kvs` and
+  `appendonly.*.aof` together. One instance per directory; nothing locks it.
+- **Start refused with "checksum mismatch" / "not a journal record" / "at byte N"**: the files are
+  damaged beyond a torn tail and kvd did not touch them. Restore a backup, or, to accept the loss,
+  truncate the named AOF at the reported byte (`truncate -s N file`), or delete the damaged
+  snapshot (everything that was only in it is lost; the remaining AOF is still replayed).
+- **Disk full**: writes stall (reads continue) and `kv_aof_write_errors_total` grows. Free space;
+  writing resumes by itself and nothing acknowledged is lost.
+- **fsync error**: kvd aborts on purpose (see DESIGN). Check the disk, then restart; recovery reads
+  what really reached it.
+- **Export to Redis**: `redis-cli BGSAVE` is not needed; the AOF is RESP:
+  `redis-cli --pipe < appendonly.N.aof`.
 - **Health**: `curl :9121/healthz` or `redis-cli PING`.
 - **Inspect**: `redis-cli INFO`, `redis-cli DBSIZE`.
 - **Load test**: `kvbench --addr host:6379 --conns 50 --pipeline 16`.
