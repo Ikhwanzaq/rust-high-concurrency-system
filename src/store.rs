@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
 use crate::cluster::key_slot;
 use crate::journal::{clock, Effect, Journal};
@@ -43,6 +43,7 @@ pub enum StoreError {
     NoSuchKey,
     BusyKey,
     IndexOutOfRange,
+    Migrating,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -240,6 +241,7 @@ struct Shard {
     rng: u64,
     eviction_pool: Vec<(Bytes, Instant)>,
     watches: HashMap<Bytes, WatchSlot>,
+    migrations: HashMap<Bytes, MigrationKeyState>,
     blocked: HashMap<Bytes, VecDeque<Arc<ListWaiter>>>,
     slot_keys: Option<HashMap<u16, HashSet<Bytes>>>,
 }
@@ -254,6 +256,7 @@ impl Shard {
             rng: if rng == 0 { 0x9e37_79b9_7f4a_7c15 } else { rng },
             eviction_pool: Vec::new(),
             watches: HashMap::new(),
+            migrations: HashMap::new(),
             blocked: HashMap::new(),
             slot_keys: None,
         }
@@ -580,6 +583,76 @@ pub struct Store {
     blocked_served_total: AtomicU64,
     blocked_timeouts_total: AtomicU64,
     cluster_index_enabled: bool,
+}
+
+struct MigrationKeyState {
+    writers: usize,
+    migrating: bool,
+    changed: Arc<Notify>,
+}
+
+pub struct WritePermit<'a> {
+    store: &'a Store,
+    keys: Vec<Bytes>,
+}
+
+pub struct MigrationFence<'a> {
+    store: &'a Store,
+    key: Bytes,
+}
+
+impl MigrationKeyState {
+    fn new() -> MigrationKeyState {
+        MigrationKeyState {
+            writers: 0,
+            migrating: false,
+            changed: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl MigrationFence<'_> {
+    pub fn delete(&self, now: Instant) -> bool {
+        let mut shard = self.store.lock(&self.key);
+        let mut sink = EffectSink::Journal;
+        shard.del_key(self.store, &self.key, now, &mut sink)
+    }
+}
+
+impl Drop for WritePermit<'_> {
+    fn drop(&mut self) {
+        let mut locked = self.store.lock_many(&self.keys);
+        for (index, key) in self.keys.iter().enumerate() {
+            let shard = locked.shard(index);
+            let remove = if let Some(entry) = shard.migrations.get_mut(key) {
+                entry.writers -= 1;
+                if entry.migrating && entry.writers == 0 {
+                    entry.changed.notify_one();
+                }
+                entry.writers == 0 && !entry.migrating
+            } else {
+                false
+            };
+            if remove {
+                shard.migrations.remove(key);
+            }
+        }
+    }
+}
+
+impl Drop for MigrationFence<'_> {
+    fn drop(&mut self) {
+        let mut shard = self.store.lock(&self.key);
+        let remove = if let Some(entry) = shard.migrations.get_mut(&self.key) {
+            entry.migrating = false;
+            entry.writers == 0
+        } else {
+            false
+        };
+        if remove {
+            shard.migrations.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -2625,6 +2698,77 @@ impl Store {
         }
     }
 
+    pub fn try_write_permit(&self, keys: &[Bytes]) -> Result<WritePermit<'_>, StoreError> {
+        let mut unique = keys.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut locked = self.lock_many(&unique);
+        for (index, key) in unique.iter().enumerate() {
+            if locked
+                .shard(index)
+                .migrations
+                .get(key)
+                .is_some_and(|entry| entry.migrating)
+            {
+                return Err(StoreError::Migrating);
+            }
+        }
+        for (index, key) in unique.iter().enumerate() {
+            let entry = locked
+                .shard(index)
+                .migrations
+                .entry(key.clone())
+                .or_insert_with(MigrationKeyState::new);
+            entry.writers += 1;
+        }
+        Ok(WritePermit {
+            store: self,
+            keys: unique,
+        })
+    }
+
+    pub async fn begin_migration(
+        &self,
+        key: &[u8],
+        timeout: Duration,
+    ) -> Result<MigrationFence<'_>, StoreError> {
+        let key = Bytes::copy_from_slice(key);
+        let changed = {
+            let mut shard = self.lock(&key);
+            let entry = shard
+                .migrations
+                .entry(key.clone())
+                .or_insert_with(MigrationKeyState::new);
+            if entry.migrating {
+                return Err(StoreError::Migrating);
+            }
+            entry.migrating = true;
+            entry.changed.clone()
+        };
+        let fence = MigrationFence {
+            store: self,
+            key: key.clone(),
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = changed.notified();
+            let ready = {
+                let shard = self.lock(&key);
+                shard
+                    .migrations
+                    .get(&key)
+                    .is_some_and(|entry| entry.writers == 0)
+            };
+            if ready {
+                return Ok(fence);
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                drop(fence);
+                return Err(StoreError::Migrating);
+            }
+        }
+    }
+
     /// Keys expired so far, lazily or by `sweep`.
     pub fn expired_total(&self) -> u64 {
         self.expired.load(Relaxed)
@@ -2833,6 +2977,7 @@ impl Store {
             BlockedOp::Move { src, .. } => vec![src.clone()],
         };
         let (waiter, mut receiver) = {
+            let _write_permit = self.try_write_permit(&lock_keys)?;
             let mut txn = self.txn(&lock_keys, false);
             let now = Instant::now();
             let has_waiters = queue_keys.iter().any(|key| {
@@ -3501,6 +3646,24 @@ impl Store {
         for s in all.iter_mut() {
             s.clear();
         }
+    }
+
+    pub fn flush_checked(&self) -> Result<(), StoreError> {
+        let mut all: Vec<_> = self.shards.iter().map(|s| s.0.lock()).collect();
+        if all.iter().any(|shard| {
+            shard
+                .migrations
+                .values()
+                .any(|entry| entry.writers > 0 || entry.migrating)
+        }) {
+            return Err(StoreError::Migrating);
+        }
+        let mut sink = EffectSink::Journal;
+        sink.flush(self);
+        for shard in all.iter_mut() {
+            shard.clear();
+        }
+        Ok(())
     }
 
     /// Active expiry: removes up to `budget` due keys per shard. Each shard is
@@ -4654,6 +4817,19 @@ impl Txn<'_> {
             }
         }
         (count, digest)
+    }
+
+    pub fn check_no_active_writes(&self) -> Result<(), StoreError> {
+        if self.locked.guards.iter().any(|(_, shard)| {
+            shard
+                .migrations
+                .values()
+                .any(|entry| entry.writers > 0 || entry.migrating)
+        }) {
+            Err(StoreError::Migrating)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn watches_valid(&mut self, tokens: &[WatchToken]) -> bool {

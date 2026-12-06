@@ -83,7 +83,9 @@ class ClusterClient:
 
     def command(self, args):
         asking = False
-        for _ in range(8):
+        retry_deadline = None
+        redirects = 0
+        while redirects < 8:
             connection = self.connections.get(self.current)
             if connection is None:
                 connection = Connection(self.current)
@@ -96,10 +98,19 @@ class ClusterClient:
             if not (isinstance(result, tuple) and result[0] == "error"):
                 return result
             words = result[1].split()
+            if words and words[0] == "TRYAGAIN":
+                if retry_deadline is None:
+                    retry_deadline = time.monotonic() + 5.25
+                if time.monotonic() >= retry_deadline:
+                    raise RuntimeError(f"too many TRYAGAIN replies for {args[0]}")
+                time.sleep(0.005)
+                continue
             if len(words) != 3 or words[0] not in ("MOVED", "ASK"):
                 raise RuntimeError(f"cluster command failed: {result[1]}")
             self.current = words[2]
             asking = words[0] == "ASK"
+            retry_deadline = None
+            redirects += 1
         raise RuntimeError(f"too many cluster redirects for {args[0]}")
 
     def close(self):
