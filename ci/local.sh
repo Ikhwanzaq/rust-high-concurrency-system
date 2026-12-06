@@ -8,7 +8,7 @@ step() { printf '\n== %s\n' "$*"; }
 step "cargo fmt";    cargo fmt --all -- --check
 step "cargo clippy"; cargo clippy -q --all-targets --locked -- -D warnings
 step "cargo test";   cargo test -q --locked
-step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication
+step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication --test pubsub
 step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/null
 step "release build"; cargo build -q --release --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
@@ -18,6 +18,18 @@ trap docker_clean EXIT
 docker run -d --name rhcs-ci -p 16379:6379 -v rhcs-ci-data:/data rust-high-concurrency-system:ci --dir /data >/dev/null
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16379) 2>/dev/null && break; sleep 0.1; done
 ./target/release/kvbench --addr 127.0.0.1:16379 --conns 8 --requests 20000
+step "docker smoke: redis-cli SUBSCRIBE receives a node-local PUBLISH"
+docker run --rm --network host redis:7.4-alpine sh -ec '
+  redis-cli -h 127.0.0.1 -p 16379 --raw SUBSCRIBE rhcs-ci-smoke > /tmp/sub.out &
+  sub=$!
+  trap "kill $sub 2>/dev/null || true; wait $sub 2>/dev/null || true" EXIT
+  for _ in $(seq 1 50); do grep -q "^subscribe$" /tmp/sub.out && break; sleep 0.1; done
+  grep -q "^subscribe$" /tmp/sub.out
+  [ "$(redis-cli -h 127.0.0.1 -p 16379 --raw PUBLISH rhcs-ci-smoke delivered)" = 1 ]
+  for _ in $(seq 1 50); do grep -q "^delivered$" /tmp/sub.out && break; sleep 0.1; done
+  grep -q "^message$" /tmp/sub.out
+  grep -q "^delivered$" /tmp/sub.out
+'
 docker stop -t 10 rhcs-ci >/dev/null
 docker logs rhcs-ci 2>&1 | grep -q "shutdown complete"
 [[ $(docker inspect -f '{{.State.ExitCode}}' rhcs-ci) == 0 ]]

@@ -7,6 +7,7 @@ use bytes::{Bytes, BytesMut};
 use crate::journal::Journal;
 use crate::metrics::Metrics;
 use crate::persist::Persistence;
+use crate::pubsub::{PubSub, Session};
 use crate::replication::Replication;
 use crate::resp;
 use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl};
@@ -16,6 +17,8 @@ pub enum Outcome {
     Continue,
     /// Reply was written; close the connection after flushing (`QUIT`).
     Close,
+    /// Reply was written; hand the connection to the subscribed-mode loop.
+    EnterPubSub,
 }
 
 pub struct Ctx<'a> {
@@ -25,6 +28,8 @@ pub struct Ctx<'a> {
     pub persist: Option<&'a Persistence>,
     pub repl: &'a Replication,
     pub journal: &'a Journal,
+    pub pubsub: &'a PubSub,
+    pub session: &'a mut Session,
 }
 
 /// Per-batch counters, published to [`Metrics`] by the connection.
@@ -37,7 +42,7 @@ pub struct Tally {
 const NOT_INT: &str = "ERR value is not an integer or out of range";
 
 /// Executes one command and appends its reply to `out`.
-pub fn execute(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, tally: &mut Tally) -> Outcome {
+pub fn execute(args: &[Bytes], cx: &mut Ctx<'_>, out: &mut BytesMut, tally: &mut Tally) -> Outcome {
     tally.commands += 1;
     let mut name = [0u8; 16];
     let n = args[0].len().min(name.len());
@@ -68,6 +73,8 @@ pub fn execute(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, tally: &mut Tal
     }
     if name == b"QUIT" {
         Outcome::Close
+    } else if cx.session.is_subscribed() && (name == b"SUBSCRIBE" || name == b"PSUBSCRIBE") {
+        Outcome::EnterPubSub
     } else {
         Outcome::Continue
     }
@@ -110,16 +117,69 @@ fn store_err(e: StoreError) -> String {
     }
 }
 
-fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
+fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut BytesMut) -> R {
     let st = cx.store;
     let now = cx.now;
     match name {
         b"PING" => {
             arity(a, a.len() <= 2)?;
-            match a.get(1) {
-                Some(m) => resp::bulk(out, m),
-                None => resp::simple(out, "PONG"),
+            if cx.session.is_subscribed() {
+                resp::array_len(out, 2);
+                resp::bulk(out, b"pong");
+                resp::bulk(out, a.get(1).map_or(&[], |m| &m[..]));
+            } else {
+                match a.get(1) {
+                    Some(m) => resp::bulk(out, m),
+                    None => resp::simple(out, "PONG"),
+                }
             }
+        }
+        b"SUBSCRIBE" | b"PSUBSCRIBE" => {
+            arity(a, a.len() >= 2)?;
+            if name == b"SUBSCRIBE" {
+                cx.session.subscribe_channels(&a[1..], out);
+            } else {
+                cx.session.subscribe_patterns(&a[1..], out);
+            }
+        }
+        b"UNSUBSCRIBE" | b"PUNSUBSCRIBE" => {
+            if name == b"UNSUBSCRIBE" {
+                cx.session.unsubscribe_channels(&a[1..], out);
+            } else {
+                cx.session.unsubscribe_patterns(&a[1..], out);
+            }
+        }
+        b"PUBLISH" => {
+            arity(a, a.len() == 3)?;
+            resp::int(out, cx.pubsub.publish(&a[1], &a[2]) as i64);
+        }
+        b"PUBSUB" => {
+            arity(a, a.len() >= 2)?;
+            if a[1].eq_ignore_ascii_case(b"CHANNELS") {
+                arity(a, a.len() == 2 || a.len() == 3)?;
+                let channels = cx.pubsub.channels(a.get(2));
+                resp::array_len(out, channels.len());
+                for channel in channels {
+                    resp::bulk(out, &channel);
+                }
+            } else if a[1].eq_ignore_ascii_case(b"NUMSUB") {
+                let subscriptions = cx.pubsub.numsub(&a[2..]);
+                resp::array_len(out, subscriptions.len() * 2);
+                for (channel, count) in subscriptions {
+                    resp::bulk(out, &channel);
+                    resp::int(out, count as i64);
+                }
+            } else if a[1].eq_ignore_ascii_case(b"NUMPAT") {
+                arity(a, a.len() == 2)?;
+                resp::int(out, cx.pubsub.numpat() as i64);
+            } else {
+                return Err("ERR unknown PUBSUB subcommand".into());
+            }
+        }
+        b"RESET" => {
+            arity(a, a.len() == 1)?;
+            cx.session.reset();
+            resp::simple(out, "RESET");
         }
         b"ECHO" => {
             arity(a, a.len() == 2)?;
@@ -271,6 +331,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 ));
             }
             s.push_str(&cx.repl.info(cx.journal.offset()));
+            s.push_str(&cx.pubsub.info());
             s.push_str("# Metrics\r\n");
             for l in cx
                 .metrics
@@ -337,13 +398,17 @@ mod tests {
     fn run(st: &Store, cmds: &[&[&str]]) -> Vec<Reply> {
         let m = Metrics::default();
         let repl = Replication::new(Default::default(), st, m.repl.clone());
-        let cx = Ctx {
+        let pubsub = PubSub::new(1024);
+        let mut session = pubsub.session();
+        let mut cx = Ctx {
             store: st,
             metrics: &m,
             now: Instant::now(),
             persist: None,
             repl: &repl,
             journal: &Journal::new(),
+            pubsub: &pubsub,
+            session: &mut session,
         };
         let mut out = BytesMut::new();
         let mut t = Tally::default();
@@ -352,7 +417,7 @@ mod tests {
                 .iter()
                 .map(|s| Bytes::copy_from_slice(s.as_bytes()))
                 .collect();
-            execute(&args, &cx, &mut out, &mut t);
+            execute(&args, &mut cx, &mut out, &mut t);
         }
         let mut v = Vec::new();
         while let Some(r) = parse_reply(&mut out).unwrap() {

@@ -233,6 +233,23 @@ keep writing, and those writes are lost when it is repointed. Fence it (stop it,
   behaviour is, in a unit test), network partitions other than a cut link, and the narrow race
   between `REPLICAOF NO ONE` and a batch being applied.
 
+## Pub/Sub ([pubsub.rs](src/pubsub.rs))
+
+Each server has an independent channel and glob-pattern registry. `PUBLISH` matches the local
+registry only; messages are not journalled, persisted, or replicated, so followers accept
+subscriptions and publishes without forwarding them to the leader.
+
+The connection enters a subscribed-mode loop after `SUBSCRIBE` or `PSUBSCRIBE`. It selects between
+socket input, the connection's bounded message queue, and shutdown. In this mode only subscribe,
+unsubscribe, `PING`, `QUIT` and `RESET` are accepted. RESP2 `PING` replies with a two-element
+`pong` array.
+
+The queue capacity is controlled by `--pubsub-buffer` (default 1024 messages). Publishers use
+`try_send`; they never wait for a subscriber's socket. A full queue unregisters and disconnects
+that subscriber. When no subscriptions exist, `PUBLISH` returns through an atomic check without
+allocating an event or taking a registry lock. Gauges expose active channels and patterns;
+counters track accepted deliveries and dropped subscribers.
+
 ## Limits
 
 | Limit | Default | On violation |
