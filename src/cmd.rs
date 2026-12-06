@@ -51,6 +51,8 @@ struct MultiQueue {
 
 pub struct ConnectionState<'a> {
     store: &'a Store,
+    acl: &'a crate::acl::Acl,
+    acl_connection: crate::acl::Connection,
     multi: Option<MultiQueue>,
     watches: Vec<WatchToken>,
     asking: bool,
@@ -59,9 +61,11 @@ pub struct ConnectionState<'a> {
 }
 
 impl<'a> ConnectionState<'a> {
-    pub fn new(store: &'a Store) -> ConnectionState<'a> {
+    pub fn new(store: &'a Store, acl: &'a crate::acl::Acl) -> ConnectionState<'a> {
         ConnectionState {
             store,
+            acl,
+            acl_connection: acl.connection(),
             multi: None,
             watches: Vec::new(),
             asking: false,
@@ -72,6 +76,11 @@ impl<'a> ConnectionState<'a> {
 
     pub fn in_multi(&self) -> bool {
         self.multi.is_some()
+    }
+
+    pub fn set_acl_client_info(&mut self, client_info: String) {
+        self.acl
+            .set_client_info(&mut self.acl_connection, client_info);
     }
 
     fn clear_watches(&mut self) {
@@ -112,6 +121,21 @@ pub fn execute(
     } else {
         &b"\0"[..]
     };
+    if name != b"AUTH" && name != b"RESET" {
+        let context = if state.in_multi() {
+            "multi"
+        } else {
+            "toplevel"
+        };
+        if let Err(error) = authorize_acl(args, state, context) {
+            if let Some(multi) = state.multi.as_mut() {
+                multi.dirty = true;
+            }
+            tally.errors += 1;
+            resp::error(out, &error);
+            return Outcome::Continue;
+        }
+    }
     let asking = std::mem::replace(&mut state.asking, false);
     if cx.cluster.is_some() && !matches!(name, b"CLUSTER" | b"ASKING" | b"READONLY" | b"READWRITE")
     {
@@ -225,6 +249,35 @@ pub fn execute(
                     Ok(())
                 }
             }
+            b"AUTH" => {
+                arity(args, args.len() == 2 || args.len() == 3)?;
+                let (username, password) = if args.len() == 2 {
+                    ("default", args[1].as_ref())
+                } else {
+                    (
+                        std::str::from_utf8(&args[1]).unwrap_or(""),
+                        args[2].as_ref(),
+                    )
+                };
+                if state
+                    .acl
+                    .authenticate(&mut state.acl_connection, username, password)
+                {
+                    resp::simple(out, "OK");
+                    Ok(())
+                } else {
+                    Err("WRONGPASS invalid username-password pair or user is disabled.".into())
+                }
+            }
+            b"RESET" => {
+                arity(args, args.len() == 1)?;
+                state.clear_watches();
+                state.multi = None;
+                state.acl.reset_connection(&mut state.acl_connection);
+                resp::simple(out, "RESET");
+                Ok(())
+            }
+            b"ACL" => acl_command(args, state, out),
             _ => match name {
                 b"SET" | b"DEL" | b"UNLINK" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY"
                 | b"MSET" | b"HSET" | b"HSETNX" | b"HDEL" | b"HINCRBY" | b"HINCRBYFLOAT"
@@ -272,6 +325,213 @@ pub fn execute(
     } else {
         Outcome::Continue
     }
+}
+
+fn acl_command(args: &[Bytes], state: &mut ConnectionState<'_>, out: &mut BytesMut) -> R {
+    arity(args, args.len() >= 2)?;
+    let sub = args[1].to_ascii_uppercase();
+    let acl = state.acl;
+    match sub.as_slice() {
+        b"SETUSER" => {
+            arity(args, args.len() >= 3)?;
+            let name = std::str::from_utf8(&args[2]).map_err(|_| "ERR invalid user name")?;
+            acl.set_user(
+                name,
+                &args[3..]
+                    .iter()
+                    .map(|rule| rule.to_vec())
+                    .collect::<Vec<_>>(),
+            )?;
+            resp::simple(out, "OK");
+        }
+        b"GETUSER" => {
+            arity(args, args.len() == 3)?;
+            let name = std::str::from_utf8(&args[2]).map_err(|_| "ERR invalid user name")?;
+            let Some(details) = acl.details(name) else {
+                resp::null_array(out);
+                return Ok(());
+            };
+            let crate::acl::UserDetails {
+                flags,
+                passwords,
+                commands,
+                keys,
+                channels,
+            } = details;
+            resp::array_len(out, 12);
+            for (label, values) in [("flags", flags), ("passwords", passwords)] {
+                resp::bulk(out, label.as_bytes());
+                resp::array_len(out, values.len());
+                for value in values {
+                    resp::bulk(out, value.as_bytes());
+                }
+                if label == "passwords" {
+                    resp::bulk(out, b"commands");
+                    resp::bulk(out, commands.as_bytes());
+                }
+            }
+            resp::bulk(out, b"keys");
+            resp::bulk(out, keys.as_bytes());
+            resp::bulk(out, b"channels");
+            resp::bulk(out, channels.as_bytes());
+            resp::bulk(out, b"selectors");
+            resp::array_len(out, 0);
+        }
+        b"DELUSER" => {
+            arity(args, args.len() >= 3)?;
+            let mut removed = 0;
+            for username in &args[2..] {
+                let name = std::str::from_utf8(username).map_err(|_| "ERR invalid user name")?;
+                removed += i64::from(acl.del_user(name));
+            }
+            resp::int(out, removed);
+        }
+        b"USERS" => {
+            arity(args, args.len() == 2)?;
+            let users = acl.users();
+            resp::array_len(out, users.len());
+            for (name, _) in users {
+                resp::bulk(out, name.as_bytes());
+            }
+        }
+        b"LIST" => {
+            arity(args, args.len() == 2)?;
+            let lines = acl.list_lines();
+            resp::array_len(out, lines.len());
+            for line in lines {
+                resp::bulk(out, line.as_bytes());
+            }
+        }
+        b"WHOAMI" => {
+            arity(args, args.len() == 2)?;
+            resp::bulk(
+                out,
+                crate::acl::Acl::username(&state.acl_connection).as_bytes(),
+            );
+        }
+        b"CAT" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            let category = args
+                .get(2)
+                .map(|value| String::from_utf8_lossy(value).to_ascii_lowercase());
+            let items = acl.categories(category.as_deref())?;
+            resp::array_len(out, items.len());
+            for item in items {
+                resp::bulk(out, item.as_bytes());
+            }
+        }
+        b"LOG" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            if args
+                .get(2)
+                .is_some_and(|value| value.eq_ignore_ascii_case(b"RESET"))
+            {
+                acl.log_reset();
+                resp::simple(out, "OK");
+                return Ok(());
+            }
+            let limit = args
+                .get(2)
+                .map(|value| int_arg(value))
+                .transpose()?
+                .unwrap_or(10)
+                .max(0) as usize;
+            let entries = acl
+                .log_entries()
+                .into_iter()
+                .rev()
+                .take(limit)
+                .collect::<Vec<_>>();
+            resp::array_len(out, entries.len());
+            for (reason, object, username, context, client_info, count, age) in entries {
+                resp::array_len(out, 14);
+                for (key, value) in [
+                    ("reason", reason.as_str()),
+                    ("object", object.as_str()),
+                    ("username", username.as_str()),
+                    ("context", context.as_str()),
+                    ("client-info", client_info.as_str()),
+                ] {
+                    resp::bulk(out, key.as_bytes());
+                    resp::bulk(out, value.as_bytes());
+                }
+                resp::bulk(out, b"count");
+                resp::int(out, count as i64);
+                resp::bulk(out, b"age-seconds");
+                resp::int(out, age as i64);
+            }
+        }
+        b"DRYRUN" => {
+            arity(args, args.len() >= 4)?;
+            let username = std::str::from_utf8(&args[2]).map_err(|_| "ERR invalid user name")?;
+            let command = args[3].to_ascii_uppercase();
+            let command_name = String::from_utf8_lossy(&command).to_ascii_lowercase();
+            let keys = command_keys(&command, &args[3..]).0;
+            let accesses = keys
+                .iter()
+                .map(|key| (key.as_ref(), crate::acl::command_key_access(&command)))
+                .collect::<Vec<_>>();
+            acl.check_user(username, &command_name, &accesses)?;
+            resp::simple(out, "OK");
+        }
+        b"SAVE" => {
+            arity(args, args.len() == 2)?;
+            acl.save()?;
+            resp::simple(out, "OK");
+        }
+        b"LOAD" => {
+            arity(args, args.len() == 2)?;
+            acl.load()?;
+            resp::simple(out, "OK");
+        }
+        b"GENPASS" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            let bits = args
+                .get(2)
+                .map(|value| int_arg(value))
+                .transpose()?
+                .unwrap_or(256);
+            if !(1..=4096).contains(&bits) {
+                return Err("ERR bits must be between 1 and 4096".into());
+            }
+            let bytes = (bits as usize).div_ceil(8);
+            let mut random = vec![0u8; bytes];
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut random))
+                .map_err(|_| "ERR unable to generate a password")?;
+            let mut password = String::with_capacity((bits as usize).div_ceil(4));
+            for byte in random {
+                password.push_str(&format!("{byte:02x}"));
+            }
+            password.truncate((bits as usize).div_ceil(4));
+            resp::bulk(out, password.as_bytes());
+        }
+        _ => return Err("ERR Unknown subcommand or wrong number of arguments for ACL".into()),
+    }
+    Ok(())
+}
+
+pub fn authorize_acl(
+    args: &[Bytes],
+    state: &mut ConnectionState<'_>,
+    context: &'static str,
+) -> Result<(), String> {
+    let Some(name) = args.first() else {
+        return Ok(());
+    };
+    let normalized = name.to_ascii_uppercase();
+    let command = String::from_utf8_lossy(&normalized).to_ascii_lowercase();
+    if command == "auth" || command == "reset" {
+        return Ok(());
+    }
+    let keys = command_keys(&normalized, args).0;
+    let accesses = keys
+        .iter()
+        .map(|key| (key.as_ref(), crate::acl::command_key_access(&normalized)))
+        .collect::<Vec<_>>();
+    state
+        .acl
+        .authorize(&mut state.acl_connection, &command, &accesses, context)
 }
 
 fn cluster_command_slot(
@@ -696,6 +956,7 @@ pub async fn execute_blocking(
     let result = async {
         let name = args.first().ok_or("ERR Protocol error: empty command")?;
         let normalized = name.to_ascii_uppercase();
+        authorize_acl(args, state, "toplevel")?;
         if cx.cluster.is_some() {
             cluster_command_slot(&normalized, args, cx, state, asking, false, false)?;
         }
@@ -924,6 +1185,7 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
     let mut copy = false;
     let mut replace = false;
     let mut use_keys = false;
+    let mut auth2 = None;
     let mut keys = Vec::new();
     let mut index = 6;
     while index < args.len() {
@@ -933,6 +1195,12 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
         } else if args[index].eq_ignore_ascii_case(b"REPLACE") && !replace {
             replace = true;
             index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"AUTH2")
+            && auth2.is_none()
+            && index + 2 < args.len()
+        {
+            auth2 = Some((args[index + 1].clone(), args[index + 2].clone()));
+            index += 3;
         } else if args[index].eq_ignore_ascii_case(b"KEYS") && !use_keys {
             use_keys = true;
             keys.extend_from_slice(&args[index + 1..]);
@@ -953,7 +1221,10 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
     let mut seen = std::collections::HashSet::new();
     keys.retain(|key| seen.insert(key.clone()));
 
-    let pooled_stream = cx.repl.migrate_connection(host, port, wait).await?;
+    let auth = auth2
+        .as_ref()
+        .map(|(username, password)| (username.as_ref(), password.as_ref()));
+    let pooled_stream = cx.repl.migrate_connection(host, port, wait, auth).await?;
     let mut stream = pooled_stream.lock().await;
     let mut transfers = Vec::new();
     for key in keys {
@@ -991,7 +1262,7 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
         migrate_send(&mut stream, &initial, cx.cluster.is_some(), replace, wait).await
     {
         cx.repl
-            .discard_migrate_connection(host, port, &pooled_stream);
+            .discard_migrate_connection(host, port, auth, &pooled_stream);
         for (_, token, _) in transfers {
             if let Some(token) = token {
                 cx.store.unwatch(token);
@@ -1046,7 +1317,7 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
             .await
             {
                 cx.repl
-                    .discard_migrate_connection(host, port, &pooled_stream);
+                    .discard_migrate_connection(host, port, auth, &pooled_stream);
                 cx.store.unwatch(token);
                 return Err(error);
             }
@@ -2230,6 +2501,12 @@ fn exec_transaction(
     if multi.dirty {
         state.clear_watches();
         return Err("EXECABORT Transaction discarded because of previous errors.".into());
+    }
+    for command in &multi.commands {
+        if let Err(error) = authorize_acl(command, state, "multi") {
+            state.clear_watches();
+            return Err(error);
+        }
     }
 
     let mut keys: Vec<Bytes> = state
@@ -4963,7 +5240,8 @@ mod tests {
         };
         let mut out = BytesMut::new();
         let mut t = Tally::default();
-        let mut state = ConnectionState::new(st);
+        let acl = crate::acl::Acl::new(Default::default()).unwrap();
+        let mut state = ConnectionState::new(st, &acl);
         for c in cmds {
             let args: Vec<Bytes> = c
                 .iter()
@@ -5144,7 +5422,8 @@ mod tests {
             journal: &journal,
             cluster: None,
         };
-        let mut state = ConnectionState::new(&store);
+        let acl = crate::acl::Acl::new(Default::default()).unwrap();
+        let mut state = ConnectionState::new(&store, &acl);
         let mut out = BytesMut::new();
         let mut tally = Tally::default();
         let args = [
@@ -5334,7 +5613,8 @@ mod tests {
             journal: &Journal::new(),
             cluster: None,
         };
-        let mut state = ConnectionState::new(&st);
+        let acl = crate::acl::Acl::new(Default::default()).unwrap();
+        let mut state = ConnectionState::new(&st, &acl);
         let mut out = BytesMut::new();
         let mut tally = Tally::default();
         for command in [["WATCH", "watched"], ["MULTI", ""], ["GET", "watched"]] {
@@ -5373,7 +5653,8 @@ mod tests {
             ]
         );
 
-        let mut state = ConnectionState::new(&st);
+        let acl = crate::acl::Acl::new(Default::default()).unwrap();
+        let mut state = ConnectionState::new(&st, &acl);
         let mut out = BytesMut::new();
         for command in [["WATCH", "watched"], ["MULTI", ""], ["GET", "watched"]] {
             let args: Vec<_> = command

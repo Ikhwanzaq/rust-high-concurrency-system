@@ -56,6 +56,14 @@ Logging: `RUST_LOG=debug` (default `info`).
 
 ## Operations
 
+- **ACLs**: use `--requirepass` for a single default-user password or `--aclfile /etc/kvd/users.acl`
+  for Redis ACL `user` lines. `ACL SAVE` persists a complete file via temp-file/fsync/rename;
+  `ACL LOAD` replaces users only after the whole file parses. Treat the file and command channel as
+  secrets: passwords are stored as SHA-256 hashes, while `ACL LOG` records denied actions. ACL state
+  is node-local, so distribute changes to every cluster node. Followers authenticate with
+  `--masteruser`/`--masterauth`; `kvd-cluster --user <user> --pass <pass>` authenticates its admin
+  connections, and `MIGRATE ... AUTH2 <user> <pass>` authenticates migration targets. Pub/Sub
+  channel patterns are stored but not enforced until Pub/Sub is integrated.
 - **Hashes**: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HLEN`, `HEXISTS`, `HGETALL`,
   `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`, and `HINCRBYFLOAT` operate on one hash key. A hash is
   one eviction victim; field storage is included in the shard budget. String and hash commands

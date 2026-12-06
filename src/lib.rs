@@ -6,6 +6,7 @@
 //! * [`server`]: accept loop, per-connection pipelining, limits, graceful shutdown.
 //! * [`metrics`]: counters and a minimal Prometheus endpoint.
 
+pub mod acl;
 pub mod cluster;
 pub mod cmd;
 pub mod journal;

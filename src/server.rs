@@ -32,6 +32,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+use crate::acl::{Acl, AclConfig};
 use crate::cluster::ClusterState;
 use crate::cmd::{
     execute, execute_blocking, is_blocking_command, ConnectionState, Ctx, Outcome, Tally,
@@ -67,6 +68,7 @@ pub struct Config {
     pub persist: Option<PersistConfig>,
     pub repl: ReplConfig,
     pub cluster_enabled: bool,
+    pub acl: AclConfig,
 }
 
 impl Default for Config {
@@ -90,6 +92,7 @@ impl Default for Config {
             persist: None,
             repl: ReplConfig::default(),
             cluster_enabled: false,
+            acl: AclConfig::default(),
         }
     }
 }
@@ -101,6 +104,7 @@ pub struct Shared {
     pub persist: Option<Persistence>,
     pub repl: Replication,
     pub cluster: Option<Arc<ClusterState>>,
+    pub acl: Acl,
 }
 
 pub struct Server {
@@ -176,6 +180,7 @@ impl Server {
             }
         }
         let repl = Replication::new(cfg.repl.clone(), &store, metrics.repl.clone());
+        let acl = Acl::new(cfg.acl.clone())?;
         let shared = Arc::new(Shared {
             repl,
             store,
@@ -183,6 +188,7 @@ impl Server {
             journal,
             persist,
             cluster,
+            acl,
         });
         Ok(Server {
             listener,
@@ -323,7 +329,13 @@ async fn connection(
     let mut rbuf = BytesMut::with_capacity(16 << 10);
     let mut wbuf = BytesMut::with_capacity(16 << 10);
     let mut commit = sh.persist.as_ref().map(|p| p.commit());
-    let mut client = ConnectionState::new(&sh.store);
+    let mut client = ConnectionState::new(&sh.store, &sh.acl);
+    let client_info = sock
+        .peer_addr()
+        .map(|addr| format!("addr={addr}"))
+        .unwrap_or_else(|_| "addr=unknown".into());
+    client.set_acl_client_info(client_info);
+    let mut acl_changes = sh.acl.subscribe();
 
     loop {
         let cx = Ctx {
@@ -345,6 +357,11 @@ async fn connection(
                 Ok(Some(args)) if args.is_empty() => {}
                 Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") && !client.in_multi() => {
                     tally.commands += 1;
+                    if let Err(error) = crate::cmd::authorize_acl(&args, &mut client, "toplevel") {
+                        tally.errors += 1;
+                        resp::error(&mut wbuf, &error);
+                        continue;
+                    }
                     match wait_args(&args) {
                         Ok(w) => {
                             wait = Some(w);
@@ -359,18 +376,50 @@ async fn connection(
                     break;
                 }
                 Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") && !client.in_multi() => {
+                    tally.commands += 1;
+                    if let Err(error) = crate::cmd::authorize_acl(&args, &mut client, "toplevel") {
+                        tally.errors += 1;
+                        resp::error(&mut wbuf, &error);
+                        continue;
+                    }
                     psync = Some(args);
                     break;
                 }
                 Ok(Some(args)) if is_blocking_command(&args) && !client.in_multi() => {
-                    let stopped = tokio::select! {
-                        _ = stop.changed() => true,
-                        _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally, &mut client) => false,
-                    };
-                    if stopped {
-                        close = true;
-                    } else {
-                        more = true;
+                    loop {
+                        let event = if args[0].eq_ignore_ascii_case(b"MIGRATE") {
+                            tokio::select! {
+                                _ = stop.changed() => 0,
+                                _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally, &mut client) => 2,
+                            }
+                        } else {
+                            tokio::select! {
+                                _ = stop.changed() => 0,
+                                _ = acl_changes.changed() => 1,
+                                _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally, &mut client) => 2,
+                            }
+                        };
+                        match event {
+                            0 => {
+                                close = true;
+                                break;
+                            }
+                            1 => {
+                                acl_changes.borrow_and_update();
+                                if let Err(error) =
+                                    crate::cmd::authorize_acl(&args, &mut client, "toplevel")
+                                {
+                                    tally.errors += 1;
+                                    resp::error(&mut wbuf, &error);
+                                    more = true;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                more = true;
+                                break;
+                            }
+                        }
                     }
                     break;
                 }
