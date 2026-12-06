@@ -37,7 +37,7 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_bulk: 16 << 20,
+            max_bulk: 512 << 20,
             max_args: 1 << 20,
             max_inline: 64 << 10,
         }
@@ -187,6 +187,10 @@ pub fn bulk(out: &mut BytesMut, b: &[u8]) {
 
 pub fn null(out: &mut BytesMut) {
     out.put_slice(b"$-1\r\n");
+}
+
+pub fn null_array(out: &mut BytesMut) {
+    out.put_slice(b"*-1\r\n");
 }
 
 pub fn array_len(out: &mut BytesMut, n: usize) {

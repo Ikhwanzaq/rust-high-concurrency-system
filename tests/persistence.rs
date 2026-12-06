@@ -333,3 +333,245 @@ fn memory_only_server_rejects_bgsave() {
     assert_eq!(srv.client().cmd(&["LASTSAVE"]), Reply::Int(0));
     srv.stop();
 }
+
+#[test]
+fn eviction_effects_survive_aof_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = [
+        "--maxmemory",
+        "64kb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+        "--appendonly",
+        "yes",
+        "--appendfsync",
+        "always",
+    ];
+    let srv = Kvd::start(dir.path(), &flags);
+    let mut c = srv.client();
+    let value = "v".repeat(1024);
+    let commands: Vec<_> = (0..1024)
+        .map(|i| vec!["SET".to_string(), format!("k{i}"), value.clone()])
+        .collect();
+    let refs: Vec<Vec<&str>> = commands
+        .iter()
+        .map(|command| command.iter().map(String::as_str).collect())
+        .collect();
+    let refs: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+    c.send(&refs).unwrap();
+    for _ in 0..commands.len() {
+        assert_eq!(c.read(), Some(Reply::ok()));
+    }
+    let digest = match c.cmd(&["DEBUG", "DIGEST"]) {
+        Reply::Simple(digest) => digest,
+        reply => panic!("DEBUG DIGEST: {reply:?}"),
+    };
+    assert!(c.info("evicted_keys").parse::<u64>().unwrap() > 0);
+    let used_before = c.info("used_memory").parse::<usize>().unwrap();
+    let maxmemory = c.info("maxmemory").parse::<usize>().unwrap();
+    assert!(used_before <= maxmemory + 1024 + 64);
+    drop(c);
+    srv.kill9();
+
+    let srv = Kvd::start(dir.path(), &flags);
+    let mut c = srv.client();
+    assert_eq!(
+        c.cmd(&["DEBUG", "DIGEST"]),
+        Reply::Simple(digest),
+        "recovered keyspace differs after eviction DEL replay"
+    );
+    let used_after = c.info("used_memory").parse::<usize>().unwrap();
+    assert_eq!(used_after, used_before);
+    assert!(used_after <= maxmemory + 1024 + 64);
+    srv.stop();
+}
+
+#[test]
+fn hash_aof_restart_preserves_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut client = server.client();
+    assert_eq!(
+        client.cmd(&["HSET", "hash", "count", "1", "float", "10.5"]),
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["HINCRBY", "hash", "count", "4"]),
+        Reply::Int(5)
+    );
+    assert_eq!(
+        client.cmd(&["HINCRBYFLOAT", "hash", "float", "0.1"]),
+        Reply::bulk("10.6")
+    );
+    assert_eq!(client.cmd(&["PEXPIRE", "hash", "600000"]), Reply::Int(1));
+    let expected = client.cmd(&["DEBUG", "DIGEST"]);
+    drop(client);
+    server.kill9();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected);
+    assert_eq!(client.cmd(&["HGET", "hash", "count"]), Reply::bulk("5"));
+    assert_eq!(client.cmd(&["HLEN", "hash"]), Reply::Int(2));
+    restarted.stop();
+}
+
+#[test]
+fn sorted_set_aof_restart_preserves_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut client = server.client();
+    assert_eq!(
+        client.cmd(&["ZADD", "scores", "0.1", "a", "1e20", "b"]),
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["ZINCRBY", "scores", "0.2", "a"]),
+        Reply::bulk("0.30000000000000004")
+    );
+    assert_eq!(client.cmd(&["PEXPIRE", "scores", "600000"]), Reply::Int(1));
+    let expected = client.cmd(&["DEBUG", "DIGEST"]);
+    drop(client);
+    server.kill9();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected);
+    assert_eq!(client.cmd(&["ZCARD", "scores"]), Reply::Int(2));
+    assert_eq!(
+        client.cmd(&["ZSCORE", "scores", "a"]),
+        Reply::bulk("0.30000000000000004")
+    );
+    restarted.stop();
+}
+
+#[test]
+fn stream_aof_restart_preserves_group_pel_and_last_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut client = server.client();
+    assert_eq!(
+        client.cmd(&["XADD", "orders", "1-0", "id", "one"]),
+        Reply::bulk("1-0")
+    );
+    assert_eq!(
+        client.cmd(&["XADD", "orders", "2-0", "id", "two"]),
+        Reply::bulk("2-0")
+    );
+    assert_eq!(
+        client.cmd(&["XGROUP", "CREATE", "orders", "workers", "0-0"]),
+        Reply::ok()
+    );
+    assert!(matches!(
+        client.cmd(&[
+            "XREADGROUP",
+            "GROUP",
+            "workers",
+            "consumer",
+            "COUNT",
+            "2",
+            "STREAMS",
+            "orders",
+            ">"
+        ]),
+        Reply::Array(Some(_))
+    ));
+    let expected_digest = client.cmd(&["DEBUG", "DIGEST"]);
+    let expected_pending = client.cmd(&["XPENDING", "orders", "workers"]);
+    let expected_groups = client.cmd(&["XINFO", "GROUPS", "orders"]);
+    drop(client);
+    server.kill9();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected_digest);
+    assert_eq!(
+        client.cmd(&["XPENDING", "orders", "workers"]),
+        expected_pending
+    );
+    assert_eq!(client.cmd(&["XINFO", "GROUPS", "orders"]), expected_groups);
+    restarted.stop();
+}
+
+#[test]
+fn blocking_list_conservation_aof_always_restart_digest() {
+    const CLIENTS: usize = 32;
+    const ITEMS_PER_CLIENT: usize = 32;
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut consumers = Vec::new();
+    for consumer in 0..CLIENTS {
+        let port = server.port;
+        consumers.push(thread::spawn(move || {
+            let mut client = Client::connect(port).unwrap();
+            let mut values = Vec::with_capacity(ITEMS_PER_CLIENT);
+            let mut attempt = 0usize;
+            while values.len() < ITEMS_PER_CLIENT {
+                let timeout = format!("0.00{}", 1 + (consumer * 31 + attempt * 17) % 5);
+                attempt += 1;
+                match client.cmd(&["BLPOP", "a", "b", "c", "d", &timeout]) {
+                    Reply::Array(None) => {}
+                    Reply::Array(Some(mut pair)) if pair.len() == 2 => {
+                        let Some(Reply::Bulk(Some(value))) = pair.pop() else {
+                            panic!("BLPOP returned invalid value: {pair:?}");
+                        };
+                        values.push(String::from_utf8(value.to_vec()).unwrap());
+                    }
+                    reply => panic!("BLPOP returned unexpected reply: {reply:?}"),
+                }
+            }
+            values
+        }));
+    }
+
+    let mut producers = Vec::new();
+    for producer in 0..CLIENTS {
+        let port = server.port;
+        producers.push(thread::spawn(move || {
+            let mut client = Client::connect(port).unwrap();
+            for item in 0..ITEMS_PER_CLIENT {
+                let key = ["a", "b", "c", "d"][(producer + item) % 4];
+                let value = format!("v{producer}-{item}");
+                assert!(matches!(client.cmd(&["RPUSH", key, &value]), Reply::Int(_)));
+            }
+        }));
+    }
+    for producer in producers {
+        producer.join().unwrap();
+    }
+    let mut consumed = std::collections::HashSet::with_capacity(CLIENTS * ITEMS_PER_CLIENT);
+    for consumer in consumers {
+        for value in consumer.join().unwrap() {
+            assert!(consumed.insert(value), "value consumed more than once");
+        }
+    }
+    let expected: std::collections::HashSet<_> = (0..CLIENTS)
+        .flat_map(|producer| (0..ITEMS_PER_CLIENT).map(move |item| format!("v{producer}-{item}")))
+        .collect();
+    assert_eq!(consumed, expected);
+    assert_eq!(consumed.len(), 1_024);
+
+    let mut client = server.client();
+    for key in ["a", "b", "c", "d"] {
+        assert_eq!(client.cmd(&["LLEN", key]), Reply::Int(0));
+    }
+    assert_eq!(
+        client.cmd(&["RPUSH", "persist-check", "survives"]),
+        Reply::Int(1)
+    );
+    let expected_digest = client.cmd(&["DEBUG", "DIGEST"]);
+    server.stop();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected_digest);
+    assert_eq!(
+        client.cmd(&["LRANGE", "persist-check", "0", "-1"]),
+        Reply::Array(Some(vec![Reply::bulk("survives")]))
+    );
+    restarted.stop();
+}

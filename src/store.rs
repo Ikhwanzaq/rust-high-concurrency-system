@@ -15,22 +15,106 @@
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
-use std::collections::{BinaryHeap, HashMap};
-use std::hash::BuildHasher;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
+use tokio::sync::oneshot;
 
+use crate::cluster::key_slot;
 use crate::journal::{clock, Effect, Journal};
+use crate::stream::{AddError, Consumer, Group, Pending, Stream, StreamId, StreamIdSpec};
+use crate::zset::{ZAddOptions, ZAddResult, ZSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
     NotInteger,
     Overflow,
+    Oom,
+    WrongType,
+    HashNotInteger,
+    HashNotFloat,
+    HashFloatNonFinite,
+    ZsetNan,
+    NoSuchKey,
+    BusyKey,
+    IndexOutOfRange,
+    InvalidStreamId,
+    StreamIdNotGreater,
+    NoGroup,
 }
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub enum Eviction {
+    #[default]
+    #[value(name = "noeviction")]
+    NoEviction,
+    #[value(name = "allkeys-lru")]
+    AllKeysLru,
+    #[value(name = "volatile-lru")]
+    VolatileLru,
+    #[value(name = "allkeys-random")]
+    AllKeysRandom,
+}
+
+impl Eviction {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Eviction::NoEviction => "noeviction",
+            Eviction::AllKeysLru => "allkeys-lru",
+            Eviction::VolatileLru => "volatile-lru",
+            Eviction::AllKeysRandom => "allkeys-random",
+        }
+    }
+}
+
+impl fmt::Display for Eviction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+const ENTRY_OVERHEAD: usize = 64;
+pub const SLOT_INDEX_OVERHEAD: usize = 32;
+const FIELD_OVERHEAD: usize = 48;
+const LIST_ELEMENT_OVERHEAD: usize = 16;
+const ZSET_OVERHEAD: usize = 64;
+
+struct StableShardHasher(u64);
+
+impl Default for StableShardHasher {
+    fn default() -> Self {
+        Self(0xcbf29ce484222325)
+    }
+}
+
+impl Hasher for StableShardHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.0 = (self.0 ^ u64::from(*byte)).wrapping_mul(0x100000001b3);
+        }
+    }
+}
+
+type StableShardBuildHasher = BuildHasherDefault<StableShardHasher>;
+
+fn stable_shard_hash(key: &[u8]) -> u64 {
+    let mut hasher = StableShardBuildHasher::default().build_hasher();
+    hasher.write(key);
+    hasher.finish()
+}
+const EVICTION_SAMPLES: usize = 5;
+const EVICTION_POOL: usize = 16;
+const EVICTION_SAMPLE_ROUNDS: usize = 2;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Cond {
@@ -57,9 +141,81 @@ pub enum Ttl {
     Expires(Duration),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Value {
+    Str(Bytes),
+    Hash(HashMap<Bytes, Bytes>),
+    List(VecDeque<Bytes>),
+    ZSet(ZSet),
+    Stream(Box<Stream>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueType {
+    String,
+    Hash,
+    List,
+    ZSet,
+    Stream,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListSide {
+    Left,
+    Right,
+}
+
 struct Entry {
-    val: Bytes,
+    val: Value,
     exp: Option<Instant>,
+    slot: u32,
+    last_access: Instant,
+}
+
+fn digest_entry(key: &Bytes, value: &Value, exp: Option<u64>) -> u64 {
+    let mut entry = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut entry);
+    match value {
+        Value::Str(val) => {
+            0u8.hash(&mut entry);
+            val.hash(&mut entry);
+        }
+        Value::Hash(fields) => {
+            1u8.hash(&mut entry);
+            fields.len().hash(&mut entry);
+            let mut fields_hash = 0u64;
+            for (field, val) in fields {
+                let mut item = std::collections::hash_map::DefaultHasher::new();
+                field.hash(&mut item);
+                val.hash(&mut item);
+                fields_hash ^= item.finish();
+            }
+            fields_hash.hash(&mut entry);
+        }
+        Value::List(elements) => {
+            2u8.hash(&mut entry);
+            elements.len().hash(&mut entry);
+            for element in elements {
+                element.hash(&mut entry);
+            }
+        }
+        Value::ZSet(zset) => {
+            3u8.hash(&mut entry);
+            let mut members = zset.ordered();
+            members.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            members.len().hash(&mut entry);
+            for (member, score) in members {
+                member.hash(&mut entry);
+                score.to_bits().hash(&mut entry);
+            }
+        }
+        Value::Stream(stream) => {
+            4u8.hash(&mut entry);
+            stream.hash(&mut entry);
+        }
+    }
+    exp.hash(&mut entry);
+    entry.finish()
 }
 
 impl Entry {
@@ -68,48 +224,2651 @@ impl Entry {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Debug)]
+pub struct WatchToken {
+    shard: usize,
+    key: Bytes,
+    version: u64,
+}
+
+impl WatchToken {
+    pub fn key(&self) -> &Bytes {
+        &self.key
+    }
+}
+
+struct WatchSlot {
+    refs: u32,
+    version: u64,
+}
+
 struct Shard {
     map: HashMap<Bytes, Entry>,
+    keys: Vec<Bytes>,
     deadlines: BinaryHeap<Reverse<(Instant, Bytes)>>,
+    used: usize,
+    rng: u64,
+    eviction_pool: Vec<(Bytes, Instant)>,
+    watches: HashMap<Bytes, WatchSlot>,
+    blocked: HashMap<Bytes, VecDeque<Arc<ListWaiter>>>,
+    slot_keys: Option<HashMap<u16, HashSet<Bytes>>>,
+}
+
+impl Shard {
+    fn new(rng: u64) -> Shard {
+        Shard {
+            map: HashMap::new(),
+            keys: Vec::new(),
+            deadlines: BinaryHeap::new(),
+            used: 0,
+            rng: if rng == 0 { 0x9e37_79b9_7f4a_7c15 } else { rng },
+            eviction_pool: Vec::new(),
+            watches: HashMap::new(),
+            blocked: HashMap::new(),
+            slot_keys: None,
+        }
+    }
+
+    fn bump_watch(&mut self, key: &[u8]) {
+        if self.watches.is_empty() {
+            return;
+        }
+        if let Some(slot) = self.watches.get_mut(key) {
+            slot.version = slot.version.wrapping_add(1);
+        }
+    }
+
+    fn unwatch(&mut self, key: &[u8]) {
+        let remove = match self.watches.get_mut(key) {
+            Some(slot) => {
+                slot.refs = slot.refs.saturating_sub(1);
+                slot.refs == 0
+            }
+            None => false,
+        };
+        if remove {
+            self.watches.remove(key);
+        }
+    }
+
+    fn next_random(&mut self) -> u64 {
+        let mut x = self.rng;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng = x;
+        x
+    }
+
+    fn value_size(value: &Value) -> usize {
+        match value {
+            Value::Str(val) => val.len(),
+            Value::Hash(fields) => fields
+                .iter()
+                .map(|(field, val)| field.len() + val.len() + FIELD_OVERHEAD)
+                .sum(),
+            Value::List(elements) => elements
+                .iter()
+                .map(|element| element.len() + LIST_ELEMENT_OVERHEAD)
+                .sum(),
+            Value::ZSet(zset) => zset.memory_bytes(ZSET_OVERHEAD),
+            Value::Stream(stream) => stream.memory_bytes(),
+        }
+    }
+
+    fn entry_size(key: &[u8], value: &Value) -> usize {
+        key.len() + Self::value_size(value) + ENTRY_OVERHEAD
+    }
+
+    fn accounted_entry_size(&self, key: &[u8], value: &Value) -> usize {
+        Self::entry_size(key, value) + usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD
+    }
+
+    fn index_add(&mut self, key: &Bytes) {
+        let Some(slot_keys) = self.slot_keys.as_mut() else {
+            return;
+        };
+        let slot = key_slot(key);
+        slot_keys.entry(slot).or_default().insert(key.clone());
+    }
+
+    fn index_remove(&mut self, key: &[u8]) {
+        let Some(slot_keys) = self.slot_keys.as_mut() else {
+            return;
+        };
+        let slot = key_slot(key);
+        let removed = slot_keys
+            .get_mut(&slot)
+            .is_some_and(|keys| keys.remove(key));
+        if removed {
+            let empty = slot_keys.get(&slot).is_some_and(HashSet::is_empty);
+            if empty {
+                slot_keys.remove(&slot);
+            }
+        }
+    }
+
+    fn remove(&mut self, key: &[u8]) -> Option<Entry> {
+        let entry = self.map.remove(key)?;
+        self.bump_watch(key);
+        self.used -= self.accounted_entry_size(key, &entry.val);
+        self.index_remove(key);
+        let slot = entry.slot as usize;
+        self.keys.swap_remove(slot);
+        if slot < self.keys.len() {
+            let moved = self.keys[slot].clone();
+            self.map
+                .get_mut(&moved)
+                .expect("key vector and map stay in sync")
+                .slot = slot as u32;
+        }
+        self.eviction_pool.retain(|(candidate, _)| candidate != key);
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: Bytes, val: Value, exp: Option<Instant>, now: Instant) {
+        if self.map.get(&key).is_some_and(|entry| entry.dead(now)) {
+            self.remove(&key);
+        }
+        let index_overhead = usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD;
+        if let Some(entry) = self.map.get_mut(&key) {
+            let old_size = Self::entry_size(&key, &entry.val) + index_overhead;
+            let new_size = Self::entry_size(&key, &val) + index_overhead;
+            self.used = self.used - old_size + new_size;
+            entry.val = val;
+            entry.exp = exp;
+            entry.last_access = now;
+            self.bump_watch(&key);
+            self.eviction_pool
+                .retain(|(candidate, _)| candidate != &key);
+            if let Some(at) = exp {
+                self.push_deadline(at, key);
+            }
+            return;
+        }
+        self.bump_watch(&key);
+        let slot = u32::try_from(self.keys.len()).expect("shard contains more than u32::MAX keys");
+        self.used += self.accounted_entry_size(&key, &val);
+        self.index_add(&key);
+        self.keys.push(key.clone());
+        self.map.insert(
+            key,
+            Entry {
+                val,
+                exp,
+                slot,
+                last_access: now,
+            },
+        );
+        if let Some(at) = exp {
+            self.push_deadline(at, self.keys[slot as usize].clone());
+        }
+    }
+
+    fn replace_value(&mut self, key: &[u8], val: Value, now: Instant) {
+        {
+            let entry = self.map.get_mut(key).expect("live key");
+            self.used -= Self::value_size(&entry.val);
+            self.used += Self::value_size(&val);
+            entry.val = val;
+            entry.last_access = now;
+        }
+        self.bump_watch(key);
+    }
+
+    fn ensure_growth(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        growth: usize,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
+        let Some(budget) = st.budget else {
+            return Ok(());
+        };
+        let target = self.used.checked_add(growth).ok_or(StoreError::Oom)?;
+        let protected = [Bytes::copy_from_slice(key)];
+        let victims = self
+            .eviction_plan(target, &protected, budget, st.eviction)
+            .ok_or(StoreError::Oom)?;
+        for victim in &victims {
+            self.remove(victim);
+        }
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        Ok(())
+    }
+
+    fn clear(&mut self) {
+        if let Some(slot_keys) = self.slot_keys.as_mut() {
+            slot_keys.clear();
+        }
+        self.map.clear();
+        self.keys.clear();
+        self.deadlines.clear();
+        self.used = 0;
+        self.eviction_pool.clear();
+        for slot in self.watches.values_mut() {
+            slot.version = slot.version.wrapping_add(1);
+        }
+    }
+
+    fn eligible_access(
+        &self,
+        key: &Bytes,
+        protected: &[Bytes],
+        victims: &[Bytes],
+        policy: Eviction,
+    ) -> Option<Instant> {
+        if protected.iter().any(|protected| protected == key)
+            || victims.iter().any(|victim| victim == key)
+        {
+            return None;
+        }
+        let entry = self.map.get(key)?;
+        if policy == Eviction::VolatileLru && entry.exp.is_none() {
+            return None;
+        }
+        Some(entry.last_access)
+    }
+
+    fn oldest_eligible(
+        &self,
+        protected: &[Bytes],
+        victims: &[Bytes],
+        policy: Eviction,
+    ) -> Option<(Bytes, Instant)> {
+        let mut oldest = None;
+        for key in &self.keys {
+            let Some(last_access) = self.eligible_access(key, protected, victims, policy) else {
+                continue;
+            };
+            if policy == Eviction::AllKeysRandom {
+                return Some((key.clone(), last_access));
+            }
+            if oldest
+                .as_ref()
+                .map_or(true, |(_, access)| last_access < *access)
+            {
+                oldest = Some((key.clone(), last_access));
+            }
+        }
+        oldest
+    }
+
+    fn eviction_plan(
+        &mut self,
+        target_used: usize,
+        protected: &[Bytes],
+        budget: usize,
+        policy: Eviction,
+    ) -> Option<Vec<Bytes>> {
+        if target_used <= budget {
+            return Some(Vec::new());
+        }
+        if policy == Eviction::NoEviction {
+            return None;
+        }
+
+        let mut victims = Vec::new();
+        let mut freed = 0usize;
+        'evict: while target_used.saturating_sub(freed) > budget {
+            if policy != Eviction::AllKeysRandom {
+                let mut pool = std::mem::take(&mut self.eviction_pool);
+                pool.retain(|(key, last_access)| {
+                    self.eligible_access(key, protected, &victims, policy) == Some(*last_access)
+                });
+                self.eviction_pool = pool;
+            }
+            let sample_rounds = if policy == Eviction::AllKeysRandom {
+                1
+            } else {
+                EVICTION_SAMPLE_ROUNDS
+            };
+            for _ in 0..sample_rounds {
+                let mut candidates = Vec::with_capacity(EVICTION_SAMPLES);
+                for _ in 0..(EVICTION_SAMPLES * 4) {
+                    if candidates.len() == EVICTION_SAMPLES || self.keys.is_empty() {
+                        break;
+                    }
+                    let index = self.next_random() as usize % self.keys.len();
+                    let key = self.keys[index].clone();
+                    let Some(last_access) = self.eligible_access(&key, protected, &victims, policy)
+                    else {
+                        continue;
+                    };
+                    if policy != Eviction::AllKeysRandom
+                        && self.eviction_pool.iter().any(|(pooled, _)| pooled == &key)
+                    {
+                        continue;
+                    }
+                    if candidates.iter().any(|(sampled, _)| sampled == &key) {
+                        continue;
+                    }
+                    candidates.push((key, last_access));
+                }
+
+                if policy == Eviction::AllKeysRandom {
+                    let victim = candidates
+                        .into_iter()
+                        .next()
+                        .or_else(|| {
+                            (self.keys.len() > protected.len() + victims.len())
+                                .then(|| self.oldest_eligible(protected, &victims, policy))
+                                .flatten()
+                        })?
+                        .0;
+                    let entry = self.map.get(&victim).expect("sampled key");
+                    freed += self.accounted_entry_size(&victim, &entry.val);
+                    victims.push(victim);
+                    continue 'evict;
+                }
+                for candidate in candidates {
+                    if !self
+                        .eviction_pool
+                        .iter()
+                        .any(|(key, _)| key == &candidate.0)
+                    {
+                        self.eviction_pool.push(candidate);
+                    }
+                }
+                self.eviction_pool
+                    .sort_by_key(|(_, last_access)| *last_access);
+                self.eviction_pool.truncate(EVICTION_POOL);
+            }
+
+            let victim = if self.eviction_pool.is_empty() {
+                if self.keys.len() > protected.len() + victims.len() {
+                    self.oldest_eligible(protected, &victims, policy)?.0
+                } else {
+                    return None;
+                }
+            } else {
+                self.eviction_pool.remove(0).0
+            };
+            let entry = self.map.get(&victim).expect("sampled key");
+            freed += self.accounted_entry_size(&victim, &entry.val);
+            victims.push(victim);
+        }
+        Some(victims)
+    }
 }
 
 /// Pads each shard to its own cache lines so neighbouring locks do not
 /// false-share.
 #[repr(align(128))]
-#[derive(Default)]
 struct Padded(Mutex<Shard>);
 
 pub struct Store {
     shards: Box<[Padded]>,
     mask: usize,
-    hasher: RandomState,
     expired: AtomicU64,
+    evicted: AtomicU64,
+    maxmemory: usize,
+    budget: Option<usize>,
+    eviction: Eviction,
     journal: Option<Arc<Journal>>,
     /// A replica never expires keys itself; see [`Store::set_replica`].
     replica: AtomicBool,
+    blocked_clients: AtomicU64,
+    blocked_served_total: AtomicU64,
+    blocked_timeouts_total: AtomicU64,
+    cluster_index_enabled: bool,
+}
+
+#[derive(Clone)]
+enum BlockedOp {
+    Pop {
+        keys: Vec<Bytes>,
+        side: ListSide,
+    },
+    ZPop {
+        keys: Vec<Bytes>,
+        min: bool,
+    },
+    Move {
+        src: Bytes,
+        dst: Bytes,
+        from: ListSide,
+        to: ListSide,
+    },
+    StreamRead {
+        streams: Vec<(Bytes, StreamReadId)>,
+        count: Option<usize>,
+    },
+    StreamGroupRead {
+        keys: Vec<Bytes>,
+        group: Bytes,
+        consumer: Bytes,
+        count: Option<usize>,
+        noack: bool,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StreamReadId {
+    After(crate::stream::StreamId),
+    Latest,
+    AtEnd,
+}
+
+pub(crate) type StreamReadEntries = Vec<(Bytes, Vec<crate::stream::StreamEntry>)>;
+
+#[derive(Clone)]
+pub enum BlockedReply {
+    Pop(Bytes, Bytes),
+    ZPop(Bytes, Bytes, f64),
+    Move(Bytes),
+    StreamRead(StreamReadEntries),
+}
+
+struct ListWaiter {
+    op: BlockedOp,
+    keys: Vec<Bytes>,
+    claimed: AtomicBool,
+    registered: AtomicBool,
+    sender: Mutex<Option<oneshot::Sender<Result<BlockedReply, StoreError>>>>,
+}
+
+fn try_stream_read(
+    txn: &mut Txn<'_>,
+    op: &BlockedOp,
+    now: Instant,
+) -> Result<Option<BlockedReply>, StoreError> {
+    let now_ms = clock().unix_ms(now);
+    match op {
+        BlockedOp::StreamRead { streams, count } => {
+            let mut result = Vec::new();
+            for (key, after) in streams {
+                let rows = txn.with_stream(key, now, |stream| {
+                    let Some(stream) = stream else {
+                        return Vec::new();
+                    };
+                    let mut entries = match after {
+                        StreamReadId::Latest => stream
+                            .entries
+                            .iter()
+                            .next_back()
+                            .map(|(id, fields)| vec![(*id, fields.clone())])
+                            .unwrap_or_default(),
+                        StreamReadId::After(id) => stream
+                            .entries
+                            .range((std::ops::Bound::Excluded(*id), std::ops::Bound::Unbounded))
+                            .take(count.unwrap_or(usize::MAX))
+                            .map(|(id, fields)| (*id, fields.clone()))
+                            .collect(),
+                        StreamReadId::AtEnd => Vec::new(),
+                    };
+                    if let Some(count) = count {
+                        entries.truncate(*count);
+                    }
+                    entries
+                })?;
+                if !rows.is_empty() {
+                    result.push((key.clone(), rows));
+                }
+            }
+            Ok((!result.is_empty()).then_some(BlockedReply::StreamRead(result)))
+        }
+        BlockedOp::StreamGroupRead {
+            keys,
+            group,
+            consumer,
+            count,
+            noack,
+        } => {
+            let mut result = Vec::new();
+            for key in keys {
+                let read = txn.with_stream(key, now, |stream| {
+                    let Some(stream) = stream else {
+                        return Err(StoreError::NoSuchKey);
+                    };
+                    let Some(group_state) = stream.groups.get(group) else {
+                        return Err(StoreError::NoGroup);
+                    };
+                    let entries = stream
+                        .entries
+                        .range((
+                            std::ops::Bound::Excluded(group_state.last_delivered),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .take(count.unwrap_or(usize::MAX))
+                        .map(|(id, fields)| (*id, fields.clone()))
+                        .collect::<Vec<_>>();
+                    let last_delivered = entries
+                        .last()
+                        .map_or(group_state.last_delivered, |(id, _)| *id);
+                    let entries_read = group_state
+                        .entries_read
+                        .map(|current| current.saturating_add(entries.len() as u64));
+                    Ok((entries, last_delivered, entries_read))
+                })??;
+                if read.0.is_empty() {
+                    continue;
+                }
+                let ids = read.0.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                let delivery_ids = if *noack { &[][..] } else { &ids[..] };
+                txn.stream_deliver(
+                    key,
+                    group,
+                    consumer.clone(),
+                    delivery_ids,
+                    now_ms,
+                    read.1,
+                    read.2,
+                    now,
+                )?;
+                result.push((key.clone(), read.0));
+            }
+            Ok((!result.is_empty()).then_some(BlockedReply::StreamRead(result)))
+        }
+        _ => unreachable!("stream read helper received another waiter operation"),
+    }
+}
+
+struct WaiterGuard<'a> {
+    store: &'a Store,
+    waiter: Arc<ListWaiter>,
+}
+
+impl Drop for WaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.store.unregister_waiter(&self.waiter);
+    }
+}
+
+enum EffectSink<'a> {
+    Journal,
+    Buffer(&'a mut Vec<Effect>),
+}
+
+impl EffectSink<'_> {
+    fn stream(&mut self, store: &Store, effect: Effect) {
+        match self {
+            Self::Journal => store.log(|journal| journal.effect(effect)),
+            Self::Buffer(effects) => effects.push(effect),
+        }
+    }
+
+    fn set(&mut self, store: &Store, key: &[u8], val: &[u8], exp: Option<Instant>) {
+        match self {
+            Self::Journal => store.log(|journal| journal.set(key, val, exp)),
+            Self::Buffer(effects) => effects.push(Effect::Set {
+                key: Bytes::copy_from_slice(key),
+                val: Bytes::copy_from_slice(val),
+                exp: exp.map(|at| clock().unix_ms(at)),
+            }),
+        }
+    }
+
+    fn del<K: AsRef<[u8]>>(&mut self, store: &Store, keys: &[K]) {
+        if keys.is_empty() {
+            return;
+        }
+        match self {
+            Self::Journal => store.log(|journal| journal.del(keys)),
+            Self::Buffer(effects) => effects.push(Effect::Del(
+                keys.iter()
+                    .map(|key| Bytes::copy_from_slice(key.as_ref()))
+                    .collect(),
+            )),
+        }
+    }
+
+    fn mset(&mut self, store: &Store, pairs: &[(Bytes, Bytes)]) {
+        match self {
+            Self::Journal => store.log(|journal| journal.mset(pairs)),
+            Self::Buffer(effects) => effects.push(Effect::MSet(pairs.to_vec())),
+        }
+    }
+
+    fn hset(&mut self, store: &Store, key: &[u8], fields: &[(Bytes, Bytes)]) {
+        match self {
+            Self::Journal => store.log(|journal| journal.hset(key, fields)),
+            Self::Buffer(effects) => effects.push(Effect::HSet {
+                key: Bytes::copy_from_slice(key),
+                fields: fields.to_vec(),
+            }),
+        }
+    }
+
+    fn hdel(&mut self, store: &Store, key: &[u8], fields: &[Bytes]) {
+        if fields.is_empty() {
+            return;
+        }
+        match self {
+            Self::Journal => store.log(|journal| journal.hdel(key, fields)),
+            Self::Buffer(effects) => effects.push(Effect::HDel {
+                key: Bytes::copy_from_slice(key),
+                fields: fields.to_vec(),
+            }),
+        }
+    }
+
+    fn zadd(&mut self, store: &Store, key: &[u8], entries: &[(f64, Bytes)]) {
+        let journal_entries: Vec<_> = entries
+            .iter()
+            .map(|(score, member)| {
+                (
+                    Bytes::from(crate::zset::format_score(*score)),
+                    member.clone(),
+                )
+            })
+            .collect();
+        match self {
+            Self::Journal => store.log(|journal| journal.zadd(key, &journal_entries)),
+            Self::Buffer(effects) => effects.push(Effect::ZAdd {
+                key: Bytes::copy_from_slice(key),
+                entries: journal_entries,
+            }),
+        }
+    }
+
+    fn zrem(&mut self, store: &Store, key: &[u8], members: &[Bytes]) {
+        if members.is_empty() {
+            return;
+        }
+        match self {
+            Self::Journal => store.log(|journal| journal.zrem(key, members)),
+            Self::Buffer(effects) => effects.push(Effect::ZRem {
+                key: Bytes::copy_from_slice(key),
+                members: members.to_vec(),
+            }),
+        }
+    }
+
+    fn list_push(&mut self, store: &Store, key: &[u8], values: &[Bytes], side: ListSide) {
+        if values.is_empty() {
+            return;
+        }
+        let left = side == ListSide::Left;
+        match self {
+            Self::Journal => store.log(|journal| journal.list_push(key, values, left)),
+            Self::Buffer(effects) => effects.push(Effect::ListPush {
+                key: Bytes::copy_from_slice(key),
+                values: values.to_vec(),
+                left,
+            }),
+        }
+    }
+
+    fn list_pop(&mut self, store: &Store, key: &[u8], count: usize, side: ListSide) {
+        let left = side == ListSide::Left;
+        match self {
+            Self::Journal => store.log(|journal| journal.list_pop(key, count, left)),
+            Self::Buffer(effects) => effects.push(Effect::ListPop {
+                key: Bytes::copy_from_slice(key),
+                count,
+                left,
+            }),
+        }
+    }
+
+    fn list_set(&mut self, store: &Store, key: &[u8], index: i64, value: &Bytes) {
+        match self {
+            Self::Journal => store.log(|journal| journal.list_set(key, index, value)),
+            Self::Buffer(effects) => effects.push(Effect::ListSet {
+                key: Bytes::copy_from_slice(key),
+                index,
+                value: value.clone(),
+            }),
+        }
+    }
+
+    fn list_trim(&mut self, store: &Store, key: &[u8], start: i64, stop: i64) {
+        match self {
+            Self::Journal => store.log(|journal| journal.list_trim(key, start, stop)),
+            Self::Buffer(effects) => effects.push(Effect::ListTrim {
+                key: Bytes::copy_from_slice(key),
+                start,
+                stop,
+            }),
+        }
+    }
+
+    fn list_rem(&mut self, store: &Store, key: &[u8], count: i64, value: &[u8]) {
+        match self {
+            Self::Journal => store.log(|journal| journal.list_rem(key, count, value)),
+            Self::Buffer(effects) => effects.push(Effect::ListRem {
+                key: Bytes::copy_from_slice(key),
+                count,
+                value: Bytes::copy_from_slice(value),
+            }),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_move(
+        &mut self,
+        store: &Store,
+        src: &[u8],
+        dst: &[u8],
+        from: ListSide,
+        to: ListSide,
+        value: &Bytes,
+        restore_exp: Option<u64>,
+    ) {
+        let from_left = from == ListSide::Left;
+        let to_left = to == ListSide::Left;
+        let mut effects = vec![
+            Effect::ListPop {
+                key: Bytes::copy_from_slice(src),
+                count: 1,
+                left: from_left,
+            },
+            Effect::ListPush {
+                key: Bytes::copy_from_slice(dst),
+                values: vec![value.clone()],
+                left: to_left,
+            },
+        ];
+        if let Some(exp) = restore_exp {
+            effects.push(Effect::ExpireAt(Bytes::copy_from_slice(dst), exp));
+        }
+        match self {
+            Self::Journal => store.log(|journal| journal.txn(&effects)),
+            Self::Buffer(buffer) => buffer.extend(effects),
+        }
+    }
+
+    fn expire_at(&mut self, store: &Store, key: &[u8], at: Instant) {
+        match self {
+            Self::Journal => store.log(|journal| journal.expire_at(key, at)),
+            Self::Buffer(effects) => effects.push(Effect::ExpireAt(
+                Bytes::copy_from_slice(key),
+                clock().unix_ms(at),
+            )),
+        }
+    }
+
+    fn persist(&mut self, store: &Store, key: &[u8]) {
+        match self {
+            Self::Journal => store.log(|journal| journal.persist(key)),
+            Self::Buffer(effects) => effects.push(Effect::Persist(Bytes::copy_from_slice(key))),
+        }
+    }
+
+    fn flush(&mut self, store: &Store) {
+        match self {
+            Self::Journal => store.log(|journal| journal.flush()),
+            Self::Buffer(effects) => effects.push(Effect::Flush),
+        }
+    }
 }
 
 impl Shard {
     /// Returns the live entry for `key`, deleting it first if it has expired.
-    fn live(&mut self, key: &[u8], now: Instant, st: &Store) -> Option<&mut Entry> {
+    fn live(
+        &mut self,
+        key: &[u8],
+        now: Instant,
+        st: &Store,
+        sink: &mut EffectSink<'_>,
+    ) -> Option<&mut Entry> {
         if self.map.get(key).is_some_and(|e| e.dead(now)) {
             if st.replica.load(Relaxed) {
                 return None;
             }
-            self.map.remove(key);
+            self.remove(key);
             st.expired.fetch_add(1, Relaxed);
-            st.log(|j| j.del(&[key]));
+            sink.del(st, &[key]);
             return None;
         }
         self.map.get_mut(key)
     }
 
-    fn insert(&mut self, key: Bytes, val: Bytes, exp: Option<Instant>) {
-        if let Some(at) = exp {
-            self.push_deadline(at, key.clone());
+    fn get(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Str(val) => Ok(Some(val.clone())),
+            Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
         }
-        self.map.insert(key, Entry { val, exp });
+    }
+
+    fn set(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        val: Bytes,
+        opts: SetOpts,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(bool, Option<Bytes>), StoreError> {
+        let old = match self.live(&key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                let val = match &entry.val {
+                    Value::Str(val) => val.clone(),
+                    Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                        return Err(StoreError::WrongType)
+                    }
+                };
+                Some((val, entry.exp))
+            }
+            None => None,
+        };
+        let ok = match opts.cond {
+            Cond::Always => true,
+            Cond::Nx => old.is_none(),
+            Cond::Xx => old.is_some(),
+        };
+        if ok {
+            let exp = match (opts.keep_ttl, &old) {
+                (true, Some((_, exp))) => *exp,
+                (true, None) => None,
+                (false, _) => opts.expires_at,
+            };
+            if let Some(budget) = st.budget {
+                let old_size = old.as_ref().map_or(0, |(old_val, _)| {
+                    self.accounted_entry_size(&key, &Value::Str(old_val.clone()))
+                });
+                let target_used = self
+                    .used
+                    .checked_sub(old_size)
+                    .and_then(|used| {
+                        used.checked_add(self.accounted_entry_size(&key, &Value::Str(val.clone())))
+                    })
+                    .ok_or(StoreError::Oom)?;
+                let protected = [key.clone()];
+                let victims = self
+                    .eviction_plan(target_used, &protected, budget, st.eviction)
+                    .ok_or(StoreError::Oom)?;
+                for victim in &victims {
+                    self.remove(victim);
+                }
+                if !victims.is_empty() {
+                    sink.del(st, &victims);
+                    st.evicted.fetch_add(victims.len() as u64, Relaxed);
+                }
+            }
+            sink.set(st, &key, &val, exp);
+            self.insert(key, Value::Str(val), exp, now);
+        }
+        Ok((ok, old.map(|(value, _)| value)))
+    }
+
+    fn incr_by(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        delta: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<i64, StoreError> {
+        let (cur, exp) = match self.live(key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                (
+                    parse_i64(match &entry.val {
+                        Value::Str(val) => val,
+                        Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                            return Err(StoreError::WrongType)
+                        }
+                    })
+                    .ok_or(StoreError::NotInteger)?,
+                    entry.exp,
+                )
+            }
+            None => (0, None),
+        };
+        let next = cur.checked_add(delta).ok_or(StoreError::Overflow)?;
+        let val = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
+        if let Some(budget) = st.budget {
+            let old_size = self
+                .map
+                .get(key)
+                .map_or(0, |entry| self.accounted_entry_size(key, &entry.val));
+            let target_used = self
+                .used
+                .checked_sub(old_size)
+                .and_then(|used| {
+                    used.checked_add(self.accounted_entry_size(key, &Value::Str(val.clone())))
+                })
+                .ok_or(StoreError::Oom)?;
+            let protected = [Bytes::copy_from_slice(key)];
+            let victims = self
+                .eviction_plan(target_used, &protected, budget, st.eviction)
+                .ok_or(StoreError::Oom)?;
+            for victim in &victims {
+                self.remove(victim);
+            }
+            if !victims.is_empty() {
+                sink.del(st, &victims);
+                st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            }
+        }
+        sink.set(st, key, &val, exp);
+        match self.map.get(key) {
+            Some(_) => self.replace_value(key, Value::Str(val), now),
+            None => self.insert(Bytes::copy_from_slice(key), Value::Str(val), exp, now),
+        }
+        Ok(next)
+    }
+
+    fn key_type(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Option<ValueType> {
+        let entry = self.live(key, now, st, sink)?;
+        entry.last_access = now;
+        Some(match &entry.val {
+            Value::Str(_) => ValueType::String,
+            Value::Hash(_) => ValueType::Hash,
+            Value::List(_) => ValueType::List,
+            Value::ZSet(_) => ValueType::ZSet,
+            Value::Stream(_) => ValueType::Stream,
+        })
+    }
+
+    fn hget(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        field: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Hash(fields) => Ok(fields.get(field).cloned()),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
+        }
+    }
+
+    fn hmget(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        wanted: &[Bytes],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Vec<Option<Bytes>>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(vec![None; wanted.len()]);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Hash(fields) => Ok(wanted
+                .iter()
+                .map(|field| fields.get(field).cloned())
+                .collect()),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
+        }
+    }
+
+    fn hgetall(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Vec<(Bytes, Bytes)>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(Vec::new());
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Hash(fields) => Ok(fields
+                .iter()
+                .map(|(field, val)| (field.clone(), val.clone()))
+                .collect()),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
+        }
+    }
+
+    fn hlen(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<usize, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Hash(fields) => Ok(fields.len()),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
+        }
+    }
+
+    fn hexists(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        field: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<bool, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(false);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Hash(fields) => Ok(fields.contains_key(field)),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
+        }
+    }
+
+    fn hset(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        fields: Vec<(Bytes, Bytes)>,
+        only_new: bool,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(i64, bool), StoreError> {
+        if fields.is_empty() {
+            return Ok((0, false));
+        }
+        let mut changes = HashMap::with_capacity(fields.len());
+        for (field, val) in &fields {
+            changes.insert(field.clone(), val.clone());
+        }
+
+        let mut added_fields = 0usize;
+        let mut seen = HashSet::with_capacity(fields.len());
+        let (exists, add, subtract) = match self.live(&key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                let Value::Hash(current) = &entry.val else {
+                    return Err(StoreError::WrongType);
+                };
+                if only_new
+                    && fields
+                        .first()
+                        .is_some_and(|(field, _)| current.contains_key(field))
+                {
+                    return Ok((0, false));
+                }
+                let mut add = 0usize;
+                let mut subtract = 0usize;
+                for (field, _) in &fields {
+                    if !current.contains_key(field) && seen.insert(field.clone()) {
+                        added_fields += 1;
+                    }
+                }
+                for (field, val) in &changes {
+                    if let Some(old) = current.get(field) {
+                        if val.len() >= old.len() {
+                            add = add.saturating_add(val.len() - old.len());
+                        } else {
+                            subtract = subtract.saturating_add(old.len() - val.len());
+                        }
+                    } else {
+                        add = add.saturating_add(field.len() + val.len() + FIELD_OVERHEAD);
+                    }
+                }
+                (true, add, subtract)
+            }
+            None => {
+                for (field, _) in &fields {
+                    if seen.insert(field.clone()) {
+                        added_fields += 1;
+                    }
+                }
+                let add = key.len()
+                    + ENTRY_OVERHEAD
+                    + usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD
+                    + changes
+                        .iter()
+                        .map(|(field, val)| field.len() + val.len() + FIELD_OVERHEAD)
+                        .sum::<usize>();
+                (false, add, 0)
+            }
+        };
+        let target_used = self
+            .used
+            .checked_sub(subtract)
+            .and_then(|used| used.checked_add(add))
+            .ok_or(StoreError::Oom)?;
+        let victims = if let Some(budget) = st.budget {
+            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
+                .ok_or(StoreError::Oom)?
+        } else {
+            Vec::new()
+        };
+        for victim in &victims {
+            self.remove(victim);
+        }
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.hset(st, &key, &fields);
+        if exists {
+            if let Value::Hash(current) = &mut self.map.get_mut(&key).expect("live hash").val {
+                current.extend(changes);
+            }
+            self.used = target_used;
+            self.map.get_mut(&key).expect("live hash").last_access = now;
+            self.bump_watch(&key);
+        } else {
+            self.insert(key, Value::Hash(changes), None, now);
+        }
+        Ok((added_fields as i64, true))
+    }
+
+    fn hdel(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        wanted: &[Bytes],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<i64, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::Hash(fields) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let mut seen = HashSet::with_capacity(wanted.len());
+        let removed: Vec<Bytes> = wanted
+            .iter()
+            .filter(|field| fields.contains_key(*field) && seen.insert((*field).clone()))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        let empty = removed.len() == fields.len();
+        sink.hdel(st, key, &removed);
+        if empty {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("live hash");
+            let Value::Hash(fields) = &mut entry.val else {
+                unreachable!("hash type changed while shard was locked");
+            };
+            for field in &removed {
+                if let Some(val) = fields.remove(field) {
+                    self.used -= field.len() + val.len() + FIELD_OVERHEAD;
+                }
+            }
+            entry.last_access = now;
+            self.bump_watch(key);
+        }
+        Ok(removed.len() as i64)
+    }
+
+    fn with_zset<T>(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+        f: impl FnOnce(&ZSet) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::ZSet(zset) => Ok(Some(f(zset))),
+            _ => Err(StoreError::WrongType),
+        }
+    }
+
+    fn zadd(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        pairs: &[(f64, Bytes)],
+        options: ZAddOptions,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<ZAddResult, StoreError> {
+        let exists = match self.live(&key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                if !matches!(&entry.val, Value::ZSet(_)) {
+                    return Err(StoreError::WrongType);
+                }
+                true
+            }
+            None => false,
+        };
+        let mut simulated = HashMap::<Bytes, Option<f64>>::with_capacity(pairs.len());
+        let mut applied = Vec::with_capacity(pairs.len());
+        let mut result = ZAddResult::default();
+        for (input_score, member) in pairs {
+            let old_score = simulated.get(member).copied().unwrap_or_else(|| {
+                self.map.get(&key).and_then(|entry| match &entry.val {
+                    Value::ZSet(zset) => zset.score(member),
+                    _ => None,
+                })
+            });
+            let score = if options.incr {
+                old_score.unwrap_or(0.0) + input_score
+            } else {
+                *input_score
+            };
+            if score.is_nan() {
+                return Err(StoreError::ZsetNan);
+            }
+            let score = crate::zset::normalize_score(score);
+            let allowed = match old_score {
+                None => !options.xx,
+                Some(_old) if options.nx => false,
+                Some(old) if options.gt => score > old,
+                Some(old) if options.lt => score < old,
+                Some(_) => true,
+            };
+            if !allowed {
+                if options.incr {
+                    result.incremented = None;
+                }
+                continue;
+            }
+            if old_score.is_none() {
+                result.added += 1;
+            }
+            if old_score.map_or(true, |old| old.to_bits() != score.to_bits()) {
+                result.changed += 1;
+                applied.push((score, member.clone()));
+            }
+            simulated.insert(member.clone(), Some(score));
+            if options.incr {
+                result.incremented = Some(score);
+            }
+        }
+        if applied.is_empty() {
+            return Ok(result);
+        }
+
+        let mut extra = 0usize;
+        let mut new_members = HashSet::new();
+        for (_, member) in &applied {
+            if self
+                .map
+                .get(&key)
+                .and_then(|entry| match &entry.val {
+                    Value::ZSet(zset) => zset.score(member),
+                    _ => None,
+                })
+                .is_none()
+                && new_members.insert(member.clone())
+            {
+                extra = extra
+                    .checked_add(member.len() + ZSET_OVERHEAD)
+                    .ok_or(StoreError::Oom)?;
+            }
+        }
+        if !exists {
+            extra = extra
+                .checked_add(
+                    key.len()
+                        + ENTRY_OVERHEAD
+                        + usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD,
+                )
+                .ok_or(StoreError::Oom)?;
+        }
+        let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
+        let victims = if let Some(budget) = st.budget {
+            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
+                .ok_or(StoreError::Oom)?
+        } else {
+            Vec::new()
+        };
+        for victim in &victims {
+            self.remove(victim);
+        }
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.zadd(st, &key, &applied);
+        if exists {
+            let entry = self.map.get_mut(&key).expect("live sorted set");
+            let Value::ZSet(zset) = &mut entry.val else {
+                unreachable!("sorted-set type changed while shard was locked");
+            };
+            for (score, member) in applied {
+                zset.insert(score, member);
+            }
+            entry.last_access = now;
+            self.used = target_used;
+            self.bump_watch(&key);
+        } else {
+            let mut zset = ZSet::new();
+            for (score, member) in applied {
+                zset.insert(score, member);
+            }
+            self.insert(key, Value::ZSet(zset), None, now);
+        }
+        Ok(result)
+    }
+
+    fn zrem(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        wanted: &[Bytes],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<i64, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::ZSet(zset) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let mut seen = HashSet::with_capacity(wanted.len());
+        let removed: Vec<_> = wanted
+            .iter()
+            .filter(|member| zset.score(member).is_some() && seen.insert((*member).clone()))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        sink.zrem(st, key, &removed);
+        let empty = removed.len() == zset.len();
+        let removed_size: usize = removed
+            .iter()
+            .map(|member| member.len() + ZSET_OVERHEAD)
+            .sum();
+        if empty {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("sorted set exists");
+            let Value::ZSet(zset) = &mut entry.val else {
+                unreachable!("sorted-set type changed while shard was locked");
+            };
+            for member in &removed {
+                zset.remove_member(member);
+            }
+            entry.last_access = now;
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+        Ok(removed.len() as i64)
+    }
+
+    fn zpop(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        count: usize,
+        min: bool,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let values = self.with_zset(st, key, now, sink, |zset| {
+            let count = count.min(zset.len());
+            (0..count)
+                .filter_map(|offset| {
+                    let rank = if min {
+                        offset as u32
+                    } else {
+                        (zset.len() - 1 - offset) as u32
+                    };
+                    zset.by_rank(rank)
+                })
+                .collect::<Vec<_>>()
+        })?;
+        let values = values.unwrap_or_default();
+        if !values.is_empty() {
+            let members: Vec<_> = values.iter().map(|(member, _)| member.clone()).collect();
+            self.zrem(st, key, &members, now, sink)?;
+        }
+        Ok(values)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn list_push(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        values: Vec<Bytes>,
+        side: ListSide,
+        only_existing: bool,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<usize>, StoreError> {
+        let extra = values.iter().try_fold(0usize, |size, value| {
+            size.checked_add(value.len())?
+                .checked_add(LIST_ELEMENT_OVERHEAD)
+        });
+        let extra = extra.ok_or(StoreError::Oom)?;
+        let exists = match self.live(&key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                if !matches!(&entry.val, Value::List(_)) {
+                    return Err(StoreError::WrongType);
+                }
+                true
+            }
+            None if only_existing => return Ok(None),
+            None => false,
+        };
+        if values.is_empty() {
+            return Ok(Some(self.map.get(&key).map_or(
+                0,
+                |entry| match &entry.val {
+                    Value::List(elements) => elements.len(),
+                    _ => 0,
+                },
+            )));
+        }
+        let add = if exists {
+            extra
+        } else {
+            key.len()
+                .checked_add(ENTRY_OVERHEAD)
+                .and_then(|size| {
+                    size.checked_add(usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD)
+                })
+                .and_then(|size| size.checked_add(extra))
+                .ok_or(StoreError::Oom)?
+        };
+        let target_used = self.used.checked_add(add).ok_or(StoreError::Oom)?;
+        let victims = if let Some(budget) = st.budget {
+            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
+                .ok_or(StoreError::Oom)?
+        } else {
+            Vec::new()
+        };
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.list_push(st, &key, &values, side);
+        let len = if exists {
+            let entry = self.map.get_mut(&key).expect("live list");
+            let Value::List(elements) = &mut entry.val else {
+                unreachable!("list type changed while shard was locked");
+            };
+            for value in values {
+                match side {
+                    ListSide::Left => elements.push_front(value),
+                    ListSide::Right => elements.push_back(value),
+                }
+            }
+            entry.last_access = now;
+            self.used += extra;
+            elements.len()
+        } else {
+            let mut elements = VecDeque::with_capacity(values.len());
+            for value in values {
+                match side {
+                    ListSide::Left => elements.push_front(value),
+                    ListSide::Right => elements.push_back(value),
+                }
+            }
+            let len = elements.len();
+            self.insert(key.clone(), Value::List(elements), None, now);
+            len
+        };
+        if exists {
+            self.bump_watch(&key);
+        }
+        Ok(Some(len))
+    }
+
+    fn list_pop(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        count: usize,
+        side: ListSide,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<Vec<Bytes>>, StoreError> {
+        let (len, values, removed_size) = {
+            let Some(entry) = self.live(key, now, st, sink) else {
+                return Ok(None);
+            };
+            entry.last_access = now;
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            let actual = count.min(elements.len());
+            let values = match side {
+                ListSide::Left => elements.iter().take(actual).cloned().collect::<Vec<_>>(),
+                ListSide::Right => elements
+                    .iter()
+                    .rev()
+                    .take(actual)
+                    .cloned()
+                    .collect::<Vec<_>>(),
+            };
+            let removed_size: usize = values
+                .iter()
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum();
+            (elements.len(), values, removed_size)
+        };
+        if values.is_empty() {
+            return Ok(Some(values));
+        }
+        sink.list_pop(st, key, count, side);
+        if values.len() == len {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("live list");
+            let Value::List(elements) = &mut entry.val else {
+                unreachable!("list type changed while shard was locked");
+            };
+            for _ in 0..values.len() {
+                match side {
+                    ListSide::Left => {
+                        elements.pop_front();
+                    }
+                    ListSide::Right => {
+                        elements.pop_back();
+                    }
+                }
+            }
+            entry.last_access = now;
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+        Ok(Some(values))
+    }
+
+    fn list_len(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<usize, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::List(elements) => Ok(elements.len()),
+            _ => Err(StoreError::WrongType),
+        }
+    }
+
+    fn list_range(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Vec<Bytes>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(Vec::new());
+        };
+        entry.last_access = now;
+        let Value::List(elements) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some((first, last)) = list_range_bounds(start, stop, elements.len()) else {
+            return Ok(Vec::new());
+        };
+        Ok(elements
+            .iter()
+            .skip(first)
+            .take(last - first + 1)
+            .cloned()
+            .collect())
+    }
+
+    fn list_index(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        index: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        let Value::List(elements) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        Ok(normalize_list_index(index, elements.len()).and_then(|i| elements.get(i).cloned()))
+    }
+
+    fn list_set(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        index: i64,
+        value: Bytes,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
+        let position = {
+            let Some(entry) = self.live(key, now, st, sink) else {
+                return Err(StoreError::NoSuchKey);
+            };
+            entry.last_access = now;
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            normalize_list_index(index, elements.len()).ok_or(StoreError::IndexOutOfRange)?
+        };
+        let old_size = match &self.map.get(key).expect("live list").val {
+            Value::List(elements) => elements[position].len(),
+            _ => unreachable!("list type changed while shard was locked"),
+        };
+        let new_size = value.len();
+        let target_used = self
+            .used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+            .ok_or(StoreError::Oom)?;
+        let victims = if new_size > old_size {
+            if let Some(budget) = st.budget {
+                self.eviction_plan(
+                    target_used,
+                    &[Bytes::copy_from_slice(key)],
+                    budget,
+                    st.eviction,
+                )
+                .ok_or(StoreError::Oom)?
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.list_set(st, key, index, &value);
+        let entry = self.map.get_mut(key).expect("live list");
+        let Value::List(elements) = &mut entry.val else {
+            unreachable!("list type changed while shard was locked");
+        };
+        elements[position] = value;
+        entry.last_access = now;
+        self.used = self
+            .used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+            .expect("validated list size");
+        self.bump_watch(key);
+        Ok(())
+    }
+
+    fn list_trim(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
+        let keep = {
+            let Some(entry) = self.live(key, now, st, sink) else {
+                return Ok(());
+            };
+            entry.last_access = now;
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            match list_range_bounds(start, stop, elements.len()) {
+                None => (0, 0, true),
+                Some((first, last)) if first == 0 && last + 1 == elements.len() => return Ok(()),
+                Some((first, last)) => (first, last + 1, false),
+            }
+        };
+        sink.list_trim(st, key, start, stop);
+        let (first, end, empty) = keep;
+        if empty {
+            self.remove(key);
+            return Ok(());
+        }
+        let entry = self.map.get_mut(key).expect("live list");
+        let Value::List(elements) = &mut entry.val else {
+            unreachable!("list type changed while shard was locked");
+        };
+        let kept = elements
+            .iter()
+            .skip(first)
+            .take(end - first)
+            .cloned()
+            .collect::<VecDeque<_>>();
+        let removed_size = elements
+            .iter()
+            .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+            .sum::<usize>()
+            - kept
+                .iter()
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum::<usize>();
+        if kept.is_empty() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("live list");
+            entry.val = Value::List(kept);
+            entry.last_access = now;
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+        Ok(())
+    }
+
+    fn list_rem(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        count: i64,
+        value: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<usize, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::List(elements) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let limit = if count == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX)
+        };
+        let mut removed = 0usize;
+        let mut removed_size = 0usize;
+        let mut kept = VecDeque::with_capacity(elements.len());
+        if count < 0 {
+            let mut reverse = VecDeque::with_capacity(elements.len());
+            for element in elements.iter().rev() {
+                if element.as_ref() == value && removed < limit {
+                    removed += 1;
+                    removed_size += element.len() + LIST_ELEMENT_OVERHEAD;
+                } else {
+                    reverse.push_back(element.clone());
+                }
+            }
+            kept.extend(reverse.into_iter().rev());
+        } else {
+            for element in elements {
+                if element.as_ref() == value && removed < limit {
+                    removed += 1;
+                    removed_size += element.len() + LIST_ELEMENT_OVERHEAD;
+                } else {
+                    kept.push_back(element.clone());
+                }
+            }
+        }
+        if removed == 0 {
+            return Ok(0);
+        }
+        sink.list_rem(st, key, count, value);
+        if kept.is_empty() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("live list");
+            entry.val = Value::List(kept);
+            entry.last_access = now;
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+        Ok(removed)
+    }
+
+    fn hincrby(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        field: Bytes,
+        delta: i64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<i64, StoreError> {
+        let current = self.hget(st, &key, &field, now, sink)?;
+        let current = match current {
+            Some(value) => std::str::from_utf8(&value)
+                .ok()
+                .and_then(|value| value.parse::<i64>().ok())
+                .ok_or(StoreError::HashNotInteger)?,
+            None => 0,
+        };
+        let next = current.checked_add(delta).ok_or(StoreError::Overflow)?;
+        let value = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
+        self.hset(st, key, vec![(field, value)], false, now, sink)?;
+        Ok(next)
+    }
+
+    fn hincrbyfloat(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        field: Bytes,
+        delta: f64,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Bytes, StoreError> {
+        let current = self.hget(st, &key, &field, now, sink)?;
+        let current = match current {
+            Some(value) => std::str::from_utf8(&value)
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite())
+                .ok_or(StoreError::HashNotFloat)?,
+            None => 0.0,
+        };
+        let next = current + delta;
+        if !next.is_finite() {
+            return Err(StoreError::HashFloatNonFinite);
+        }
+        let value = Bytes::copy_from_slice(next.to_string().as_bytes());
+        self.hset(st, key, vec![(field, value.clone())], false, now, sink)?;
+        Ok(value)
+    }
+
+    fn apply_hset(&mut self, key: Bytes, fields: &[(Bytes, Bytes)], now: Instant) {
+        match self.map.get_mut(&key) {
+            Some(entry) => {
+                let Value::Hash(current) = &mut entry.val else {
+                    panic!("HSET journal record applied to a string key");
+                };
+                for (field, val) in fields {
+                    if let Some(old) = current.insert(field.clone(), val.clone()) {
+                        self.used -= old.len();
+                        self.used += val.len();
+                    } else {
+                        self.used += field.len() + val.len() + FIELD_OVERHEAD;
+                    }
+                }
+                entry.last_access = now;
+                self.bump_watch(&key);
+            }
+            None => {
+                let mut map = HashMap::with_capacity(fields.len());
+                map.extend(fields.iter().cloned());
+                self.insert(key, Value::Hash(map), None, now);
+            }
+        }
+    }
+
+    fn apply_hdel(&mut self, key: &[u8], fields: &[Bytes]) {
+        let Some(entry) = self.map.get(key) else {
+            self.bump_watch(key);
+            return;
+        };
+        let Value::Hash(current) = &entry.val else {
+            panic!("HDEL journal record applied to a string key");
+        };
+        let mut seen = HashSet::with_capacity(fields.len());
+        let removed: Vec<_> = fields
+            .iter()
+            .filter(|field| current.contains_key(*field) && seen.insert((*field).clone()))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        let empty = removed.len() == current.len();
+        if empty {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("hash exists");
+            let Value::Hash(current) = &mut entry.val else {
+                unreachable!("hash type changed while shard was locked");
+            };
+            for field in &removed {
+                if let Some(val) = current.remove(field) {
+                    self.used -= field.len() + val.len() + FIELD_OVERHEAD;
+                }
+            }
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_zadd(&mut self, key: Bytes, entries: &[(Bytes, Bytes)], now: Instant) {
+        match self.map.get_mut(&key) {
+            Some(entry) => {
+                let Value::ZSet(zset) = &mut entry.val else {
+                    panic!("ZADD journal record applied to a non-sorted-set key");
+                };
+                let mut added = 0usize;
+                let mut changed = false;
+                for (score, member) in entries {
+                    let score = crate::zset::parse_score(score)
+                        .expect("valid score in ZADD journal record");
+                    let old = zset.insert(score, member.clone());
+                    if old.is_none() {
+                        added += member.len() + ZSET_OVERHEAD;
+                        changed = true;
+                    } else if old.is_some_and(|old| old.to_bits() != score.to_bits()) {
+                        changed = true;
+                    }
+                }
+                entry.last_access = now;
+                self.used += added;
+                if changed {
+                    self.bump_watch(&key);
+                }
+            }
+            None => {
+                let mut zset = ZSet::new();
+                for (score, member) in entries {
+                    zset.insert(
+                        crate::zset::parse_score(score)
+                            .expect("valid score in ZADD journal record"),
+                        member.clone(),
+                    );
+                }
+                self.insert(key, Value::ZSet(zset), None, now);
+            }
+        }
+    }
+
+    fn apply_zrem(&mut self, key: &[u8], members: &[Bytes]) {
+        let Some(entry) = self.map.get(key) else {
+            self.bump_watch(key);
+            return;
+        };
+        let Value::ZSet(zset) = &entry.val else {
+            panic!("ZREM journal record applied to a non-sorted-set key");
+        };
+        let mut seen = HashSet::with_capacity(members.len());
+        let removed: Vec<_> = members
+            .iter()
+            .filter(|member| zset.score(member).is_some() && seen.insert((*member).clone()))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        if removed.len() == zset.len() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("sorted set exists");
+            let Value::ZSet(zset) = &mut entry.val else {
+                unreachable!("sorted-set type changed while shard was locked");
+            };
+            for member in &removed {
+                zset.remove_member(member);
+            }
+            self.used -= removed
+                .iter()
+                .map(|member| member.len() + ZSET_OVERHEAD)
+                .sum::<usize>();
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_list_push(&mut self, key: Bytes, values: &[Bytes], left: bool, now: Instant) {
+        match self.map.get_mut(&key) {
+            Some(entry) => {
+                let Value::List(elements) = &mut entry.val else {
+                    panic!("LPUSH/RPUSH journal record applied to a non-list key");
+                };
+                for value in values {
+                    if left {
+                        elements.push_front(value.clone());
+                    } else {
+                        elements.push_back(value.clone());
+                    }
+                    self.used += value.len() + LIST_ELEMENT_OVERHEAD;
+                }
+                entry.last_access = now;
+                self.bump_watch(&key);
+            }
+            None => {
+                let mut elements = VecDeque::with_capacity(values.len());
+                for value in values {
+                    if left {
+                        elements.push_front(value.clone());
+                    } else {
+                        elements.push_back(value.clone());
+                    }
+                }
+                self.insert(key, Value::List(elements), None, now);
+            }
+        }
+    }
+
+    fn apply_list_pop(&mut self, key: &[u8], count: usize, left: bool) {
+        let Some(entry) = self.map.get(key) else {
+            self.bump_watch(key);
+            return;
+        };
+        let Value::List(elements) = &entry.val else {
+            panic!("LPOP/RPOP journal record applied to a non-list key");
+        };
+        let count = count.min(elements.len());
+        if count == 0 {
+            return;
+        }
+        let removed_size = match left {
+            true => elements
+                .iter()
+                .take(count)
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum::<usize>(),
+            false => elements
+                .iter()
+                .rev()
+                .take(count)
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum::<usize>(),
+        };
+        if count == elements.len() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("list exists");
+            let Value::List(elements) = &mut entry.val else {
+                unreachable!("list type changed while shard was locked");
+            };
+            for _ in 0..count {
+                if left {
+                    elements.pop_front();
+                } else {
+                    elements.pop_back();
+                }
+            }
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_list_set(&mut self, key: &[u8], index: i64, value: &Bytes) {
+        let Some(entry) = self.map.get_mut(key) else {
+            panic!("LSET journal record applied to a missing key");
+        };
+        let Value::List(elements) = &mut entry.val else {
+            panic!("LSET journal record applied to a non-list key");
+        };
+        let index = normalize_list_index(index, elements.len())
+            .expect("valid LSET index in journal record");
+        let old_size = elements[index].len();
+        elements[index] = value.clone();
+        self.used = self.used - old_size + value.len();
+        self.bump_watch(key);
+    }
+
+    fn apply_list_trim(&mut self, key: &[u8], start: i64, stop: i64) {
+        let Some(entry) = self.map.get(key) else {
+            return;
+        };
+        let Value::List(elements) = &entry.val else {
+            panic!("LTRIM journal record applied to a non-list key");
+        };
+        let Some((first, last)) = list_range_bounds(start, stop, elements.len()) else {
+            self.remove(key);
+            return;
+        };
+        if first == 0 && last + 1 == elements.len() {
+            return;
+        }
+        let kept = elements
+            .iter()
+            .skip(first)
+            .take(last - first + 1)
+            .cloned()
+            .collect::<VecDeque<_>>();
+        let old_size = elements
+            .iter()
+            .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+            .sum::<usize>();
+        if kept.is_empty() {
+            self.remove(key);
+        } else {
+            let new_size = kept
+                .iter()
+                .map(|value| value.len() + LIST_ELEMENT_OVERHEAD)
+                .sum::<usize>();
+            let entry = self.map.get_mut(key).expect("list exists");
+            entry.val = Value::List(kept);
+            self.used -= old_size - new_size;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_list_rem(&mut self, key: &[u8], count: i64, value: &[u8]) {
+        let Some(entry) = self.map.get(key) else {
+            return;
+        };
+        let Value::List(elements) = &entry.val else {
+            panic!("LREM journal record applied to a non-list key");
+        };
+        let limit = if count == 0 {
+            usize::MAX
+        } else {
+            usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX)
+        };
+        let mut removed = 0usize;
+        let mut kept = VecDeque::with_capacity(elements.len());
+        if count < 0 {
+            let mut reverse = VecDeque::with_capacity(elements.len());
+            for element in elements.iter().rev() {
+                if element.as_ref() == value && removed < limit {
+                    removed += 1;
+                } else {
+                    reverse.push_back(element.clone());
+                }
+            }
+            kept.extend(reverse.into_iter().rev());
+        } else {
+            for element in elements {
+                if element.as_ref() == value && removed < limit {
+                    removed += 1;
+                } else {
+                    kept.push_back(element.clone());
+                }
+            }
+        }
+        if removed == 0 {
+            return;
+        }
+        let removed_size = elements
+            .iter()
+            .filter(|element| element.as_ref() == value)
+            .take(removed)
+            .map(|element| element.len() + LIST_ELEMENT_OVERHEAD)
+            .sum::<usize>();
+        if kept.is_empty() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("list exists");
+            entry.val = Value::List(kept);
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xadd(&mut self, key: Bytes, id: StreamId, fields: &[(Bytes, Bytes)], now: Instant) {
+        match self.map.get_mut(&key) {
+            Some(entry) => {
+                let Value::Stream(stream) = &mut entry.val else {
+                    panic!("XADD journal record applied to a non-stream key");
+                };
+                if id <= stream.last_id {
+                    return;
+                }
+                stream
+                    .add(id, fields.to_vec().into_boxed_slice())
+                    .expect("monotonic XADD journal record");
+                entry.last_access = now;
+                self.used += 16
+                    + Stream::ENTRY_OVERHEAD
+                    + fields
+                        .iter()
+                        .map(|(field, value)| field.len() + value.len())
+                        .sum::<usize>();
+                self.bump_watch(&key);
+            }
+            None => {
+                let mut stream = Stream::default();
+                stream
+                    .add(id, fields.to_vec().into_boxed_slice())
+                    .expect("monotonic XADD journal record");
+                self.insert(key, Value::Stream(Box::new(stream)), None, now);
+            }
+        }
+    }
+
+    fn apply_xdel(&mut self, key: &[u8], ids: &[StreamId]) {
+        let Some(entry) = self.map.get(key) else {
+            self.bump_watch(key);
+            return;
+        };
+        let Value::Stream(stream) = &entry.val else {
+            panic!("XDEL journal record applied to a non-stream key");
+        };
+        let mut removed_size = 0usize;
+        let mut removed_ids = Vec::new();
+        for id in ids {
+            if let Some(fields) = stream.entries.get(id) {
+                removed_ids.push(*id);
+                removed_size += 16
+                    + Stream::ENTRY_OVERHEAD
+                    + fields
+                        .iter()
+                        .map(|(field, value)| field.len() + value.len())
+                        .sum::<usize>();
+                removed_size += stream
+                    .groups
+                    .values()
+                    .filter(|group| group.pel.contains_key(id))
+                    .count()
+                    * Stream::PEL_OVERHEAD;
+            }
+        }
+        if removed_ids.is_empty() {
+            return;
+        }
+        let entry = self.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        stream.delete(&removed_ids);
+        self.used -= removed_size;
+        self.bump_watch(key);
+    }
+
+    fn apply_xgroup_create(
+        &mut self,
+        key: Bytes,
+        group: Bytes,
+        id: StreamId,
+        entries_read: Option<u64>,
+        mkstream: bool,
+        now: Instant,
+    ) {
+        if !self.map.contains_key(&key) && mkstream {
+            self.insert(key.clone(), Value::Stream(Box::default()), None, now);
+        }
+        let Some(entry) = self.map.get_mut(&key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP CREATE journal record applied to a non-stream key");
+        };
+        let group_size = group.len();
+        if let std::collections::btree_map::Entry::Vacant(entry) = stream.groups.entry(group) {
+            self.used += group_size + Stream::GROUP_OVERHEAD;
+            entry.insert(Group {
+                last_delivered: id,
+                entries_read,
+                ..Group::default()
+            });
+            self.bump_watch(&key);
+        }
+    }
+
+    fn apply_xgroup_setid(
+        &mut self,
+        key: &[u8],
+        group: &[u8],
+        id: StreamId,
+        entries_read: Option<u64>,
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP SETID journal record applied to a non-stream key");
+        };
+        if let Some(group) = stream.groups.get_mut(group) {
+            group.last_delivered = id;
+            group.entries_read = entries_read;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xgroup_destroy(&mut self, key: &[u8], group: &[u8]) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP DESTROY journal record applied to a non-stream key");
+        };
+        if let Some(group_state) = stream.groups.remove(group) {
+            self.used -= group.len()
+                + Stream::GROUP_OVERHEAD
+                + group_state.pel.len().saturating_mul(Stream::PEL_OVERHEAD)
+                + group_state
+                    .consumers
+                    .keys()
+                    .map(|name| name.len() + Stream::CONSUMER_OVERHEAD)
+                    .sum::<usize>();
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xconsumer_create(&mut self, key: &[u8], group: &[u8], consumer: Bytes, now_ms: u64) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP CREATECONSUMER journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group) else {
+            return;
+        };
+        let consumer_size = consumer.len();
+        if let std::collections::btree_map::Entry::Vacant(entry) = group.consumers.entry(consumer) {
+            self.used += consumer_size + Stream::CONSUMER_OVERHEAD;
+            entry.insert(Consumer {
+                seen_ms: now_ms,
+                active_ms: now_ms,
+                ..Consumer::default()
+            });
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xconsumer_del(&mut self, key: &[u8], group: &[u8], consumer: &[u8]) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP DELCONSUMER journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group) else {
+            return;
+        };
+        if let Some(consumer) = group.consumers.remove(consumer) {
+            let removed = consumer
+                .pel
+                .iter()
+                .filter(|id| group.pel.remove(id).is_some())
+                .count();
+            self.used -= removed * Stream::PEL_OVERHEAD + Stream::CONSUMER_OVERHEAD;
+            self.bump_watch(key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_xdeliver(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        now_ms: u64,
+        last_delivered: StreamId,
+        entries_read: Option<u64>,
+        ids: &[StreamId],
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XDELIVER journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group_name) else {
+            return;
+        };
+        if !group.consumers.contains_key(&consumer_name) {
+            self.used += consumer_name.len() + Stream::CONSUMER_OVERHEAD;
+            group
+                .consumers
+                .insert(consumer_name.clone(), Consumer::default());
+        }
+        let mut added = 0usize;
+        for id in ids {
+            if !stream.entries.contains_key(id) {
+                continue;
+            }
+            if !group.pel.contains_key(id) {
+                added += Stream::PEL_OVERHEAD;
+            }
+            group.pel.insert(
+                *id,
+                Pending {
+                    consumer: consumer_name.clone(),
+                    delivery_ms: now_ms,
+                    count: 1,
+                },
+            );
+            for old_owner in group.consumers.values_mut() {
+                old_owner.pel.remove(id);
+            }
+            group
+                .consumers
+                .get_mut(&consumer_name)
+                .expect("consumer exists")
+                .pel
+                .insert(*id);
+        }
+        let consumer = group
+            .consumers
+            .get_mut(&consumer_name)
+            .expect("consumer exists");
+        consumer.seen_ms = now_ms;
+        consumer.active_ms = now_ms;
+        group.last_delivered = last_delivered;
+        group.entries_read = entries_read;
+        self.used += added;
+        self.bump_watch(key);
+    }
+
+    fn apply_xack(&mut self, key: &[u8], group_name: &[u8], ids: &[StreamId]) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XACK journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group_name) else {
+            return;
+        };
+        let mut removed = 0usize;
+        for id in ids {
+            if let Some(pending) = group.pel.remove(id) {
+                if let Some(consumer) = group.consumers.get_mut(&pending.consumer) {
+                    consumer.pel.remove(id);
+                }
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.used -= removed * Stream::PEL_OVERHEAD;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xclaimset(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        delivery_ms: u64,
+        ids: &[(StreamId, u64)],
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XCLAIMSET journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group_name) else {
+            return;
+        };
+        if !group.consumers.contains_key(&consumer_name) {
+            self.used += consumer_name.len() + Stream::CONSUMER_OVERHEAD;
+            group
+                .consumers
+                .insert(consumer_name.clone(), Consumer::default());
+        }
+        for (id, count) in ids {
+            if let Some(pending) = group.pel.get_mut(id) {
+                if let Some(old_consumer) = group.consumers.get_mut(&pending.consumer) {
+                    old_consumer.pel.remove(id);
+                }
+                pending.consumer = consumer_name.clone();
+                pending.delivery_ms = delivery_ms;
+                pending.count = *count;
+            } else if stream.entries.contains_key(id) {
+                self.used += Stream::PEL_OVERHEAD;
+                group.pel.insert(
+                    *id,
+                    Pending {
+                        consumer: consumer_name.clone(),
+                        delivery_ms,
+                        count: *count,
+                    },
+                );
+            } else {
+                continue;
+            }
+            group
+                .consumers
+                .get_mut(&consumer_name)
+                .expect("consumer exists")
+                .pel
+                .insert(*id);
+        }
+        if let Some(consumer) = group.consumers.get_mut(&consumer_name) {
+            consumer.seen_ms = delivery_ms;
+            consumer.active_ms = delivery_ms;
+        }
+        self.bump_watch(key);
+    }
+
+    fn apply_xstream_meta(
+        &mut self,
+        key: &[u8],
+        last_id: StreamId,
+        entries_added: u64,
+        max_deleted_id: StreamId,
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XSTREAMMETA journal record applied to a non-stream key");
+        };
+        stream.last_id = last_id;
+        stream.entries_added = entries_added;
+        stream.max_deleted_id = max_deleted_id;
+        self.bump_watch(key);
+    }
+
+    fn apply_xconsumer_state(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: &[u8],
+        seen_ms: u64,
+        active_ms: u64,
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XCONSUMERSTATE journal record applied to a non-stream key");
+        };
+        let Some(consumer) = stream
+            .groups
+            .get_mut(group_name)
+            .and_then(|group| group.consumers.get_mut(consumer_name))
+        else {
+            return;
+        };
+        consumer.seen_ms = seen_ms;
+        consumer.active_ms = active_ms;
+        self.bump_watch(key);
+    }
+
+    fn del_key(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> bool {
+        if self.live(key, now, st, sink).is_some() {
+            self.remove(key);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn exists(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> bool {
+        self.live(key, now, st, sink).is_some()
+    }
+
+    fn mget(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Str(val) => Ok(Some(val.clone())),
+            Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
+        }
+    }
+
+    fn expire_at(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        at: Instant,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> bool {
+        if self.live(key, now, st, sink).is_none() {
+            return false;
+        }
+        if at <= now {
+            self.remove(key);
+            st.expired.fetch_add(1, Relaxed);
+            sink.del(st, &[key]);
+            return true;
+        }
+        sink.expire_at(st, key, at);
+        self.map.get_mut(key).expect("live").exp = Some(at);
+        self.push_deadline(at, Bytes::copy_from_slice(key));
+        self.bump_watch(key);
+        true
+    }
+
+    fn persist(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> bool {
+        match self.live(key, now, st, sink) {
+            Some(entry) if entry.exp.is_some() => {
+                entry.exp = None;
+                sink.persist(st, key);
+                self.bump_watch(key);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn ttl(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> Ttl {
+        match self.live(key, now, st, sink) {
+            None => Ttl::Missing,
+            Some(Entry { exp: None, .. }) => Ttl::Persistent,
+            Some(Entry { exp: Some(at), .. }) => Ttl::Expires(*at - now),
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.map.len()
     }
 
     fn push_deadline(&mut self, at: Instant, key: Bytes) {
@@ -132,22 +2891,51 @@ impl Shard {
 impl Store {
     /// Creates a store with `shards` rounded up to a power of two.
     pub fn new(shards: usize) -> Store {
-        let n = shards.max(1).next_power_of_two();
-        Store {
-            shards: (0..n).map(|_| Padded::default()).collect(),
-            mask: n - 1,
-            hasher: RandomState::new(),
-            expired: AtomicU64::new(0),
-            journal: None,
-            replica: AtomicBool::new(false),
-        }
+        Store::with_limits(shards, 0, Eviction::NoEviction)
     }
 
-    /// A store that appends every change to `journal`.
+    pub fn with_limits(shards: usize, maxmemory: usize, eviction: Eviction) -> Store {
+        Self::with_components(shards, maxmemory, eviction, None)
+    }
+
     pub fn with_journal(shards: usize, journal: Arc<Journal>) -> Store {
+        Self::with_components(shards, 0, Eviction::NoEviction, Some(journal))
+    }
+
+    pub fn with_journal_and_limits(
+        shards: usize,
+        journal: Arc<Journal>,
+        maxmemory: usize,
+        eviction: Eviction,
+    ) -> Store {
+        Self::with_components(shards, maxmemory, eviction, Some(journal))
+    }
+
+    fn with_components(
+        shards: usize,
+        maxmemory: usize,
+        eviction: Eviction,
+        journal: Option<Arc<Journal>>,
+    ) -> Store {
+        let n = shards.max(1).next_power_of_two();
+        let hasher = RandomState::new();
+        let budget = (maxmemory > 0).then_some(maxmemory / n);
         Store {
-            journal: Some(journal),
-            ..Store::new(shards)
+            shards: (0..n)
+                .map(|i| Padded(Mutex::new(Shard::new(hasher.hash_one(i)))))
+                .collect(),
+            mask: n - 1,
+            expired: AtomicU64::new(0),
+            evicted: AtomicU64::new(0),
+            maxmemory,
+            budget,
+            eviction,
+            journal,
+            replica: AtomicBool::new(false),
+            blocked_clients: AtomicU64::new(0),
+            blocked_served_total: AtomicU64::new(0),
+            blocked_timeouts_total: AtomicU64::new(0),
+            cluster_index_enabled: false,
         }
     }
 
@@ -165,13 +2953,299 @@ impl Store {
         self.shards.len()
     }
 
+    pub fn enable_cluster_index(&mut self) {
+        if self.cluster_index_enabled {
+            return;
+        }
+        for shard in &mut self.shards {
+            let shard = shard.0.get_mut();
+            shard.slot_keys = Some(HashMap::new());
+            for key in shard.map.keys() {
+                let slot = key_slot(key);
+                shard
+                    .slot_keys
+                    .as_mut()
+                    .expect("cluster index enabled")
+                    .entry(slot)
+                    .or_default()
+                    .insert(key.clone());
+            }
+            shard.used += shard.map.len() * SLOT_INDEX_OVERHEAD;
+        }
+        self.cluster_index_enabled = true;
+    }
+
+    pub fn slot_index_enabled(&self) -> bool {
+        self.cluster_index_enabled
+    }
+
+    pub fn count_keys_in_slot(&self, slot: u16) -> Option<u32> {
+        if !self.cluster_index_enabled {
+            return None;
+        }
+        let guards: Vec<_> = self.shards.iter().map(|shard| shard.0.lock()).collect();
+        Some(
+            guards
+                .iter()
+                .map(|shard| {
+                    shard
+                        .slot_keys
+                        .as_ref()
+                        .and_then(|keys| keys.get(&slot))
+                        .map_or(0, HashSet::len)
+                })
+                .sum::<usize>()
+                .min(u32::MAX as usize) as u32,
+        )
+    }
+
+    pub fn keys_in_slot(&self, slot: u16, limit: usize) -> Option<Vec<Bytes>> {
+        if !self.cluster_index_enabled {
+            return None;
+        }
+        let mut keys = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.0.lock();
+            if let Some(slot_keys) = &guard.slot_keys {
+                if let Some(set) = slot_keys.get(&slot) {
+                    keys.extend(set.iter().take(limit.saturating_sub(keys.len())).cloned());
+                }
+            }
+            if keys.len() >= limit {
+                break;
+            }
+        }
+        Some(keys)
+    }
+
+    pub fn maxmemory(&self) -> usize {
+        self.maxmemory
+    }
+
+    pub fn eviction_policy(&self) -> Eviction {
+        self.eviction
+    }
+
+    pub fn evicted_total(&self) -> u64 {
+        self.evicted.load(Relaxed)
+    }
+
+    pub fn used_memory(&self) -> usize {
+        self.shards.iter().map(|s| s.0.lock().used).sum()
+    }
+
     pub fn shard_of(&self, key: &[u8]) -> usize {
-        // High bits: HashMap uses the low bits of its own (different) hash.
-        (self.hasher.hash_one(key) >> 32) as usize & self.mask
+        stable_shard_hash(key) as usize & self.mask
+    }
+
+    pub fn shard_for_count(key: &[u8], shard_count: usize) -> usize {
+        assert!(shard_count.is_power_of_two());
+        stable_shard_hash(key) as usize & (shard_count - 1)
+    }
+
+    pub fn filter_effect_by_watermark(
+        &self,
+        effect: Effect,
+        offset: u64,
+        shard_count: usize,
+        marks: &[u64],
+    ) -> Option<Effect> {
+        assert_eq!(marks.len(), shard_count);
+        let keep = |key: &[u8]| offset >= marks[Self::shard_for_count(key, shard_count)];
+        match effect {
+            Effect::Set { key, val, exp } => keep(&key).then_some(Effect::Set { key, val, exp }),
+            Effect::HSet { key, fields } => keep(&key).then_some(Effect::HSet { key, fields }),
+            Effect::HDel { key, fields } => keep(&key).then_some(Effect::HDel { key, fields }),
+            Effect::ZAdd { key, entries } => keep(&key).then_some(Effect::ZAdd { key, entries }),
+            Effect::ZRem { key, members } => keep(&key).then_some(Effect::ZRem { key, members }),
+            Effect::XAdd { key, id, fields } => {
+                keep(&key).then_some(Effect::XAdd { key, id, fields })
+            }
+            Effect::XDel { key, ids } => keep(&key).then_some(Effect::XDel { key, ids }),
+            Effect::XAck { key, group, ids } => {
+                keep(&key).then_some(Effect::XAck { key, group, ids })
+            }
+            Effect::XGroupCreate {
+                key,
+                group,
+                id,
+                entries_read,
+                mkstream,
+            } => keep(&key).then_some(Effect::XGroupCreate {
+                key,
+                group,
+                id,
+                entries_read,
+                mkstream,
+            }),
+            Effect::XGroupSetId {
+                key,
+                group,
+                id,
+                entries_read,
+            } => keep(&key).then_some(Effect::XGroupSetId {
+                key,
+                group,
+                id,
+                entries_read,
+            }),
+            Effect::XGroupDestroy { key, group } => {
+                keep(&key).then_some(Effect::XGroupDestroy { key, group })
+            }
+            Effect::XConsumerCreate {
+                key,
+                group,
+                consumer,
+                now_ms,
+            } => keep(&key).then_some(Effect::XConsumerCreate {
+                key,
+                group,
+                consumer,
+                now_ms,
+            }),
+            Effect::XConsumerDel {
+                key,
+                group,
+                consumer,
+            } => keep(&key).then_some(Effect::XConsumerDel {
+                key,
+                group,
+                consumer,
+            }),
+            Effect::XDeliver {
+                key,
+                group,
+                consumer,
+                now_ms,
+                last_delivered,
+                entries_read,
+                ids,
+            } => keep(&key).then_some(Effect::XDeliver {
+                key,
+                group,
+                consumer,
+                now_ms,
+                last_delivered,
+                entries_read,
+                ids,
+            }),
+            Effect::XClaimSet {
+                key,
+                group,
+                consumer,
+                delivery_ms,
+                ids,
+            } => keep(&key).then_some(Effect::XClaimSet {
+                key,
+                group,
+                consumer,
+                delivery_ms,
+                ids,
+            }),
+            Effect::XStreamMeta {
+                key,
+                last_id,
+                entries_added,
+                max_deleted_id,
+            } => keep(&key).then_some(Effect::XStreamMeta {
+                key,
+                last_id,
+                entries_added,
+                max_deleted_id,
+            }),
+            Effect::XConsumerState {
+                key,
+                group,
+                consumer,
+                seen_ms,
+                active_ms,
+            } => keep(&key).then_some(Effect::XConsumerState {
+                key,
+                group,
+                consumer,
+                seen_ms,
+                active_ms,
+            }),
+            Effect::ListPush { key, values, left } => {
+                keep(&key).then_some(Effect::ListPush { key, values, left })
+            }
+            Effect::ListPop { key, count, left } => {
+                keep(&key).then_some(Effect::ListPop { key, count, left })
+            }
+            Effect::ListSet { key, index, value } => {
+                keep(&key).then_some(Effect::ListSet { key, index, value })
+            }
+            Effect::ListTrim { key, start, stop } => {
+                keep(&key).then_some(Effect::ListTrim { key, start, stop })
+            }
+            Effect::ListRem { key, count, value } => {
+                keep(&key).then_some(Effect::ListRem { key, count, value })
+            }
+            Effect::ExpireAt(key, ms) => keep(&key).then_some(Effect::ExpireAt(key, ms)),
+            Effect::Persist(key) => keep(&key).then_some(Effect::Persist(key)),
+            Effect::MSet(pairs) => {
+                let pairs: Vec<_> = pairs.into_iter().filter(|(key, _)| keep(key)).collect();
+                if pairs.is_empty() {
+                    return None;
+                }
+                Some(Effect::MSet(pairs))
+            }
+            Effect::Del(keys) => {
+                let keys: Vec<_> = keys.into_iter().filter(|key| keep(key)).collect();
+                if keys.is_empty() {
+                    return None;
+                }
+                Some(Effect::Del(keys))
+            }
+            Effect::Flush => {
+                let shards: Vec<_> = marks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(shard, mark)| (offset >= *mark).then_some(shard))
+                    .collect();
+                if shards.is_empty() {
+                    return None;
+                }
+                Some(Effect::FlushShards(shards))
+            }
+            Effect::Txn(effects) => {
+                let effects: Vec<_> = effects
+                    .into_iter()
+                    .filter_map(|effect| {
+                        self.filter_effect_by_watermark(effect, offset, shard_count, marks)
+                    })
+                    .collect();
+                if effects.is_empty() {
+                    return None;
+                }
+                Some(Effect::Txn(effects))
+            }
+            Effect::FlushShards(_) => None,
+        }
     }
 
     fn lock(&self, key: &[u8]) -> MutexGuard<'_, Shard> {
         self.shards[self.shard_of(key)].0.lock()
+    }
+
+    pub fn watch(&self, key: &[u8]) -> WatchToken {
+        let shard = self.shard_of(key);
+        let mut guard = self.shards[shard].0.lock();
+        let key = Bytes::copy_from_slice(key);
+        let slot = guard.watches.entry(key.clone()).or_insert(WatchSlot {
+            refs: 0,
+            version: 0,
+        });
+        slot.refs = slot.refs.saturating_add(1);
+        WatchToken {
+            shard,
+            key,
+            version: slot.version,
+        }
+    }
+
+    pub fn unwatch(&self, token: WatchToken) {
+        self.shards[token.shard].0.lock().unwatch(&token.key);
     }
 
     /// Locks the shards of all `keys` in ascending order.
@@ -187,6 +3261,28 @@ impl Store {
         Multi { idx, guards }
     }
 
+    /// Locks all distinct key shards in ascending order, or every shard when
+    /// `global` is set.
+    pub fn txn(&self, keys: &[Bytes], global: bool) -> Txn<'_> {
+        let idx: Vec<usize> = keys.iter().map(|key| self.shard_of(key)).collect();
+        let mut order = if global {
+            (0..self.shards.len()).collect()
+        } else {
+            idx.clone()
+        };
+        order.sort_unstable();
+        order.dedup();
+        let guards = order
+            .iter()
+            .map(|&i| (i, self.shards[i].0.lock()))
+            .collect();
+        Txn {
+            store: self,
+            locked: Multi { idx, guards },
+            effects: Vec::new(),
+        }
+    }
+
     /// Keys expired so far, lazily or by `sweep`.
     pub fn expired_total(&self) -> u64 {
         self.expired.load(Relaxed)
@@ -194,7 +3290,7 @@ impl Store {
 
     /// Number of stored keys, including expired keys not yet reclaimed.
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.0.lock().map.len()).sum()
+        self.shards.iter().map(|s| s.0.lock().len()).sum()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -202,145 +3298,987 @@ impl Store {
     }
 
     pub fn get(&self, key: &[u8], now: Instant) -> Option<Bytes> {
-        self.lock(key).live(key, now, self).map(|e| e.val.clone())
+        self.get_checked(key, now).ok().flatten()
+    }
+
+    pub fn get_checked(&self, key: &[u8], now: Instant) -> Result<Option<Bytes>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).get(self, key, now, &mut sink)
+    }
+
+    pub fn key_type(&self, key: &[u8], now: Instant) -> Option<ValueType> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).key_type(self, key, now, &mut sink)
+    }
+
+    pub fn hget(
+        &self,
+        key: &[u8],
+        field: &[u8],
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).hget(self, key, field, now, &mut sink)
+    }
+
+    pub fn hmget(
+        &self,
+        key: &[u8],
+        fields: &[Bytes],
+        now: Instant,
+    ) -> Result<Vec<Option<Bytes>>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).hmget(self, key, fields, now, &mut sink)
+    }
+
+    pub fn hgetall(&self, key: &[u8], now: Instant) -> Result<Vec<(Bytes, Bytes)>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).hgetall(self, key, now, &mut sink)
+    }
+
+    pub fn hlen(&self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).hlen(self, key, now, &mut sink)
+    }
+
+    pub fn hexists(&self, key: &[u8], field: &[u8], now: Instant) -> Result<bool, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).hexists(self, key, field, now, &mut sink)
+    }
+
+    pub fn hset(
+        &self,
+        key: Bytes,
+        fields: Vec<(Bytes, Bytes)>,
+        now: Instant,
+    ) -> Result<i64, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(&key)
+            .hset(self, key, fields, false, now, &mut sink)
+            .map(|(added, _)| added)
+    }
+
+    pub fn hsetnx(
+        &self,
+        key: Bytes,
+        field: Bytes,
+        val: Bytes,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(&key)
+            .hset(self, key, vec![(field, val)], true, now, &mut sink)
+            .map(|(_, inserted)| inserted)
+    }
+
+    pub fn hdel(&self, key: &[u8], fields: &[Bytes], now: Instant) -> Result<i64, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).hdel(self, key, fields, now, &mut sink)
+    }
+
+    pub fn hincrby(
+        &self,
+        key: Bytes,
+        field: Bytes,
+        delta: i64,
+        now: Instant,
+    ) -> Result<i64, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(&key)
+            .hincrby(self, key, field, delta, now, &mut sink)
+    }
+
+    pub fn hincrbyfloat(
+        &self,
+        key: Bytes,
+        field: Bytes,
+        delta: f64,
+        now: Instant,
+    ) -> Result<Bytes, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(&key)
+            .hincrbyfloat(self, key, field, delta, now, &mut sink)
     }
 
     /// `SET`. Returns whether the value was written and the previous value.
+    pub fn blocked_clients(&self) -> u64 {
+        self.blocked_clients.load(Relaxed)
+    }
+
+    pub fn blocked_served_total(&self) -> u64 {
+        self.blocked_served_total.load(Relaxed)
+    }
+
+    pub fn blocked_timeouts_total(&self) -> u64 {
+        self.blocked_timeouts_total.load(Relaxed)
+    }
+
+    pub async fn blocking_pop(
+        &self,
+        keys: Vec<Bytes>,
+        side: ListSide,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, Bytes)>, StoreError> {
+        match self.block(BlockedOp::Pop { keys, side }, timeout).await? {
+            Some(BlockedReply::Pop(key, value)) => Ok(Some((key, value))),
+            None => Ok(None),
+            Some(BlockedReply::ZPop(_, _, _)) => {
+                unreachable!("blocking list pop waiter received sorted-set reply")
+            }
+            Some(BlockedReply::Move(_)) => unreachable!("blocking pop waiter received move"),
+            Some(BlockedReply::StreamRead(_)) => {
+                unreachable!("blocking list pop waiter received stream reply")
+            }
+        }
+    }
+
+    pub(crate) async fn blocking_stream_read(
+        &self,
+        streams: Vec<(Bytes, StreamReadId)>,
+        count: Option<usize>,
+        timeout: Option<Duration>,
+    ) -> Result<Option<StreamReadEntries>, StoreError> {
+        match self
+            .block(BlockedOp::StreamRead { streams, count }, timeout)
+            .await?
+        {
+            Some(BlockedReply::StreamRead(entries)) => Ok(Some(entries)),
+            None => Ok(None),
+            Some(_) => unreachable!("stream reader received another waiter reply"),
+        }
+    }
+
+    pub(crate) async fn blocking_stream_group_read(
+        &self,
+        keys: Vec<Bytes>,
+        group: Bytes,
+        consumer: Bytes,
+        count: Option<usize>,
+        noack: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Option<StreamReadEntries>, StoreError> {
+        match self
+            .block(
+                BlockedOp::StreamGroupRead {
+                    keys,
+                    group,
+                    consumer,
+                    count,
+                    noack,
+                },
+                timeout,
+            )
+            .await?
+        {
+            Some(BlockedReply::StreamRead(entries)) => Ok(Some(entries)),
+            None => Ok(None),
+            Some(_) => unreachable!("stream group reader received another waiter reply"),
+        }
+    }
+
+    pub async fn blocking_move(
+        &self,
+        src: Bytes,
+        dst: Bytes,
+        from: ListSide,
+        to: ListSide,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Bytes>, StoreError> {
+        match self
+            .block(BlockedOp::Move { src, dst, from, to }, timeout)
+            .await?
+        {
+            Some(BlockedReply::Move(value)) => Ok(Some(value)),
+            None => Ok(None),
+            Some(BlockedReply::Pop(_, _)) => unreachable!("blocking move waiter received pop"),
+            Some(BlockedReply::ZPop(_, _, _)) => {
+                unreachable!("blocking move waiter received sorted-set reply")
+            }
+            Some(BlockedReply::StreamRead(_)) => {
+                unreachable!("blocking move waiter received stream reply")
+            }
+        }
+    }
+
+    pub async fn blocking_zpop(
+        &self,
+        keys: Vec<Bytes>,
+        min: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, Bytes, f64)>, StoreError> {
+        match self.block(BlockedOp::ZPop { keys, min }, timeout).await? {
+            Some(BlockedReply::ZPop(key, member, score)) => Ok(Some((key, member, score))),
+            None => Ok(None),
+            Some(BlockedReply::Pop(_, _)) | Some(BlockedReply::Move(_)) => {
+                unreachable!("blocking sorted-set pop waiter received another reply")
+            }
+            Some(BlockedReply::StreamRead(_)) => {
+                unreachable!("blocking sorted-set pop waiter received stream reply")
+            }
+        }
+    }
+
+    async fn block(
+        &self,
+        mut op: BlockedOp,
+        timeout: Option<Duration>,
+    ) -> Result<Option<BlockedReply>, StoreError> {
+        let lock_keys = match &op {
+            BlockedOp::Pop { keys, .. } => keys.clone(),
+            BlockedOp::ZPop { keys, .. } => keys.clone(),
+            BlockedOp::Move { src, dst, .. } => vec![src.clone(), dst.clone()],
+            BlockedOp::StreamRead { streams, .. } => {
+                streams.iter().map(|(key, _)| key.clone()).collect()
+            }
+            BlockedOp::StreamGroupRead { keys, .. } => keys.clone(),
+        };
+        let queue_keys = match &op {
+            BlockedOp::Pop { keys, .. } => keys.iter().fold(Vec::new(), |mut unique, key| {
+                if !unique.contains(key) {
+                    unique.push(key.clone());
+                }
+                unique
+            }),
+            BlockedOp::ZPop { keys, .. } => keys.iter().fold(Vec::new(), |mut unique, key| {
+                if !unique.contains(key) {
+                    unique.push(key.clone());
+                }
+                unique
+            }),
+            BlockedOp::Move { src, .. } => vec![src.clone()],
+            BlockedOp::StreamRead { streams, .. } => streams
+                .iter()
+                .map(|(key, _)| key.clone())
+                .fold(Vec::new(), |mut unique, key| {
+                    if !unique.contains(&key) {
+                        unique.push(key);
+                    }
+                    unique
+                }),
+            BlockedOp::StreamGroupRead { keys, .. } => {
+                keys.iter().fold(Vec::new(), |mut unique, key| {
+                    if !unique.contains(key) {
+                        unique.push(key.clone());
+                    }
+                    unique
+                })
+            }
+        };
+        let (waiter, mut receiver) = {
+            let mut txn = self.txn(&lock_keys, false);
+            let now = Instant::now();
+            if let BlockedOp::StreamRead { streams, .. } = &mut op {
+                for (key, id) in streams {
+                    if matches!(id, StreamReadId::AtEnd) {
+                        let last_id = txn.with_stream(key, now, |stream| {
+                            stream.map_or(crate::stream::StreamId::ZERO, |stream| stream.last_id)
+                        })?;
+                        *id = StreamReadId::After(last_id);
+                    }
+                }
+            }
+            let has_waiters = queue_keys.iter().any(|key| {
+                txn.locked
+                    .shard_id(self.shard_of(key))
+                    .blocked
+                    .get(key)
+                    .is_some_and(|queue| !queue.is_empty())
+            });
+            let immediate = if has_waiters {
+                None
+            } else {
+                match &op {
+                    BlockedOp::Pop { keys, side } => {
+                        let mut result = None;
+                        for key in keys {
+                            if let Some(values) = txn.list_pop(key, 1, *side, now)? {
+                                if let Some(value) = values.into_iter().next() {
+                                    result = Some(BlockedReply::Pop(key.clone(), value));
+                                    break;
+                                }
+                            }
+                        }
+                        result
+                    }
+                    BlockedOp::ZPop { keys, min } => {
+                        let mut result = None;
+                        for key in keys {
+                            if let Some((member, score)) =
+                                txn.zpop(key, 1, *min, now)?.into_iter().next()
+                            {
+                                result = Some(BlockedReply::ZPop(key.clone(), member, score));
+                                break;
+                            }
+                        }
+                        result
+                    }
+                    BlockedOp::Move { src, dst, from, to } => txn
+                        .list_move(src, dst, *from, *to, now)?
+                        .map(BlockedReply::Move),
+                    BlockedOp::StreamRead { .. } | BlockedOp::StreamGroupRead { .. } => {
+                        try_stream_read(&mut txn, &op, now)?
+                    }
+                }
+            };
+            if immediate.is_some() {
+                return Ok(immediate);
+            }
+
+            let (sender, receiver) = oneshot::channel();
+            let waiter = Arc::new(ListWaiter {
+                op,
+                keys: queue_keys,
+                claimed: AtomicBool::new(false),
+                registered: AtomicBool::new(true),
+                sender: Mutex::new(Some(sender)),
+            });
+            for key in &waiter.keys {
+                txn.locked
+                    .shard_id(self.shard_of(key))
+                    .blocked
+                    .entry(key.clone())
+                    .or_default()
+                    .push_back(waiter.clone());
+            }
+            self.blocked_clients.fetch_add(1, Relaxed);
+            (waiter, receiver)
+        };
+        let _guard = WaiterGuard {
+            store: self,
+            waiter: waiter.clone(),
+        };
+        for key in &waiter.keys {
+            self.serve_blocked(key);
+        }
+        let result = match timeout {
+            Some(timeout) => match tokio::time::timeout(timeout, &mut receiver).await {
+                Ok(result) => result.ok(),
+                Err(_) => {
+                    let mut sender = waiter.sender.lock();
+                    match receiver.try_recv() {
+                        Ok(result) => Some(result),
+                        Err(_) => {
+                            sender.take();
+                            self.blocked_timeouts_total.fetch_add(1, Relaxed);
+                            None
+                        }
+                    }
+                }
+            },
+            None => receiver.await.ok(),
+        };
+        match result {
+            Some(result) => result.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    fn unregister_waiter(&self, waiter: &ListWaiter) {
+        if !waiter.registered.swap(false, Relaxed) {
+            return;
+        }
+        for key in &waiter.keys {
+            let mut shard = self.lock(key);
+            if let Some(queue) = shard.blocked.get_mut(key) {
+                queue.retain(|entry| !std::ptr::eq(Arc::as_ptr(entry), waiter));
+                if queue.is_empty() {
+                    shard.blocked.remove(key);
+                }
+            }
+        }
+        self.blocked_clients.fetch_sub(1, Relaxed);
+    }
+
+    pub(crate) fn serve_blocked(&self, key: &[u8]) {
+        loop {
+            let waiter = {
+                let shard = self.lock(key);
+                shard.blocked.get(key).and_then(VecDeque::front).cloned()
+            };
+            let Some(waiter) = waiter else { return };
+            if waiter
+                .claimed
+                .compare_exchange(false, true, Relaxed, Relaxed)
+                .is_err()
+            {
+                return;
+            }
+            let keys = match &waiter.op {
+                BlockedOp::Pop { keys, .. } => keys.clone(),
+                BlockedOp::ZPop { keys, .. } => keys.clone(),
+                BlockedOp::Move { src, dst, .. } => vec![src.clone(), dst.clone()],
+                BlockedOp::StreamRead { streams, .. } => {
+                    streams.iter().map(|(key, _)| key.clone()).collect()
+                }
+                BlockedOp::StreamGroupRead { keys, .. } => keys.clone(),
+            };
+            let mut txn = self.txn(&keys, false);
+            let base = txn.effects.len();
+            let now = Instant::now();
+            let operation = match &waiter.op {
+                BlockedOp::Pop { keys, side } => {
+                    let mut result = None;
+                    for key in keys {
+                        let queue_head = txn
+                            .locked
+                            .shard_id(self.shard_of(key))
+                            .blocked
+                            .get(key)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|front| Arc::ptr_eq(front, &waiter));
+                        if !queue_head {
+                            continue;
+                        }
+                        match txn.list_pop(key, 1, *side, now) {
+                            Ok(Some(mut values)) if !values.is_empty() => {
+                                result =
+                                    Some((BlockedReply::Pop(key.clone(), values.remove(0)), 0));
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                let sender = waiter.sender.lock().take();
+                                drop(txn);
+                                if let Some(sender) = sender {
+                                    let _ = sender.send(Err(error));
+                                }
+                                self.unregister_waiter(&waiter);
+                                return;
+                            }
+                        }
+                    }
+                    result.map(|(reply, _)| reply)
+                }
+                BlockedOp::ZPop { keys, min } => {
+                    let mut result = None;
+                    for key in keys {
+                        let queue_head = txn
+                            .locked
+                            .shard_id(self.shard_of(key))
+                            .blocked
+                            .get(key)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|front| Arc::ptr_eq(front, &waiter));
+                        if !queue_head {
+                            continue;
+                        }
+                        match txn.zpop(key, 1, *min, now) {
+                            Ok(mut values) if !values.is_empty() => {
+                                let (member, score) = values.remove(0);
+                                result = Some(BlockedReply::ZPop(key.clone(), member, score));
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                let sender = waiter.sender.lock().take();
+                                drop(txn);
+                                if let Some(sender) = sender {
+                                    let _ = sender.send(Err(error));
+                                }
+                                self.unregister_waiter(&waiter);
+                                return;
+                            }
+                        }
+                    }
+                    result
+                }
+                BlockedOp::Move { src, dst, from, to } => {
+                    match txn.list_move(src, dst, *from, *to, now) {
+                        Ok(value) => value.map(BlockedReply::Move),
+                        Err(error) => {
+                            let sender = waiter.sender.lock().take();
+                            drop(txn);
+                            if let Some(sender) = sender {
+                                let _ = sender.send(Err(error));
+                            }
+                            self.unregister_waiter(&waiter);
+                            return;
+                        }
+                    }
+                }
+                BlockedOp::StreamRead { .. } | BlockedOp::StreamGroupRead { .. } => {
+                    let is_head_for_all = waiter.keys.iter().all(|key| {
+                        txn.locked
+                            .shard_id(self.shard_of(key))
+                            .blocked
+                            .get(key)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|front| Arc::ptr_eq(front, &waiter))
+                    });
+                    if !is_head_for_all {
+                        None
+                    } else {
+                        match try_stream_read(&mut txn, &waiter.op, now) {
+                            Ok(reply) => reply,
+                            Err(error) => {
+                                let sender = waiter.sender.lock().take();
+                                drop(txn);
+                                if let Some(sender) = sender {
+                                    let _ = sender.send(Err(error));
+                                }
+                                self.unregister_waiter(&waiter);
+                                return;
+                            }
+                        }
+                    }
+                }
+            };
+            let Some(reply) = operation else {
+                waiter.claimed.store(false, Relaxed);
+                return;
+            };
+            let sent = {
+                let mut sender = waiter.sender.lock();
+                sender
+                    .take()
+                    .is_some_and(|sender| sender.send(Ok(reply.clone())).is_ok())
+            };
+            if !sent && !matches!(&waiter.op, BlockedOp::StreamGroupRead { .. }) {
+                match (&waiter.op, reply) {
+                    (BlockedOp::Pop { side, .. }, BlockedReply::Pop(key, value)) => {
+                        let _ = txn.list_push(key, vec![value], *side, false, now);
+                    }
+                    (BlockedOp::Move { src, dst, from, to }, BlockedReply::Move(_)) => {
+                        let _ = txn.list_move(dst, src, *to, *from, now);
+                    }
+                    (BlockedOp::ZPop { .. }, BlockedReply::ZPop(key, member, score)) => {
+                        let _ = txn.zadd(key, &[(score, member)], ZAddOptions::default(), now);
+                    }
+                    (BlockedOp::StreamRead { .. }, BlockedReply::StreamRead(_)) => {}
+                    _ => unreachable!("waiter reply and operation differ"),
+                }
+                txn.effects.truncate(base);
+            }
+            drop(txn);
+            if sent {
+                self.blocked_served_total.fetch_add(1, Relaxed);
+            }
+            self.unregister_waiter(&waiter);
+            if !sent {
+                return;
+            }
+        }
+    }
+
+    pub fn zadd(
+        &self,
+        key: Bytes,
+        pairs: &[(f64, Bytes)],
+        options: ZAddOptions,
+        now: Instant,
+    ) -> Result<ZAddResult, StoreError> {
+        self.txn(std::slice::from_ref(&key), false)
+            .zadd(key, pairs, options, now)
+    }
+
+    pub fn zrem(&self, key: &[u8], members: &[Bytes], now: Instant) -> Result<i64, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zrem(key, members, now)
+    }
+
+    pub fn zpop(
+        &self,
+        key: &[u8],
+        count: usize,
+        min: bool,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zpop(key, count, min, now)
+    }
+
+    pub fn zcard(&self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zcard(key, now)
+    }
+
+    pub fn zscore(
+        &self,
+        key: &[u8],
+        member: &[u8],
+        now: Instant,
+    ) -> Result<Option<f64>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zscore(key, member, now)
+    }
+
+    pub fn zrank(
+        &self,
+        key: &[u8],
+        member: &[u8],
+        reverse: bool,
+        now: Instant,
+    ) -> Result<Option<u32>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zrank(key, member, reverse, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_score(
+        &self,
+        key: &[u8],
+        min: f64,
+        min_exclusive: bool,
+        max: f64,
+        max_exclusive: bool,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zrange_score(
+            key,
+            min,
+            min_exclusive,
+            max,
+            max_exclusive,
+            reverse,
+            offset,
+            limit,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_rank(
+        &self,
+        key: &[u8],
+        start: u32,
+        stop: u32,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false)
+            .zrange_rank(key, start, stop, reverse, offset, limit, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_lex(
+        &self,
+        key: &[u8],
+        min: Option<(Bytes, bool)>,
+        max: Option<(Bytes, bool)>,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false)
+            .zrange_lex(key, min, max, reverse, offset, limit, now)
+    }
+
+    pub fn list_push(
+        &self,
+        key: Bytes,
+        values: Vec<Bytes>,
+        side: ListSide,
+        only_existing: bool,
+        now: Instant,
+    ) -> Result<Option<usize>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        let ready = !values.is_empty();
+        let ready_key = key.clone();
+        let result =
+            self.lock(&key)
+                .list_push(self, key, values, side, only_existing, now, &mut sink);
+        if ready && result.is_ok() {
+            self.serve_blocked(&ready_key);
+        }
+        result
+    }
+
+    pub fn list_pop(
+        &self,
+        key: &[u8],
+        count: usize,
+        side: ListSide,
+        now: Instant,
+    ) -> Result<Option<Vec<Bytes>>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_pop(self, key, count, side, now, &mut sink)
+    }
+
+    pub fn list_len(&self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).list_len(self, key, now, &mut sink)
+    }
+
+    pub fn list_range(
+        &self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+    ) -> Result<Vec<Bytes>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_range(self, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_index(
+        &self,
+        key: &[u8],
+        index: i64,
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key).list_index(self, key, index, now, &mut sink)
+    }
+
+    pub fn list_set(
+        &self,
+        key: &[u8],
+        index: i64,
+        value: Bytes,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_set(self, key, index, value, now, &mut sink)
+    }
+
+    pub fn list_trim(
+        &self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_trim(self, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_rem(
+        &self,
+        key: &[u8],
+        count: i64,
+        value: &[u8],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_rem(self, key, count, value, now, &mut sink)
+    }
+
+    pub fn list_move(
+        &self,
+        src: Bytes,
+        dst: Bytes,
+        from: ListSide,
+        to: ListSide,
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let keys = [src.clone(), dst.clone()];
+        let result = {
+            let mut txn = self.txn(&keys, false);
+            txn.list_move(&src, &dst, from, to, now)
+        };
+        if result.as_ref().is_ok_and(Option::is_some) {
+            self.serve_blocked(&dst);
+        }
+        result
+    }
+
     pub fn set(
         &self,
         key: Bytes,
         val: Bytes,
         opts: SetOpts,
         now: Instant,
-    ) -> (bool, Option<Bytes>) {
-        let mut s = self.lock(&key);
-        let old = s.live(&key, now, self).map(|e| (e.val.clone(), e.exp));
-        let ok = match opts.cond {
-            Cond::Always => true,
-            Cond::Nx => old.is_none(),
-            Cond::Xx => old.is_some(),
-        };
-        if ok {
-            let exp = match (opts.keep_ttl, &old) {
-                (true, Some((_, exp))) => *exp,
-                (true, None) => None,
-                (false, _) => opts.expires_at,
-            };
-            self.log(|j| j.set(&key, &val, exp));
-            s.insert(key, val, exp);
-        }
-        (ok, old.map(|(v, _)| v))
+    ) -> Result<(bool, Option<Bytes>), StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(&key).set(self, key, val, opts, now, &mut sink)
     }
 
     /// `INCRBY`. Keeps any existing TTL, like Redis.
     pub fn incr_by(&self, key: &[u8], delta: i64, now: Instant) -> Result<i64, StoreError> {
-        let mut s = self.lock(key);
-        let (cur, exp) = match s.live(key, now, self) {
-            Some(e) => (parse_i64(&e.val).ok_or(StoreError::NotInteger)?, e.exp),
-            None => (0, None),
-        };
-        let next = cur.checked_add(delta).ok_or(StoreError::Overflow)?;
-        let val = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
-        self.log(|j| j.set(key, &val, exp));
-        match s.map.get_mut(key) {
-            Some(e) => e.val = val,
-            None => s.insert(Bytes::copy_from_slice(key), val, exp),
-        }
-        Ok(next)
+        let mut sink = EffectSink::Journal;
+        self.lock(key).incr_by(self, key, delta, now, &mut sink)
     }
 
     /// `DEL`: removes all keys atomically, returning how many existed.
     pub fn del<K: AsRef<[u8]>>(&self, keys: &[K], now: Instant) -> i64 {
         let mut m = self.lock_many(keys);
-        let mut gone = Vec::new();
+        let mut sink = EffectSink::Journal;
+        let mut gone: Vec<Bytes> = Vec::new();
         for (i, k) in keys.iter().enumerate() {
-            let s = m.shard(i);
-            if s.live(k.as_ref(), now, self).is_some() {
-                s.map.remove(k.as_ref());
-                gone.push(k.as_ref());
+            if m.shard(i).del_key(self, k.as_ref(), now, &mut sink) {
+                gone.push(Bytes::copy_from_slice(k.as_ref()));
             }
         }
-        self.log(|j| j.del(&gone));
+        sink.del(self, &gone);
         gone.len() as i64
     }
 
     /// `EXISTS`: counts live keys; repeated keys count repeatedly.
     pub fn exists<K: AsRef<[u8]>>(&self, keys: &[K], now: Instant) -> i64 {
         let mut m = self.lock_many(keys);
+        let mut sink = EffectSink::Journal;
         (0..keys.len())
-            .filter(|&i| m.shard(i).live(keys[i].as_ref(), now, self).is_some())
+            .filter(|&i| m.shard(i).exists(self, keys[i].as_ref(), now, &mut sink))
             .count() as i64
     }
 
     /// `MGET`: a consistent snapshot of all keys.
     pub fn mget<K: AsRef<[u8]>>(&self, keys: &[K], now: Instant) -> Vec<Option<Bytes>> {
+        self.mget_checked(keys, now)
+            .unwrap_or_else(|_| vec![None; keys.len()])
+    }
+
+    pub fn mget_checked<K: AsRef<[u8]>>(
+        &self,
+        keys: &[K],
+        now: Instant,
+    ) -> Result<Vec<Option<Bytes>>, StoreError> {
         let mut m = self.lock_many(keys);
+        let mut sink = EffectSink::Journal;
         (0..keys.len())
-            .map(|i| {
-                m.shard(i)
-                    .live(keys[i].as_ref(), now, self)
-                    .map(|e| e.val.clone())
-            })
+            .map(|i| m.shard(i).mget(self, keys[i].as_ref(), now, &mut sink))
             .collect()
     }
 
     /// `MSET`: all pairs become visible at once. Clears TTLs, like Redis.
-    pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>) {
+    pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>, now: Instant) -> Result<(), StoreError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
         let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| &k[..]).collect();
         let mut m = self.lock_many(&keys);
-        self.log(|j| j.mset(&pairs));
-        for (i, (k, v)) in pairs.into_iter().enumerate() {
-            m.shard(i).insert(k, v, None);
+        drop(keys);
+        let mut sink = EffectSink::Journal;
+        self.mset_locked(&mut m, pairs, now, &mut sink)
+    }
+
+    fn mset_locked(
+        &self,
+        m: &mut Multi<'_>,
+        pairs: Vec<(Bytes, Bytes)>,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
+        for (key, _) in &pairs {
+            let shard = m.shard_id(self.shard_of(key));
+            if shard.live(key, now, self, sink).is_some_and(|entry| {
+                matches!(
+                    &entry.val,
+                    Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_)
+                )
+            }) {
+                return Err(StoreError::WrongType);
+            }
         }
+        let Some(budget) = self.budget else {
+            for (key, _) in &pairs {
+                m.shard_id(self.shard_of(key)).live(key, now, self, sink);
+            }
+            sink.mset(self, &pairs);
+            for (key, val) in pairs {
+                let shard = m.shard_id(self.shard_of(&key));
+                shard.insert(key, Value::Str(val), None, now);
+            }
+            return Ok(());
+        };
+
+        let mut by_shard: HashMap<usize, Vec<(Bytes, Bytes)>> = HashMap::new();
+        for (key, val) in &pairs {
+            let entries = by_shard.entry(self.shard_of(key)).or_default();
+            if let Some((_, existing_val)) = entries.iter_mut().find(|(k, _)| k == key) {
+                *existing_val = val.clone();
+            } else {
+                entries.push((key.clone(), val.clone()));
+            }
+        }
+
+        let mut plans = HashMap::new();
+        for (shard_id, shard) in &mut m.guards {
+            let Some(entries) = by_shard.get(shard_id) else {
+                continue;
+            };
+            let protected: Vec<Bytes> = entries.iter().map(|(key, _)| key.clone()).collect();
+            let mut target_used = shard.used;
+            for (key, val) in entries {
+                let old_size = shard
+                    .map
+                    .get(key)
+                    .map_or(0, |e| shard.accounted_entry_size(key, &e.val));
+                target_used = target_used
+                    .checked_sub(old_size)
+                    .and_then(|used| {
+                        used.checked_add(shard.accounted_entry_size(key, &Value::Str(val.clone())))
+                    })
+                    .ok_or(StoreError::Oom)?;
+            }
+            let victims = shard
+                .eviction_plan(target_used, &protected, budget, self.eviction)
+                .ok_or(StoreError::Oom)?;
+            plans.insert(*shard_id, victims);
+        }
+
+        for (key, _) in &pairs {
+            m.shard_id(self.shard_of(key)).live(key, now, self, sink);
+        }
+        let victims: Vec<Bytes> = plans
+            .values()
+            .flat_map(|shard_victims| shard_victims.iter().cloned())
+            .collect();
+        if !victims.is_empty() {
+            sink.del(self, &victims);
+        }
+        sink.mset(self, &pairs);
+
+        let mut evicted = 0;
+        for (shard_id, shard) in &mut m.guards {
+            if let Some(victims) = plans.get(shard_id) {
+                for victim in victims {
+                    shard.remove(victim);
+                }
+                evicted += victims.len();
+            }
+            if let Some(entries) = by_shard.get(shard_id) {
+                for (key, val) in entries {
+                    shard.insert(key.clone(), Value::Str(val.clone()), None, now);
+                }
+            }
+        }
+        if evicted > 0 {
+            self.evicted.fetch_add(evicted as u64, Relaxed);
+        }
+        Ok(())
     }
 
     /// `EXPIRE`/`PEXPIRE` with an absolute deadline; a deadline at or before
     /// `now` deletes the key. Returns whether the key existed.
     pub fn expire_at(&self, key: &[u8], at: Instant, now: Instant) -> bool {
-        let mut s = self.lock(key);
-        if s.live(key, now, self).is_none() {
-            return false;
-        }
-        if at <= now {
-            s.map.remove(key);
-            self.expired.fetch_add(1, Relaxed);
-            self.log(|j| j.del(&[key]));
-            return true;
-        }
-        self.log(|j| j.expire_at(key, at));
-        s.map.get_mut(key).expect("live").exp = Some(at);
-        s.push_deadline(at, Bytes::copy_from_slice(key));
-        true
+        let mut sink = EffectSink::Journal;
+        self.lock(key).expire_at(self, key, at, now, &mut sink)
     }
 
     /// `PERSIST`: returns whether a TTL was removed.
     pub fn persist(&self, key: &[u8], now: Instant) -> bool {
-        let mut s = self.lock(key);
-        match s.live(key, now, self) {
-            Some(e) if e.exp.is_some() => {
-                e.exp = None;
-                self.log(|j| j.persist(key));
-                true
-            }
-            _ => false,
-        }
+        let mut sink = EffectSink::Journal;
+        self.lock(key).persist(self, key, now, &mut sink)
     }
 
     pub fn ttl(&self, key: &[u8], now: Instant) -> Ttl {
-        match self.lock(key).live(key, now, self) {
-            None => Ttl::Missing,
-            Some(Entry { exp: None, .. }) => Ttl::Persistent,
-            Some(Entry { exp: Some(at), .. }) => Ttl::Expires(*at - now),
-        }
+        let mut sink = EffectSink::Journal;
+        self.lock(key).ttl(self, key, now, &mut sink)
     }
 
     /// `FLUSHALL`. Holds every shard lock so the journal sees one cut: no
     /// concurrent write lands on both sides of it.
     pub fn flush(&self) {
         let mut all: Vec<_> = self.shards.iter().map(|s| s.0.lock()).collect();
-        self.log(|j| j.flush());
+        let mut sink = EffectSink::Journal;
+        sink.flush(self);
         for s in all.iter_mut() {
-            **s = Shard::default();
+            s.clear();
         }
     }
 
@@ -361,7 +4299,7 @@ impl Store {
                 let Reverse((at, key)) = s.deadlines.pop().expect("peeked");
                 // Skip stale deadlines left by overwrites, PERSIST or re-EXPIRE.
                 if s.map.get(&key).is_some_and(|e| e.exp == Some(at)) {
-                    s.map.remove(&key);
+                    s.remove(&key);
                     self.log(|j| j.del(&[&key]));
                     removed += 1;
                 }
@@ -371,33 +4309,96 @@ impl Store {
         removed
     }
 
-    /// Applies a journal record (AOF replay, replication). Unlike the command
-    /// methods this never consults the clock: a key whose deadline has passed
-    /// is still a key until a `DEL` record or local expiry removes it, so a
-    /// replay reaches the same state whenever it runs.
+    /// Applies a journal record (AOF replay, replication) without consulting
+    /// expiry time or enforcing the local memory limit.
     pub fn apply(&self, e: Effect) {
         match e {
             Effect::Set { key, val, exp } => {
                 let exp = exp.map(|ms| clock().instant(ms));
                 let mut s = self.lock(&key);
                 self.log(|j| j.set(&key, &val, exp));
-                s.insert(key, val, exp);
+                s.insert(key, Value::Str(val), exp, Instant::now());
             }
-            Effect::MSet(pairs) => self.mset(pairs),
+            Effect::MSet(pairs) => self.apply_mset(pairs),
+            Effect::HSet { key, fields } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.hset(&key, &fields));
+                s.apply_hset(key, &fields, Instant::now());
+            }
+            Effect::HDel { key, fields } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.hdel(&key, &fields));
+                s.apply_hdel(&key, &fields);
+            }
+            Effect::ZAdd { key, entries } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.zadd(&key, &entries));
+                s.apply_zadd(key, &entries, Instant::now());
+            }
+            Effect::ZRem { key, members } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.zrem(&key, &members));
+                s.apply_zrem(&key, &members);
+            }
+            Effect::ListPush { key, values, left } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_push(&key, &values, left));
+                s.apply_list_push(key, &values, left, Instant::now());
+            }
+            Effect::ListPop { key, count, left } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_pop(&key, count, left));
+                s.apply_list_pop(&key, count, left);
+            }
+            Effect::ListSet { key, index, value } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_set(&key, index, &value));
+                s.apply_list_set(&key, index, &value);
+            }
+            Effect::ListTrim { key, start, stop } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_trim(&key, start, stop));
+                s.apply_list_trim(&key, start, stop);
+            }
+            Effect::ListRem { key, count, value } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.list_rem(&key, count, &value));
+                s.apply_list_rem(&key, count, &value);
+            }
+            effect @ (Effect::XAdd { .. }
+            | Effect::XDel { .. }
+            | Effect::XGroupCreate { .. }
+            | Effect::XGroupSetId { .. }
+            | Effect::XGroupDestroy { .. }
+            | Effect::XConsumerCreate { .. }
+            | Effect::XConsumerDel { .. }
+            | Effect::XDeliver { .. }
+            | Effect::XAck { .. }
+            | Effect::XClaimSet { .. }
+            | Effect::XStreamMeta { .. }
+            | Effect::XConsumerState { .. }) => self.apply_txn(vec![effect]),
             Effect::Del(keys) => {
                 let mut m = self.lock_many(&keys);
                 self.log(|j| j.del(&keys));
                 for (i, k) in keys.iter().enumerate() {
-                    m.shard(i).map.remove(k);
+                    let shard = m.shard(i);
+                    if shard.map.contains_key(k) {
+                        shard.remove(k);
+                    } else {
+                        shard.bump_watch(k);
+                    }
                 }
             }
             Effect::ExpireAt(key, ms) => {
                 let at = clock().instant(ms);
                 let mut s = self.lock(&key);
                 if let Some(e) = s.map.get_mut(&key) {
-                    e.exp = Some(at);
                     self.log(|j| j.expire_at(&key, at));
+                    e.exp = Some(at);
+                    s.bump_watch(&key);
                     s.push_deadline(at, key);
+                } else {
+                    s.bump_watch(&key);
                 }
             }
             Effect::Persist(key) => {
@@ -405,9 +4406,66 @@ impl Store {
                 if let Some(e) = s.map.get_mut(&key) {
                     e.exp = None;
                     self.log(|j| j.persist(&key));
+                    s.bump_watch(&key);
+                } else {
+                    s.bump_watch(&key);
                 }
             }
             Effect::Flush => self.flush(),
+            Effect::FlushShards(shards) => {
+                self.apply_txn(vec![Effect::FlushShards(shards)]);
+            }
+            Effect::Txn(effects) => self.apply_txn(effects),
+        }
+    }
+
+    fn apply_txn(&self, effects: Vec<Effect>) {
+        let mut keys = Vec::new();
+        let mut global = false;
+        for effect in &effects {
+            match effect {
+                Effect::Set { key, .. }
+                | Effect::HSet { key, .. }
+                | Effect::HDel { key, .. }
+                | Effect::ZAdd { key, .. }
+                | Effect::ZRem { key, .. }
+                | Effect::ListPush { key, .. }
+                | Effect::ListPop { key, .. }
+                | Effect::ListSet { key, .. }
+                | Effect::ListTrim { key, .. }
+                | Effect::ListRem { key, .. }
+                | Effect::XAdd { key, .. }
+                | Effect::XDel { key, .. }
+                | Effect::XGroupCreate { key, .. }
+                | Effect::XGroupSetId { key, .. }
+                | Effect::XGroupDestroy { key, .. }
+                | Effect::XConsumerCreate { key, .. }
+                | Effect::XConsumerDel { key, .. }
+                | Effect::XDeliver { key, .. }
+                | Effect::XAck { key, .. }
+                | Effect::XClaimSet { key, .. }
+                | Effect::XStreamMeta { key, .. }
+                | Effect::XConsumerState { key, .. }
+                | Effect::ExpireAt(key, _)
+                | Effect::Persist(key) => keys.push(key.clone()),
+                Effect::MSet(pairs) => keys.extend(pairs.iter().map(|(key, _)| key.clone())),
+                Effect::Del(del_keys) => keys.extend(del_keys.iter().cloned()),
+                Effect::Flush | Effect::FlushShards(_) => global = true,
+                Effect::Txn(_) => unreachable!("nested transaction effect"),
+            }
+        }
+        let mut txn = self.txn(&keys, global);
+        txn.apply_record(&effects);
+    }
+
+    fn apply_mset(&self, pairs: Vec<(Bytes, Bytes)>) {
+        let now = Instant::now();
+        let keys: Vec<&[u8]> = pairs.iter().map(|(key, _)| &key[..]).collect();
+        let mut m = self.lock_many(&keys);
+        drop(keys);
+        self.log(|j| j.mset(&pairs));
+        for (i, (key, val)) in pairs.into_iter().enumerate() {
+            m.shard(i).insert(key, Value::Str(val), None, now);
         }
     }
 
@@ -422,14 +4480,10 @@ impl Store {
     /// insertion order. Two servers with equal digests hold the same keys,
     /// values and deadlines (up to a 64-bit collision).
     pub fn digest(&self) -> (usize, u64) {
-        use std::hash::{Hash, Hasher};
         let (mut n, mut x) = (0, 0u64);
         for i in 0..self.shards.len() {
-            for entry in self.dump_shard(i) {
-                // `DefaultHasher::new()` uses fixed keys: stable across processes.
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                entry.hash(&mut h);
-                x ^= h.finish();
+            for (key, value, exp) in self.dump_shard(i) {
+                x ^= digest_entry(&key, &value, exp);
                 n += 1;
             }
         }
@@ -439,9 +4493,19 @@ impl Store {
     /// Copies one shard for a snapshot: `(key, value, deadline in Unix ms)`.
     /// Values are reference-counted, so the lock is held for a pointer copy
     /// per key, and only for this shard.
-    pub fn dump_shard(&self, i: usize) -> Vec<(Bytes, Bytes, Option<u64>)> {
+    pub fn dump_shard(&self, i: usize) -> Vec<(Bytes, Value, Option<u64>)> {
+        self.dump_shard_with_marker(i, || ()).0
+    }
+
+    pub fn dump_shard_with_marker<T>(
+        &self,
+        i: usize,
+        marker: impl FnOnce() -> T,
+    ) -> (Vec<(Bytes, Value, Option<u64>)>, T) {
         let s = self.shards[i].0.lock();
-        s.map
+        let marker = marker();
+        let entries = s
+            .map
             .iter()
             .map(|(k, e)| {
                 (
@@ -450,18 +4514,239 @@ impl Store {
                     e.exp.map(|at| clock().unix_ms(at)),
                 )
             })
-            .collect()
+            .collect();
+        (entries, marker)
     }
 
     /// Inserts a snapshot entry without journalling it.
     pub fn load(&self, key: Bytes, val: Bytes, exp: Option<u64>) {
+        self.load_value(key, Value::Str(val), exp);
+    }
+
+    pub fn load_value(&self, key: Bytes, val: Value, exp: Option<u64>) {
         let exp = exp.map(|ms| clock().instant(ms));
-        self.lock(&key).insert(key, val, exp);
+        self.lock(&key).insert(key, val, exp, Instant::now());
+    }
+
+    pub fn dump_value(
+        &self,
+        key: &[u8],
+        now: Instant,
+    ) -> Result<Option<(Value, Option<u64>)>, StoreError> {
+        let shard_id = self.shard_of(key);
+        let mut shard = self.shards[shard_id].0.lock();
+        let mut sink = EffectSink::Journal;
+        let Some(entry) = shard.live(key, now, self, &mut sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        Ok(Some((
+            entry.val.clone(),
+            entry.exp.map(|expires_at| clock().unix_ms(expires_at)),
+        )))
+    }
+
+    pub fn restore_value(
+        &self,
+        key: Bytes,
+        value: Value,
+        expires_at: Option<u64>,
+        replace: bool,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let mut txn = self.txn(std::slice::from_ref(&key), false);
+        if txn.exists(std::slice::from_ref(&key), now) > 0 && !replace {
+            return Err(StoreError::BusyKey);
+        }
+
+        let victims = {
+            let shard = txn.locked.shard_id(self.shard_of(&key));
+            if let Some(budget) = self.budget {
+                let old_size = shard
+                    .map
+                    .get(&key)
+                    .map_or(0, |entry| shard.accounted_entry_size(&key, &entry.val));
+                let target_used = shard
+                    .used
+                    .checked_sub(old_size)
+                    .and_then(|used| used.checked_add(shard.accounted_entry_size(&key, &value)))
+                    .ok_or(StoreError::Oom)?;
+                let protected = [key.clone()];
+                let victims = shard
+                    .eviction_plan(target_used, &protected, budget, self.eviction)
+                    .ok_or(StoreError::Oom)?;
+                for victim in &victims {
+                    shard.remove(victim);
+                }
+                victims
+            } else {
+                Vec::new()
+            }
+        };
+        if !victims.is_empty() {
+            txn.effects.push(Effect::Del(victims.clone()));
+            self.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        if replace {
+            txn.del(std::slice::from_ref(&key), now);
+        }
+
+        match value {
+            Value::Str(value) => {
+                txn.set(key.clone(), value, SetOpts::default(), now)?;
+            }
+            Value::Hash(fields) => {
+                let fields: Vec<_> = fields.into_iter().collect();
+                for chunk in fields.chunks(1024) {
+                    txn.hset(key.clone(), chunk.to_vec(), now)?;
+                }
+            }
+            Value::List(values) => {
+                let values: Vec<_> = values.into_iter().collect();
+                for chunk in values.chunks(1024) {
+                    txn.list_push(key.clone(), chunk.to_vec(), ListSide::Right, false, now)?;
+                }
+            }
+            Value::ZSet(zset) => {
+                let pairs = zset
+                    .ordered()
+                    .into_iter()
+                    .map(|(member, score)| (score, member))
+                    .collect::<Vec<_>>();
+                for chunk in pairs.chunks(1024) {
+                    txn.zadd(key.clone(), chunk, ZAddOptions::default(), now)?;
+                }
+            }
+            Value::Stream(stream) => {
+                let now_ms = clock().unix_ms(now);
+                for (id, fields) in &stream.entries {
+                    txn.stream_add(
+                        key.clone(),
+                        StreamIdSpec::Explicit(*id),
+                        fields.clone(),
+                        now_ms,
+                        now,
+                    )?;
+                }
+                if stream.entries.is_empty() && stream.groups.is_empty() {
+                    let temporary = Bytes::from_static(b"\0kvd-restore-empty");
+                    txn.stream_create_group(
+                        key.clone(),
+                        temporary.clone(),
+                        StreamId::ZERO,
+                        None,
+                        true,
+                        now,
+                    )?;
+                    txn.stream_group_destroy(&key, &temporary, now)?;
+                }
+                for (group_name, group) in &stream.groups {
+                    txn.stream_create_group(
+                        key.clone(),
+                        group_name.clone(),
+                        group.last_delivered,
+                        group.entries_read,
+                        true,
+                        now,
+                    )?;
+                    for consumer_name in group.consumers.keys() {
+                        txn.stream_create_consumer(
+                            &key,
+                            group_name,
+                            consumer_name.clone(),
+                            now_ms,
+                            now,
+                        )?;
+                    }
+                    for (id, pending) in &group.pel {
+                        txn.stream_claim_set(
+                            &key,
+                            group_name,
+                            pending.consumer.clone(),
+                            pending.delivery_ms,
+                            &[(*id, pending.count)],
+                            true,
+                            now,
+                        )?;
+                    }
+                    txn.stream_group_set_id(
+                        &key,
+                        group_name,
+                        group.last_delivered,
+                        group.entries_read,
+                        now,
+                    )?;
+                    for (consumer_name, consumer) in &group.consumers {
+                        txn.stream_restore_consumer_state(
+                            &key,
+                            group_name,
+                            consumer_name,
+                            consumer.seen_ms,
+                            consumer.active_ms,
+                            now,
+                        )?;
+                    }
+                }
+                txn.stream_restore_metadata(
+                    &key,
+                    stream.last_id,
+                    stream.entries_added,
+                    stream.max_deleted_id,
+                    now,
+                )?;
+            }
+        }
+        if let Some(expires_at) = expires_at {
+            txn.expire_at(&key, clock().instant(expires_at), now);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     fn deadlines(&self) -> usize {
         self.shards.iter().map(|s| s.0.lock().deadlines.len()).sum()
+    }
+
+    #[cfg(test)]
+    fn check_invariants(&self) {
+        for (shard_id, shard) in self.shards.iter().enumerate() {
+            let shard = shard.0.lock();
+            assert_eq!(shard.keys.len(), shard.map.len());
+            assert!(shard.map.keys().all(|key| self.shard_of(key) == shard_id));
+            let used: usize = shard
+                .map
+                .iter()
+                .map(|(key, entry)| shard.accounted_entry_size(key, &entry.val))
+                .sum();
+            assert_eq!(shard.used, used);
+            if let Some(slot_keys) = &shard.slot_keys {
+                let mut expected: HashMap<u16, HashSet<Bytes>> = HashMap::new();
+                for key in shard.map.keys() {
+                    expected
+                        .entry(key_slot(key))
+                        .or_default()
+                        .insert(key.clone());
+                }
+                assert_eq!(slot_keys, &expected);
+            }
+            for (key, entry) in &shard.map {
+                assert_eq!(shard.keys[entry.slot as usize], *key);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn check_budget(&self) {
+        if let Some(budget) = self.budget {
+            for shard in &self.shards {
+                let shard = shard.0.lock();
+                assert!(
+                    shard.used <= budget,
+                    "shard used {} exceeds budget {budget}",
+                    shard.used
+                );
+            }
+        }
     }
 }
 
@@ -474,12 +4759,1795 @@ impl Multi<'_> {
     /// The locked shard holding the `i`-th key.
     fn shard(&mut self, i: usize) -> &mut Shard {
         let want = self.idx[i];
+        self.shard_id(want)
+    }
+
+    fn shard_id(&mut self, want: usize) -> &mut Shard {
         let at = self
             .guards
             .binary_search_by_key(&want, |(i, _)| *i)
             .expect("locked");
         &mut self.guards[at].1
     }
+}
+
+pub struct Txn<'a> {
+    store: &'a Store,
+    locked: Multi<'a>,
+    effects: Vec<Effect>,
+}
+
+impl Txn<'_> {
+    pub fn get(&mut self, key: &[u8], now: Instant) -> Option<Bytes> {
+        self.get_checked(key, now).ok().flatten()
+    }
+
+    pub fn get_checked(&mut self, key: &[u8], now: Instant) -> Result<Option<Bytes>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .get(store, key, now, &mut sink)
+    }
+
+    pub fn key_type(&mut self, key: &[u8], now: Instant) -> Option<ValueType> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .key_type(store, key, now, &mut sink)
+    }
+
+    pub fn with_stream<T>(
+        &mut self,
+        key: &[u8],
+        now: Instant,
+        f: impl FnOnce(Option<&Stream>) -> T,
+    ) -> Result<T, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Ok(f(None));
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Stream(stream) => Ok(f(Some(stream))),
+            _ => Err(StoreError::WrongType),
+        }
+    }
+
+    pub fn stream_add(
+        &mut self,
+        key: Bytes,
+        spec: StreamIdSpec,
+        fields: Box<[(Bytes, Bytes)]>,
+        now_ms: u64,
+        now: Instant,
+    ) -> Result<StreamId, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(&key));
+        if shard.live(&key, now, store, &mut sink).is_some() {
+            let id = match shard.map.get(&key).map(|entry| &entry.val) {
+                Some(Value::Stream(stream)) => stream.resolve_id(spec, now_ms),
+                Some(_) => return Err(StoreError::WrongType),
+                None => unreachable!("live stream key disappeared under its shard lock"),
+            }
+            .map_err(|error| match error {
+                AddError::Invalid => StoreError::InvalidStreamId,
+                AddError::NotGreater => StoreError::StreamIdNotGreater,
+            })?;
+            let growth = 16
+                + Stream::ENTRY_OVERHEAD
+                + fields
+                    .iter()
+                    .map(|(field, value)| field.len() + value.len())
+                    .sum::<usize>();
+            shard.ensure_growth(store, &key, growth, &mut sink)?;
+            let entry = shard.map.get_mut(&key).expect("live stream key");
+            let Value::Stream(stream) = &mut entry.val else {
+                unreachable!("stream type changed under its shard lock");
+            };
+            stream
+                .add(id, fields.clone())
+                .expect("resolved id is increasing");
+            entry.last_access = now;
+            shard.used += growth;
+            shard.bump_watch(&key);
+            sink.stream(
+                store,
+                Effect::XAdd {
+                    key,
+                    id,
+                    fields: fields.into_vec(),
+                },
+            );
+            Ok(id)
+        } else {
+            let mut stream = Stream::default();
+            let id = stream
+                .resolve_id(spec, now_ms)
+                .map_err(|error| match error {
+                    AddError::Invalid => StoreError::InvalidStreamId,
+                    AddError::NotGreater => StoreError::StreamIdNotGreater,
+                })?;
+            stream
+                .add(id, fields.clone())
+                .expect("resolved id is increasing");
+            let value = Value::Stream(Box::new(stream));
+            let growth = shard.accounted_entry_size(&key, &value);
+            shard.ensure_growth(store, &key, growth, &mut sink)?;
+            sink.stream(
+                store,
+                Effect::XAdd {
+                    key: key.clone(),
+                    id,
+                    fields: fields.into_vec(),
+                },
+            );
+            shard.insert(key, value, None, now);
+            Ok(id)
+        }
+    }
+
+    pub fn stream_delete_ids(
+        &mut self,
+        key: &[u8],
+        ids: &[StreamId],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let deleted = ids
+            .iter()
+            .copied()
+            .filter(|id| stream.entries.contains_key(id))
+            .collect::<Vec<_>>();
+        if deleted.is_empty() {
+            return Ok(0);
+        }
+        let old_size = deleted
+            .iter()
+            .map(|id| {
+                let fields = &stream.entries[id];
+                16 + Stream::ENTRY_OVERHEAD
+                    + fields
+                        .iter()
+                        .map(|(field, value)| field.len() + value.len())
+                        .sum::<usize>()
+                    + stream
+                        .groups
+                        .values()
+                        .filter(|group| group.pel.contains_key(id))
+                        .count()
+                        * Stream::PEL_OVERHEAD
+            })
+            .sum::<usize>();
+        let entry = shard.map.get_mut(key).expect("live stream");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        stream.delete(&deleted);
+        shard.used -= old_size;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XDel {
+                key: Bytes::copy_from_slice(key),
+                ids: deleted.clone(),
+            },
+        );
+        Ok(deleted.len())
+    }
+
+    pub fn stream_create_group(
+        &mut self,
+        key: Bytes,
+        group_name: Bytes,
+        id: StreamId,
+        entries_read: Option<u64>,
+        mkstream: bool,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(&key));
+        let exists = shard.live(&key, now, store, &mut sink).is_some();
+        if !exists && !mkstream {
+            return Err(StoreError::NoSuchKey);
+        }
+        if exists {
+            match shard.map.get(&key).map(|entry| &entry.val) {
+                Some(Value::Stream(stream)) if stream.groups.contains_key(&group_name) => {
+                    return Ok(false)
+                }
+                Some(Value::Stream(_)) => {}
+                Some(_) => return Err(StoreError::WrongType),
+                None => unreachable!("live key disappeared under its shard lock"),
+            }
+        }
+        let growth = if exists {
+            group_name.len() + Stream::GROUP_OVERHEAD
+        } else {
+            key.len()
+                + ENTRY_OVERHEAD
+                + usize::from(shard.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD
+                + group_name.len()
+                + Stream::GROUP_OVERHEAD
+        };
+        shard.ensure_growth(store, &key, growth, &mut sink)?;
+        if !exists {
+            shard.insert(key.clone(), Value::Stream(Box::default()), None, now);
+        }
+        let entry = shard.map.get_mut(&key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let entries_read = entries_read.or_else(|| {
+            (stream.max_deleted_id == StreamId::ZERO)
+                .then(|| stream.entries.range(..=id).count() as u64)
+        });
+        stream.groups.insert(
+            group_name.clone(),
+            Group {
+                last_delivered: id,
+                entries_read,
+                ..Group::default()
+            },
+        );
+        shard.used += group_name.len() + Stream::GROUP_OVERHEAD;
+        shard.bump_watch(&key);
+        sink.stream(
+            store,
+            Effect::XGroupCreate {
+                key,
+                group: group_name,
+                id,
+                entries_read,
+                mkstream,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn stream_group_set_id(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        id: StreamId,
+        entries_read: Option<u64>,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &mut entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get_mut(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        group.last_delivered = id;
+        group.entries_read = entries_read;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XGroupSetId {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                id,
+                entries_read,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn stream_restore_metadata(
+        &mut self,
+        key: &[u8],
+        last_id: StreamId,
+        entries_added: u64,
+        max_deleted_id: StreamId,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        stream.last_id = last_id;
+        stream.entries_added = entries_added;
+        stream.max_deleted_id = max_deleted_id;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XStreamMeta {
+                key: Bytes::copy_from_slice(key),
+                last_id,
+                entries_added,
+                max_deleted_id,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn stream_restore_consumer_state(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: &[u8],
+        seen_ms: u64,
+        active_ms: u64,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(consumer) = stream
+            .groups
+            .get_mut(group_name)
+            .and_then(|group| group.consumers.get_mut(consumer_name))
+        else {
+            return Err(StoreError::NoGroup);
+        };
+        consumer.seen_ms = seen_ms;
+        consumer.active_ms = active_ms;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XConsumerState {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: Bytes::copy_from_slice(consumer_name),
+                seen_ms,
+                active_ms,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn stream_group_destroy(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Ok(false);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Ok(false);
+        };
+        let removed_size = group_name.len()
+            + Stream::GROUP_OVERHEAD
+            + group.pel.len() * Stream::PEL_OVERHEAD
+            + group
+                .consumers
+                .keys()
+                .map(|name| name.len() + Stream::CONSUMER_OVERHEAD)
+                .sum::<usize>();
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        stream.groups.remove(group_name);
+        shard.used -= removed_size;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XGroupDestroy {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn stream_create_consumer(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        now_ms: u64,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        if group.consumers.contains_key(&consumer_name) {
+            return Ok(false);
+        }
+        shard.ensure_growth(
+            store,
+            key,
+            consumer_name.len() + Stream::CONSUMER_OVERHEAD,
+            &mut sink,
+        )?;
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        stream
+            .groups
+            .get_mut(group_name)
+            .expect("group exists")
+            .consumers
+            .insert(
+                consumer_name.clone(),
+                Consumer {
+                    seen_ms: now_ms,
+                    active_ms: now_ms,
+                    ..Consumer::default()
+                },
+            );
+        shard.used += consumer_name.len() + Stream::CONSUMER_OVERHEAD;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XConsumerCreate {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: consumer_name,
+                now_ms,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn stream_delete_consumer(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: &[u8],
+        now: Instant,
+    ) -> Result<Option<usize>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        let Some(consumer) = group.consumers.get(consumer_name) else {
+            return Ok(None);
+        };
+        let pending = consumer.pel.len();
+        let removed =
+            pending * Stream::PEL_OVERHEAD + consumer_name.len() + Stream::CONSUMER_OVERHEAD;
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let group = stream.groups.get_mut(group_name).expect("group exists");
+        let consumer = group
+            .consumers
+            .remove(consumer_name)
+            .expect("consumer exists");
+        for id in consumer.pel {
+            group.pel.remove(&id);
+        }
+        shard.used -= removed;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XConsumerDel {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: Bytes::copy_from_slice(consumer_name),
+            },
+        );
+        Ok(Some(pending))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_deliver(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        ids: &[StreamId],
+        now_ms: u64,
+        last_delivered: StreamId,
+        entries_read: Option<u64>,
+        now: Instant,
+    ) -> Result<Vec<StreamId>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        let ids = ids
+            .iter()
+            .copied()
+            .filter(|id| stream.entries.contains_key(id))
+            .collect::<Vec<_>>();
+        let new_consumer = !group.consumers.contains_key(&consumer_name);
+        let new_pending = ids.iter().filter(|id| !group.pel.contains_key(id)).count();
+        let growth = usize::from(new_consumer) * (consumer_name.len() + Stream::CONSUMER_OVERHEAD)
+            + new_pending * Stream::PEL_OVERHEAD;
+        shard.ensure_growth(store, key, growth, &mut sink)?;
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let group = stream.groups.get_mut(group_name).expect("group exists");
+        if new_consumer {
+            group.consumers.insert(
+                consumer_name.clone(),
+                Consumer {
+                    seen_ms: now_ms,
+                    active_ms: now_ms,
+                    ..Consumer::default()
+                },
+            );
+        }
+        for id in &ids {
+            if let Some(pending) = group.pel.get(id) {
+                if let Some(owner) = group.consumers.get_mut(&pending.consumer) {
+                    owner.pel.remove(id);
+                }
+            }
+            let count = group.pel.get(id).map_or(1, |pending| pending.count + 1);
+            group.pel.insert(
+                *id,
+                Pending {
+                    consumer: consumer_name.clone(),
+                    delivery_ms: now_ms,
+                    count,
+                },
+            );
+            group
+                .consumers
+                .get_mut(&consumer_name)
+                .expect("consumer exists")
+                .pel
+                .insert(*id);
+        }
+        let consumer = group
+            .consumers
+            .get_mut(&consumer_name)
+            .expect("consumer exists");
+        consumer.seen_ms = now_ms;
+        consumer.active_ms = now_ms;
+        group.last_delivered = last_delivered;
+        group.entries_read = entries_read;
+        shard.used += growth;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XDeliver {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: consumer_name,
+                now_ms,
+                last_delivered,
+                entries_read,
+                ids: ids.clone(),
+            },
+        );
+        Ok(ids)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_claim_set(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        delivery_ms: u64,
+        ids: &[(StreamId, u64)],
+        force: bool,
+        now: Instant,
+    ) -> Result<Vec<StreamId>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        let ids = ids
+            .iter()
+            .filter(|(id, _)| {
+                group.pel.contains_key(id) || (force && stream.entries.contains_key(id))
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let new_consumer = !group.consumers.contains_key(&consumer_name);
+        let new_pending = ids
+            .iter()
+            .filter(|(id, _)| !group.pel.contains_key(id))
+            .count();
+        let growth = usize::from(new_consumer) * (consumer_name.len() + Stream::CONSUMER_OVERHEAD)
+            + new_pending * Stream::PEL_OVERHEAD;
+        shard.ensure_growth(store, key, growth, &mut sink)?;
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let group = stream.groups.get_mut(group_name).expect("group exists");
+        if new_consumer {
+            group
+                .consumers
+                .insert(consumer_name.clone(), Consumer::default());
+        }
+        for (id, count) in &ids {
+            if let Some(pending) = group.pel.get_mut(id) {
+                if let Some(owner) = group.consumers.get_mut(&pending.consumer) {
+                    owner.pel.remove(id);
+                }
+                pending.consumer = consumer_name.clone();
+                pending.delivery_ms = delivery_ms;
+                pending.count = *count;
+            } else {
+                group.pel.insert(
+                    *id,
+                    Pending {
+                        consumer: consumer_name.clone(),
+                        delivery_ms,
+                        count: *count,
+                    },
+                );
+            }
+            group
+                .consumers
+                .get_mut(&consumer_name)
+                .expect("consumer exists")
+                .pel
+                .insert(*id);
+        }
+        let consumer = group
+            .consumers
+            .get_mut(&consumer_name)
+            .expect("consumer exists");
+        consumer.seen_ms = delivery_ms;
+        consumer.active_ms = delivery_ms;
+        shard.used += growth;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XClaimSet {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: consumer_name,
+                delivery_ms,
+                ids: ids.clone(),
+            },
+        );
+        Ok(ids.into_iter().map(|(id, _)| id).collect())
+    }
+
+    pub fn stream_ack(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        ids: &[StreamId],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Ok(0);
+        };
+        let acked = ids
+            .iter()
+            .filter(|id| group.pel.contains_key(id))
+            .copied()
+            .collect::<Vec<_>>();
+        if acked.is_empty() {
+            return Ok(0);
+        }
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let group = stream.groups.get_mut(group_name).expect("group exists");
+        for id in &acked {
+            if let Some(pending) = group.pel.remove(id) {
+                if let Some(consumer) = group.consumers.get_mut(&pending.consumer) {
+                    consumer.pel.remove(id);
+                }
+            }
+        }
+        shard.used -= acked.len() * Stream::PEL_OVERHEAD;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XAck {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                ids: acked.clone(),
+            },
+        );
+        Ok(acked.len())
+    }
+
+    pub fn hget(
+        &mut self,
+        key: &[u8],
+        field: &[u8],
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .hget(store, key, field, now, &mut sink)
+    }
+
+    pub fn hmget(
+        &mut self,
+        key: &[u8],
+        fields: &[Bytes],
+        now: Instant,
+    ) -> Result<Vec<Option<Bytes>>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .hmget(store, key, fields, now, &mut sink)
+    }
+
+    pub fn hgetall(&mut self, key: &[u8], now: Instant) -> Result<Vec<(Bytes, Bytes)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .hgetall(store, key, now, &mut sink)
+    }
+
+    pub fn hlen(&mut self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .hlen(store, key, now, &mut sink)
+    }
+
+    pub fn hexists(&mut self, key: &[u8], field: &[u8], now: Instant) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .hexists(store, key, field, now, &mut sink)
+    }
+
+    pub fn hset(
+        &mut self,
+        key: Bytes,
+        fields: Vec<(Bytes, Bytes)>,
+        now: Instant,
+    ) -> Result<i64, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(&key))
+            .hset(store, key, fields, false, now, &mut sink)
+            .map(|(added, _)| added)
+    }
+
+    pub fn hsetnx(
+        &mut self,
+        key: Bytes,
+        field: Bytes,
+        val: Bytes,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(&key))
+            .hset(store, key, vec![(field, val)], true, now, &mut sink)
+            .map(|(_, inserted)| inserted)
+    }
+
+    pub fn hdel(&mut self, key: &[u8], fields: &[Bytes], now: Instant) -> Result<i64, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .hdel(store, key, fields, now, &mut sink)
+    }
+
+    pub fn hincrby(
+        &mut self,
+        key: Bytes,
+        field: Bytes,
+        delta: i64,
+        now: Instant,
+    ) -> Result<i64, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(&key))
+            .hincrby(store, key, field, delta, now, &mut sink)
+    }
+
+    pub fn hincrbyfloat(
+        &mut self,
+        key: Bytes,
+        field: Bytes,
+        delta: f64,
+        now: Instant,
+    ) -> Result<Bytes, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(&key))
+            .hincrbyfloat(store, key, field, delta, now, &mut sink)
+    }
+
+    pub fn zadd(
+        &mut self,
+        key: Bytes,
+        pairs: &[(f64, Bytes)],
+        options: ZAddOptions,
+        now: Instant,
+    ) -> Result<ZAddResult, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(&key))
+            .zadd(store, key, pairs, options, now, &mut sink)
+    }
+
+    pub fn zrem(&mut self, key: &[u8], members: &[Bytes], now: Instant) -> Result<i64, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .zrem(store, key, members, now, &mut sink)
+    }
+
+    pub fn zpop(
+        &mut self,
+        key: &[u8],
+        count: usize,
+        min: bool,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .zpop(store, key, count, min, now, &mut sink)
+    }
+
+    pub fn zcard(&mut self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, ZSet::len)?
+            .unwrap_or(0))
+    }
+
+    pub fn zscore(
+        &mut self,
+        key: &[u8],
+        member: &[u8],
+        now: Instant,
+    ) -> Result<Option<f64>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, |zset| zset.score(member))?
+            .flatten())
+    }
+
+    pub fn zrank(
+        &mut self,
+        key: &[u8],
+        member: &[u8],
+        reverse: bool,
+        now: Instant,
+    ) -> Result<Option<u32>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let rank = self.locked.shard_id(store.shard_of(key)).with_zset(
+            store,
+            key,
+            now,
+            &mut sink,
+            |zset| {
+                zset.rank(member).map(|rank| {
+                    if reverse {
+                        zset.len() as u32 - rank - 1
+                    } else {
+                        rank
+                    }
+                })
+            },
+        )?;
+        Ok(rank.flatten())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_score(
+        &mut self,
+        key: &[u8],
+        min: f64,
+        min_exclusive: bool,
+        max: f64,
+        max_exclusive: bool,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, |zset| {
+                zset.score_range(
+                    min,
+                    min_exclusive,
+                    max,
+                    max_exclusive,
+                    reverse,
+                    offset,
+                    limit,
+                )
+            })?
+            .unwrap_or_default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_rank(
+        &mut self,
+        key: &[u8],
+        start: u32,
+        stop: u32,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, |zset| {
+                zset.range_by_rank(start, stop, reverse, offset, limit)
+            })?
+            .unwrap_or_default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_lex(
+        &mut self,
+        key: &[u8],
+        min: Option<(Bytes, bool)>,
+        max: Option<(Bytes, bool)>,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, |zset| {
+                zset.lex_range(
+                    min.as_ref()
+                        .map(|(value, exclusive)| (&value[..], *exclusive)),
+                    max.as_ref()
+                        .map(|(value, exclusive)| (&value[..], *exclusive)),
+                    reverse,
+                    offset,
+                    limit,
+                )
+            })?
+            .unwrap_or_default())
+    }
+
+    pub fn list_push(
+        &mut self,
+        key: Bytes,
+        values: Vec<Bytes>,
+        side: ListSide,
+        only_existing: bool,
+        now: Instant,
+    ) -> Result<Option<usize>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked.shard_id(store.shard_of(&key)).list_push(
+            store,
+            key,
+            values,
+            side,
+            only_existing,
+            now,
+            &mut sink,
+        )
+    }
+
+    pub fn list_pop(
+        &mut self,
+        key: &[u8],
+        count: usize,
+        side: ListSide,
+        now: Instant,
+    ) -> Result<Option<Vec<Bytes>>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_pop(store, key, count, side, now, &mut sink)
+    }
+
+    pub fn list_len(&mut self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_len(store, key, now, &mut sink)
+    }
+
+    pub fn list_range(
+        &mut self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+    ) -> Result<Vec<Bytes>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_range(store, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_index(
+        &mut self,
+        key: &[u8],
+        index: i64,
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_index(store, key, index, now, &mut sink)
+    }
+
+    pub fn list_set(
+        &mut self,
+        key: &[u8],
+        index: i64,
+        value: Bytes,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_set(store, key, index, value, now, &mut sink)
+    }
+
+    pub fn list_trim(
+        &mut self,
+        key: &[u8],
+        start: i64,
+        stop: i64,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_trim(store, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_rem(
+        &mut self,
+        key: &[u8],
+        count: i64,
+        value: &[u8],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_rem(store, key, count, value, now, &mut sink)
+    }
+
+    pub fn list_move(
+        &mut self,
+        src: &[u8],
+        dst: &[u8],
+        from: ListSide,
+        to: ListSide,
+        now: Instant,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let store = self.store;
+        let src_id = store.shard_of(src);
+        let dst_id = store.shard_of(dst);
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        if src == dst {
+            let shard = self.locked.shard_id(src_id);
+            let Some(entry) = shard.live(src, now, store, &mut sink) else {
+                return Ok(None);
+            };
+            let restore_exp = match &entry.val {
+                Value::List(elements) if elements.len() == 1 => {
+                    entry.exp.map(|at| clock().unix_ms(at))
+                }
+                _ => None,
+            };
+            let Value::List(elements) = &mut entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            let value = match from {
+                ListSide::Left => elements.pop_front(),
+                ListSide::Right => elements.pop_back(),
+            };
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            match to {
+                ListSide::Left => elements.push_front(value.clone()),
+                ListSide::Right => elements.push_back(value.clone()),
+            }
+            entry.last_access = now;
+            shard.bump_watch(src);
+            sink.list_move(store, src, dst, from, to, &value, restore_exp);
+            return Ok(Some(value));
+        }
+
+        let (value, source_len) = {
+            let shard = self.locked.shard_id(src_id);
+            let Some(entry) = shard.live(src, now, store, &mut sink) else {
+                return Ok(None);
+            };
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            (
+                match from {
+                    ListSide::Left => elements.front().cloned(),
+                    ListSide::Right => elements.back().cloned(),
+                },
+                elements.len(),
+            )
+        };
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let dest_exists = {
+            let shard = self.locked.shard_id(dst_id);
+            if let Some(entry) = shard.live(dst, now, store, &mut sink) {
+                if !matches!(&entry.val, Value::List(_)) {
+                    return Err(StoreError::WrongType);
+                }
+                true
+            } else {
+                false
+            }
+        };
+        let target_used = {
+            let shard = self.locked.shard_id(dst_id);
+            let add = value
+                .len()
+                .checked_add(LIST_ELEMENT_OVERHEAD)
+                .and_then(|size| {
+                    if dest_exists {
+                        Some(size)
+                    } else {
+                        dst.len()
+                            .checked_add(ENTRY_OVERHEAD)
+                            .and_then(|entry| {
+                                entry.checked_add(
+                                    usize::from(shard.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD,
+                                )
+                            })
+                            .and_then(|entry| entry.checked_add(size))
+                    }
+                })
+                .ok_or(StoreError::Oom)?;
+            let reduction = if src_id == dst_id {
+                value
+                    .len()
+                    .checked_add(LIST_ELEMENT_OVERHEAD)
+                    .and_then(|size| {
+                        if source_len == 1 && src != dst {
+                            src.len()
+                                .checked_add(ENTRY_OVERHEAD)
+                                .and_then(|entry| {
+                                    entry.checked_add(
+                                        usize::from(shard.slot_keys.is_some())
+                                            * SLOT_INDEX_OVERHEAD,
+                                    )
+                                })
+                                .and_then(|entry| size.checked_add(entry))
+                        } else {
+                            Some(size)
+                        }
+                    })
+                    .ok_or(StoreError::Oom)?
+            } else {
+                0
+            };
+            shard
+                .used
+                .checked_add(add)
+                .and_then(|used| used.checked_sub(reduction))
+                .ok_or(StoreError::Oom)?
+        };
+        let protected = [Bytes::copy_from_slice(src), Bytes::copy_from_slice(dst)];
+        let victims = {
+            let shard = self.locked.shard_id(dst_id);
+            if let Some(budget) = store.budget {
+                shard
+                    .eviction_plan(target_used, &protected, budget, store.eviction)
+                    .ok_or(StoreError::Oom)?
+            } else {
+                Vec::new()
+            }
+        };
+        if !victims.is_empty() {
+            sink.del(store, &victims);
+            let shard = self.locked.shard_id(dst_id);
+            for victim in &victims {
+                shard.remove(victim);
+            }
+            store.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.list_move(store, src, dst, from, to, &value, None);
+        {
+            let shard = self.locked.shard_id(src_id);
+            if source_len == 1 {
+                shard.remove(src);
+            } else {
+                let entry = shard.map.get_mut(src).expect("source list remained live");
+                let Value::List(elements) = &mut entry.val else {
+                    unreachable!("source list type changed while shards were locked");
+                };
+                match from {
+                    ListSide::Left => {
+                        elements.pop_front();
+                    }
+                    ListSide::Right => {
+                        elements.pop_back();
+                    }
+                }
+                entry.last_access = now;
+                shard.used -= value.len() + LIST_ELEMENT_OVERHEAD;
+                shard.bump_watch(src);
+            }
+        }
+        {
+            let shard = self.locked.shard_id(dst_id);
+            match shard.map.get_mut(dst) {
+                Some(entry) => {
+                    let Value::List(elements) = &mut entry.val else {
+                        unreachable!("destination list type changed while shards were locked");
+                    };
+                    match to {
+                        ListSide::Left => elements.push_front(value.clone()),
+                        ListSide::Right => elements.push_back(value.clone()),
+                    }
+                    entry.last_access = now;
+                    shard.used += value.len() + LIST_ELEMENT_OVERHEAD;
+                    shard.bump_watch(dst);
+                }
+                None => {
+                    let mut elements = VecDeque::new();
+                    elements.push_back(value.clone());
+                    shard.insert(dst.to_vec().into(), Value::List(elements), None, now);
+                }
+            }
+        }
+        Ok(Some(value))
+    }
+
+    pub fn set(
+        &mut self,
+        key: Bytes,
+        val: Bytes,
+        opts: SetOpts,
+        now: Instant,
+    ) -> Result<(bool, Option<Bytes>), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(&key))
+            .set(store, key, val, opts, now, &mut sink)
+    }
+
+    pub fn incr_by(&mut self, key: &[u8], delta: i64, now: Instant) -> Result<i64, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .incr_by(store, key, delta, now, &mut sink)
+    }
+
+    pub fn del<K: AsRef<[u8]>>(&mut self, keys: &[K], now: Instant) -> i64 {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let mut gone = Vec::new();
+        for key in keys {
+            let key = key.as_ref();
+            if self
+                .locked
+                .shard_id(store.shard_of(key))
+                .del_key(store, key, now, &mut sink)
+            {
+                gone.push(Bytes::copy_from_slice(key));
+            }
+        }
+        sink.del(store, &gone);
+        gone.len() as i64
+    }
+
+    pub fn exists<K: AsRef<[u8]>>(&mut self, keys: &[K], now: Instant) -> i64 {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        keys.iter()
+            .filter(|key| {
+                self.locked.shard_id(store.shard_of(key.as_ref())).exists(
+                    store,
+                    key.as_ref(),
+                    now,
+                    &mut sink,
+                )
+            })
+            .count() as i64
+    }
+
+    pub fn mget<K: AsRef<[u8]>>(&mut self, keys: &[K], now: Instant) -> Vec<Option<Bytes>> {
+        self.mget_checked(keys, now)
+            .unwrap_or_else(|_| vec![None; keys.len()])
+    }
+
+    pub fn mget_checked<K: AsRef<[u8]>>(
+        &mut self,
+        keys: &[K],
+        now: Instant,
+    ) -> Result<Vec<Option<Bytes>>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        keys.iter()
+            .map(|key| {
+                self.locked.shard_id(store.shard_of(key.as_ref())).mget(
+                    store,
+                    key.as_ref(),
+                    now,
+                    &mut sink,
+                )
+            })
+            .collect()
+    }
+
+    pub fn mset(&mut self, pairs: Vec<(Bytes, Bytes)>, now: Instant) -> Result<(), StoreError> {
+        if pairs.is_empty() {
+            return Ok(());
+        }
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        store.mset_locked(&mut self.locked, pairs, now, &mut sink)
+    }
+
+    pub fn expire_at(&mut self, key: &[u8], at: Instant, now: Instant) -> bool {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .expire_at(store, key, at, now, &mut sink)
+    }
+
+    pub fn persist(&mut self, key: &[u8], now: Instant) -> bool {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .persist(store, key, now, &mut sink)
+    }
+
+    pub fn ttl(&mut self, key: &[u8], now: Instant) -> Ttl {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .ttl(store, key, now, &mut sink)
+    }
+
+    pub fn flush(&mut self) {
+        assert_eq!(self.locked.guards.len(), self.store.shards.len());
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        sink.flush(self.store);
+        for (_, shard) in &mut self.locked.guards {
+            shard.clear();
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        assert_eq!(self.locked.guards.len(), self.store.shards.len());
+        self.locked
+            .guards
+            .iter()
+            .map(|(_, shard)| shard.len())
+            .sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn used_memory(&self) -> usize {
+        assert_eq!(self.locked.guards.len(), self.store.shards.len());
+        self.locked.guards.iter().map(|(_, shard)| shard.used).sum()
+    }
+
+    pub fn digest(&self) -> (usize, u64) {
+        assert_eq!(self.locked.guards.len(), self.store.shards.len());
+        let (mut count, mut digest) = (0, 0u64);
+        for (_, shard) in &self.locked.guards {
+            for (key, entry) in &shard.map {
+                digest ^= digest_entry(key, &entry.val, entry.exp.map(|at| clock().unix_ms(at)));
+                count += 1;
+            }
+        }
+        (count, digest)
+    }
+
+    pub fn watches_valid(&mut self, tokens: &[WatchToken]) -> bool {
+        tokens.iter().all(|token| {
+            self.locked
+                .shard_id(token.shard)
+                .watches
+                .get(&token.key)
+                .is_some_and(|slot| slot.version == token.version)
+        })
+    }
+
+    pub fn unwatch(&mut self, tokens: &[WatchToken]) {
+        for token in tokens {
+            self.locked.shard_id(token.shard).unwatch(&token.key);
+        }
+    }
+
+    fn apply_record(&mut self, effects: &[Effect]) {
+        let now = Instant::now();
+        let mut journal_effects = Vec::with_capacity(effects.len());
+        for effect in effects {
+            match effect {
+                Effect::Set { key, val, exp } => {
+                    self.locked.shard_id(self.store.shard_of(key)).insert(
+                        key.clone(),
+                        Value::Str(val.clone()),
+                        exp.map(|ms| clock().instant(ms)),
+                        now,
+                    )
+                }
+                Effect::MSet(pairs) => {
+                    for (key, val) in pairs {
+                        self.locked.shard_id(self.store.shard_of(key)).insert(
+                            key.clone(),
+                            Value::Str(val.clone()),
+                            None,
+                            now,
+                        );
+                    }
+                }
+                Effect::HSet { key, fields } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_hset(key.clone(), fields, now),
+                Effect::HDel { key, fields } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_hdel(key, fields),
+                Effect::ZAdd { key, entries } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_zadd(key.clone(), entries, now),
+                Effect::ZRem { key, members } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_zrem(key, members),
+                Effect::ListPush { key, values, left } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_push(key.clone(), values, *left, now),
+                Effect::ListPop { key, count, left } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_pop(key, *count, *left),
+                Effect::ListSet { key, index, value } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_set(key, *index, value),
+                Effect::ListTrim { key, start, stop } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_trim(key, *start, *stop),
+                Effect::ListRem { key, count, value } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_rem(key, *count, value),
+                Effect::XAdd { key, id, fields } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xadd(key.clone(), *id, fields, now),
+                Effect::XDel { key, ids } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xdel(key, ids),
+                Effect::XGroupCreate {
+                    key,
+                    group,
+                    id,
+                    entries_read,
+                    mkstream,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xgroup_create(
+                        key.clone(),
+                        group.clone(),
+                        *id,
+                        *entries_read,
+                        *mkstream,
+                        now,
+                    ),
+                Effect::XGroupSetId {
+                    key,
+                    group,
+                    id,
+                    entries_read,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xgroup_setid(key, group, *id, *entries_read),
+                Effect::XGroupDestroy { key, group } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xgroup_destroy(key, group),
+                Effect::XConsumerCreate {
+                    key,
+                    group,
+                    consumer,
+                    now_ms,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xconsumer_create(key, group, consumer.clone(), *now_ms),
+                Effect::XConsumerDel {
+                    key,
+                    group,
+                    consumer,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xconsumer_del(key, group, consumer),
+                Effect::XDeliver {
+                    key,
+                    group,
+                    consumer,
+                    now_ms,
+                    last_delivered,
+                    entries_read,
+                    ids,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xdeliver(
+                        key,
+                        group,
+                        consumer.clone(),
+                        *now_ms,
+                        *last_delivered,
+                        *entries_read,
+                        ids,
+                    ),
+                Effect::XAck { key, group, ids } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xack(key, group, ids),
+                Effect::XClaimSet {
+                    key,
+                    group,
+                    consumer,
+                    delivery_ms,
+                    ids,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xclaimset(key, group, consumer.clone(), *delivery_ms, ids),
+                Effect::XStreamMeta {
+                    key,
+                    last_id,
+                    entries_added,
+                    max_deleted_id,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xstream_meta(key, *last_id, *entries_added, *max_deleted_id),
+                Effect::XConsumerState {
+                    key,
+                    group,
+                    consumer,
+                    seen_ms,
+                    active_ms,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xconsumer_state(key, group, consumer, *seen_ms, *active_ms),
+                Effect::Del(keys) => {
+                    for key in keys {
+                        let shard = self.locked.shard_id(self.store.shard_of(key));
+                        if shard.map.contains_key(key) {
+                            shard.remove(key);
+                        } else {
+                            shard.bump_watch(key);
+                        }
+                    }
+                }
+                Effect::ExpireAt(key, ms) => {
+                    let at = clock().instant(*ms);
+                    let shard = self.locked.shard_id(self.store.shard_of(key));
+                    if let Some(entry) = shard.map.get_mut(key) {
+                        entry.exp = Some(at);
+                        shard.bump_watch(key);
+                        shard.push_deadline(at, key.clone());
+                    } else {
+                        shard.bump_watch(key);
+                    }
+                }
+                Effect::Persist(key) => {
+                    let shard = self.locked.shard_id(self.store.shard_of(key));
+                    if let Some(entry) = shard.map.get_mut(key) {
+                        entry.exp = None;
+                        shard.bump_watch(key);
+                    } else {
+                        shard.bump_watch(key);
+                    }
+                }
+                Effect::Flush => {
+                    for (_, shard) in &mut self.locked.guards {
+                        shard.clear();
+                    }
+                }
+                Effect::FlushShards(indices) => {
+                    let mut keys = Vec::new();
+                    for (index, shard) in &mut self.locked.guards {
+                        if indices.contains(index) {
+                            keys.extend(shard.map.keys().cloned());
+                            shard.clear();
+                        }
+                    }
+                    if !keys.is_empty() {
+                        journal_effects.push(Effect::Del(keys));
+                    }
+                }
+                Effect::Txn(_) => unreachable!("nested transaction effect"),
+            }
+            if !matches!(effect, Effect::FlushShards(_)) {
+                journal_effects.push(effect.clone());
+            }
+        }
+        self.effects.extend(journal_effects);
+    }
+}
+
+impl Drop for Txn<'_> {
+    fn drop(&mut self) {
+        if !self.effects.is_empty() {
+            self.store.log(|journal| journal.txn(&self.effects));
+        }
+    }
+}
+
+fn normalize_list_index(index: i64, len: usize) -> Option<usize> {
+    let len = i64::try_from(len).ok()?;
+    let index = if index < 0 {
+        len.checked_add(index)?
+    } else {
+        index
+    };
+    (0 <= index && index < len).then_some(index as usize)
+}
+
+fn list_range_bounds(start: i64, stop: i64, len: usize) -> Option<(usize, usize)> {
+    let len = i64::try_from(len).ok()?;
+    if len == 0 {
+        return None;
+    }
+    let start = if start < 0 {
+        len.saturating_add(start)
+    } else {
+        start
+    }
+    .max(0);
+    let stop = if stop < 0 {
+        len.saturating_add(stop)
+    } else {
+        stop
+    }
+    .min(len - 1);
+    (start < len && start <= stop).then_some((start as usize, stop as usize))
 }
 
 pub fn parse_i64(b: &[u8]) -> Option<i64> {
@@ -499,12 +6567,108 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resp::{parse_command, Limits};
+    use proptest::prelude::*;
     use std::sync::Arc;
 
     fn b(s: &str) -> Bytes {
         Bytes::copy_from_slice(s.as_bytes())
     }
+
+    fn string_entry_size(key: &[u8], val: &[u8]) -> usize {
+        Shard::entry_size(key, &Value::Str(Bytes::copy_from_slice(val)))
+    }
     const S: Duration = Duration::from_secs(1);
+
+    #[test]
+    fn journal_append_runs_while_the_touched_shard_is_locked() {
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let store = Arc::new(Store::with_journal(4, journal.clone()));
+        let key = b("journal-lock");
+        let shard = store.shard_of(&key);
+        let observed = Arc::new(AtomicBool::new(false));
+        let hook_store = store.clone();
+        let hook_observed = observed.clone();
+        journal.set_append_hook(Some(Box::new(move || {
+            assert!(hook_store.shards[shard].0.try_lock().is_none());
+            hook_observed.store(true, Relaxed);
+        })));
+
+        store
+            .set(key, b("value"), SetOpts::default(), Instant::now())
+            .unwrap();
+
+        assert!(observed.load(Relaxed));
+        journal.set_append_hook(None);
+    }
+
+    #[test]
+    fn shard_assignment_is_stable_across_store_instances() {
+        let left = Store::new(16);
+        let right = Store::new(16);
+        for i in 0..10_000 {
+            let key = format!("key-{i}");
+            assert_eq!(
+                left.shard_of(key.as_bytes()),
+                right.shard_of(key.as_bytes())
+            );
+        }
+    }
+
+    #[test]
+    fn list_move_is_one_value_carrying_transaction_for_same_or_distinct_keys() {
+        for same_key in [false, true] {
+            let journal = Arc::new(Journal::new());
+            journal.enable_aof();
+            let store = Store::with_journal(4, journal.clone());
+            let src = b("move-src");
+            let dst = if same_key { src.clone() } else { b("move-dst") };
+            store.apply(Effect::ListPush {
+                key: src.clone(),
+                values: vec![b("first"), b("second")],
+                left: false,
+            });
+            let _ = journal.take_aof(Duration::ZERO);
+
+            assert_eq!(
+                store
+                    .list_move(
+                        src.clone(),
+                        dst.clone(),
+                        ListSide::Left,
+                        ListSide::Right,
+                        Instant::now(),
+                    )
+                    .unwrap(),
+                Some(b("first"))
+            );
+            let (mut aof, _) = journal.take_aof(Duration::ZERO);
+            let args = parse_command(&mut aof, &Limits::default())
+                .unwrap()
+                .unwrap();
+            assert_eq!(&args[0][..], b"__TXN");
+            assert_eq!(
+                Effect::parse(&args),
+                Some(Effect::Txn(vec![
+                    Effect::ListPop {
+                        key: src.clone(),
+                        count: 1,
+                        left: true,
+                    },
+                    Effect::ListPush {
+                        key: dst,
+                        values: vec![b("first")],
+                        left: false,
+                    },
+                ]))
+            );
+            assert!(parse_command(&mut aof, &Limits::default())
+                .unwrap()
+                .is_none());
+        }
+        assert!(Effect::parse(&[b("LMOVE"), b("a"), b("b"), b("LEFT"), b("RIGHT")]).is_none());
+    }
 
     #[test]
     fn set_conditions_and_get_old() {
@@ -518,10 +6682,13 @@ mod tests {
             cond: Cond::Xx,
             ..Default::default()
         };
-        assert_eq!(st.set(b("k"), b("1"), xx, t), (false, None));
-        assert_eq!(st.set(b("k"), b("1"), nx, t), (true, None));
-        assert_eq!(st.set(b("k"), b("2"), nx, t), (false, Some(b("1"))));
-        assert_eq!(st.set(b("k"), b("3"), xx, t), (true, Some(b("1"))));
+        assert_eq!(st.set(b("k"), b("1"), xx, t).unwrap(), (false, None));
+        assert_eq!(st.set(b("k"), b("1"), nx, t).unwrap(), (true, None));
+        assert_eq!(
+            st.set(b("k"), b("2"), nx, t).unwrap(),
+            (false, Some(b("1")))
+        );
+        assert_eq!(st.set(b("k"), b("3"), xx, t).unwrap(), (true, Some(b("1"))));
         assert_eq!(st.get(b"k", t), Some(b("3")));
     }
 
@@ -533,7 +6700,7 @@ mod tests {
             expires_at: Some(t + S),
             ..Default::default()
         };
-        st.set(b("k"), b("v"), ttl, t);
+        st.set(b("k"), b("v"), ttl, t).unwrap();
         st.set_replica(true);
         let late = t + 2 * S;
         assert_eq!(st.get(b"k", late), None);
@@ -543,7 +6710,7 @@ mod tests {
         st.apply(Effect::Persist(b("k")));
         assert_eq!(st.get(b"k", late), Some(b("v")));
 
-        st.set(b("k"), b("v"), ttl, t);
+        st.set(b("k"), b("v"), ttl, t).unwrap();
         let before = st.digest();
         assert_eq!(st.get(b"k", late), None);
         assert_eq!(st.digest(), before);
@@ -551,7 +6718,7 @@ mod tests {
         assert_eq!(st.digest(), (0, 0));
 
         // A leader again: expiry is local.
-        st.set(b("k"), b("v"), ttl, t);
+        st.set(b("k"), b("v"), ttl, t).unwrap();
         st.set_replica(false);
         assert_eq!(st.get(b"k", late), None);
         assert_eq!(st.digest(), (0, 0));
@@ -569,13 +6736,14 @@ mod tests {
                 ..Default::default()
             },
             t,
-        );
+        )
+        .unwrap();
         assert_eq!(st.ttl(b"k", t + S), Ttl::Expires(9 * S));
         let keep = SetOpts {
             keep_ttl: true,
             ..Default::default()
         };
-        st.set(b("k"), b("v2"), keep, t);
+        st.set(b("k"), b("v2"), keep, t).unwrap();
         assert_eq!(st.ttl(b"k", t), Ttl::Expires(10 * S));
         assert!(st.persist(b"k", t));
         assert!(!st.persist(b"k", t));
@@ -584,7 +6752,7 @@ mod tests {
         assert_eq!(st.get(b"k", t + 5 * S), None);
         assert_eq!(st.ttl(b"k", t), Ttl::Missing);
         assert_eq!(st.expired_total(), 1);
-        st.set(b("x"), b("v"), SetOpts::default(), t);
+        st.set(b("x"), b("v"), SetOpts::default(), t).unwrap();
         assert!(st.expire_at(b"x", t, t));
         assert_eq!(st.get(b"x", t), None);
     }
@@ -597,10 +6765,10 @@ mod tests {
             expires_at: Some(t + s * S),
             ..Default::default()
         };
-        st.set(b("a"), b("1"), ex(1), t);
-        st.set(b("b"), b("1"), ex(1), t);
-        st.set(b("b"), b("2"), ex(100), t); // stale 1s deadline remains in heap
-        st.set(b("c"), b("1"), ex(1), t);
+        st.set(b("a"), b("1"), ex(1), t).unwrap();
+        st.set(b("b"), b("1"), ex(1), t).unwrap();
+        st.set(b("b"), b("2"), ex(100), t).unwrap(); // stale 1s deadline remains in heap
+        st.set(b("c"), b("1"), ex(1), t).unwrap();
         st.persist(b"c", t);
         assert_eq!(st.sweep(t + 2 * S, 100), 1);
         assert_eq!(st.get(b"a", t), None);
@@ -622,9 +6790,30 @@ mod tests {
                     ..Default::default()
                 },
                 t,
-            );
+            )
+            .unwrap();
         }
         assert!(st.deadlines() <= 1026, "{}", st.deadlines());
+    }
+
+    #[test]
+    fn deadline_heap_rebuild_keeps_newest_expiry() {
+        let st = Store::new(1);
+        let t = Instant::now();
+        for i in 0..=1024u32 {
+            st.set(
+                b("k"),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(t + S + Duration::from_nanos(i.into())),
+                    ..Default::default()
+                },
+                t,
+            )
+            .unwrap();
+        }
+        assert_eq!(st.sweep(t + 2 * S, 2048), 1);
+        assert_eq!(st.get(b"k", t + 2 * S), None);
     }
 
     #[test]
@@ -633,10 +6822,11 @@ mod tests {
         let t = Instant::now();
         assert_eq!(st.incr_by(b"n", 5, t), Ok(5));
         assert_eq!(st.incr_by(b"n", -7, t), Ok(-2));
-        st.set(b("n"), b(&i64::MAX.to_string()), SetOpts::default(), t);
+        st.set(b("n"), b(&i64::MAX.to_string()), SetOpts::default(), t)
+            .unwrap();
         assert_eq!(st.incr_by(b"n", 1, t), Err(StoreError::Overflow));
         for bad in ["x", "", " 1", "+1", "01", "-0", "1.5"] {
-            st.set(b("s"), b(bad), SetOpts::default(), t);
+            st.set(b("s"), b(bad), SetOpts::default(), t).unwrap();
             assert_eq!(
                 st.incr_by(b"s", 1, t),
                 Err(StoreError::NotInteger),
@@ -651,7 +6841,8 @@ mod tests {
                 ..Default::default()
             },
             t,
-        );
+        )
+        .unwrap();
         st.incr_by(b"e", 1, t).unwrap();
         assert_eq!(st.ttl(b"e", t), Ttl::Expires(S));
     }
@@ -663,7 +6854,7 @@ mod tests {
         let pairs: Vec<_> = (0..50)
             .map(|i| (b(&format!("k{i}")), b(&i.to_string())))
             .collect();
-        st.mset(pairs);
+        st.mset(pairs, t).unwrap();
         let keys: Vec<String> = (0..52).map(|i| format!("k{i}")).collect();
         let got = st.mget(&keys, t);
         assert_eq!(got[49], Some(b("49")));
@@ -671,6 +6862,205 @@ mod tests {
         assert_eq!(st.exists(&["k1", "k1", "nope"], t), 2);
         assert_eq!(st.del(&["k1", "k1", "k2", "nope"], t), 2);
         assert_eq!(st.len(), 48);
+    }
+
+    #[test]
+    fn txn_locks_distinct_shards_in_ascending_order() {
+        let st = Store::new(8);
+        let mut first = None;
+        let mut second = None;
+        for i in 0..1000 {
+            let key = b(&format!("k{i}"));
+            let shard = st.shard_of(&key);
+            if let Some((_, first_shard)) = first.as_ref() {
+                if shard != *first_shard {
+                    second = Some((key, shard));
+                    break;
+                }
+            } else {
+                first = Some((key, shard));
+            }
+        }
+        let (first_key, first_shard) = first.unwrap();
+        let (second_key, second_shard) = second.unwrap();
+        let keys = [second_key, first_key];
+        let txn = st.txn(&keys, false);
+        let locked: Vec<_> = txn.locked.guards.iter().map(|(i, _)| *i).collect();
+        assert_eq!(
+            locked,
+            vec![first_shard.min(second_shard), first_shard.max(second_shard)]
+        );
+    }
+
+    #[test]
+    fn txn_is_one_journal_record_and_replays_atomically() {
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let store = Store::with_journal(8, journal.clone());
+        let now = Instant::now();
+        let keys = [b("a"), b("b")];
+        let empty = store.txn(&[], false);
+        drop(empty);
+        assert_eq!(journal.offset(), 0);
+        {
+            let mut txn = store.txn(&keys, false);
+            txn.set(b("a"), b("1"), SetOpts::default(), now).unwrap();
+            txn.incr_by(b"b", 2, now).unwrap();
+        }
+        let (mut bytes, _) = journal.take_aof(Duration::ZERO);
+        let args = parse_command(&mut bytes, &Limits::default())
+            .unwrap()
+            .unwrap();
+        let effect = Effect::parse(&args).unwrap();
+        assert_eq!(
+            effect,
+            Effect::Txn(vec![
+                Effect::Set {
+                    key: b("a"),
+                    val: b("1"),
+                    exp: None,
+                },
+                Effect::Set {
+                    key: b("b"),
+                    val: b("2"),
+                    exp: None,
+                },
+            ])
+        );
+        assert!(bytes.is_empty());
+
+        let replica_journal = Arc::new(Journal::new());
+        replica_journal.enable_aof();
+        let replica = Store::with_journal(8, replica_journal.clone());
+        replica.apply(effect);
+        assert_eq!(replica.get(b"a", now), Some(b("1")));
+        assert_eq!(replica.get(b"b", now), Some(b("2")));
+        let (mut replica_bytes, _) = replica_journal.take_aof(Duration::ZERO);
+        let replicated = parse_command(&mut replica_bytes, &Limits::default())
+            .unwrap()
+            .unwrap();
+        assert!(matches!(Effect::parse(&replicated), Some(Effect::Txn(_))));
+        assert!(replica_bytes.is_empty());
+    }
+
+    fn watch_is_valid(store: &Store, token: &WatchToken) -> bool {
+        let keys = [token.key.clone()];
+        let mut txn = store.txn(&keys, false);
+        let valid = txn.watches_valid(std::slice::from_ref(token));
+        txn.unwatch(std::slice::from_ref(token));
+        valid
+    }
+
+    #[test]
+    fn watch_versions_track_key_mutations_but_not_same_shard_neighbors() {
+        let store = Store::new(8);
+        let now = Instant::now();
+        let watched = b("watched");
+        let unrelated = (0..1000)
+            .map(|i| b(&format!("unrelated-{i}")))
+            .find(|key| store.shard_of(key) == store.shard_of(&watched))
+            .unwrap();
+        let token = store.watch(&watched);
+        store
+            .set(unrelated, b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert!(watch_is_valid(&store, &token));
+        store.set(watched, b("v"), SetOpts::default(), now).unwrap();
+        assert!(!watch_is_valid(&store, &token));
+
+        let expiring = b("expiring");
+        store
+            .set(
+                expiring.clone(),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(now + S),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let lazy = store.watch(&expiring);
+        store.get(&expiring, now + 2 * S);
+        assert!(!watch_is_valid(&store, &lazy));
+
+        let swept = b("swept");
+        store
+            .set(
+                swept.clone(),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(now + S),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let sweep_token = store.watch(&swept);
+        store.sweep(now + 2 * S, 16);
+        assert!(!watch_is_valid(&store, &sweep_token));
+
+        let persistent = b("persistent");
+        store
+            .set(
+                persistent.clone(),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(now + 10 * S),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        let persist_token = store.watch(&persistent);
+        store.persist(&persistent, now);
+        assert!(!watch_is_valid(&store, &persist_token));
+    }
+
+    #[test]
+    fn watch_versions_include_eviction_flush_and_applied_effects() {
+        let now = Instant::now();
+        let store = Store::with_limits(1, 80, Eviction::AllKeysRandom);
+        let key = b("k");
+        store
+            .set(key.clone(), b("v"), SetOpts::default(), now)
+            .unwrap();
+        let evicted = store.watch(&key);
+        store
+            .set(b("next"), b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert!(!watch_is_valid(&store, &evicted));
+
+        let flushed = store.watch(b"next");
+        store.flush();
+        assert!(!watch_is_valid(&store, &flushed));
+
+        let applied = store.watch(b"applied");
+        store.apply(Effect::Set {
+            key: b("applied"),
+            val: b("v"),
+            exp: None,
+        });
+        assert!(!watch_is_valid(&store, &applied));
+
+        store
+            .set(b("ttl"), b("v"), SetOpts::default(), now)
+            .unwrap();
+        let expire_applied = store.watch(b"ttl");
+        store.apply(Effect::ExpireAt(b("ttl"), clock().unix_ms(now + S)));
+        assert!(!watch_is_valid(&store, &expire_applied));
+
+        let persist_applied = store.watch(b"ttl");
+        store.apply(Effect::Persist(b("ttl")));
+        assert!(!watch_is_valid(&store, &persist_applied));
+
+        let txn_applied = store.watch(b"txn-applied");
+        store.apply(Effect::Txn(vec![Effect::Set {
+            key: b("txn-applied"),
+            val: b("v"),
+            exp: None,
+        }]));
+        assert!(!watch_is_valid(&store, &txn_applied));
     }
 
     #[test]
@@ -715,7 +7105,11 @@ mod tests {
                     let mut i = 0u64;
                     while !stop.load(Relaxed) {
                         let v = b(&format!("{w}-{i}"));
-                        st.mset(keys.iter().map(|k| (k.clone(), v.clone())).collect());
+                        st.mset(
+                            keys.iter().map(|k| (k.clone(), v.clone())).collect(),
+                            Instant::now(),
+                        )
+                        .unwrap();
                         i += 1;
                     }
                 })
@@ -727,5 +7121,713 @@ mod tests {
         }
         stop.store(true, Relaxed);
         writers.into_iter().for_each(|h| h.join().unwrap());
+    }
+
+    proptest! {
+        #[test]
+        fn cluster_slot_index_matches_scan_after_mutations(
+            ops in prop::collection::vec((0u8..6, 0u8..16, 0u8..8), 0..200)
+        ) {
+            let mut st = Store::new(8);
+            st.enable_cluster_index();
+            let now = Instant::now();
+            let slots: HashSet<u16> = (0u8..16)
+                .map(|id| key_slot(format!("idx{{{id}}}").as_bytes()))
+                .collect();
+            for (op, id, value_id) in ops {
+                let key = b(&format!("idx{{{id}}}"));
+                let value = b(&format!("value-{value_id}"));
+                match op {
+                    0 => { let _ = st.set(key, value, SetOpts::default(), now); }
+                    1 => { st.del(&[key], now); }
+                    2 => {
+                        st.apply(Effect::Set { key, val: value, exp: None });
+                    }
+                    3 => {
+                        st.apply(Effect::Del(vec![key]));
+                    }
+                    4 => {
+                        let _ = st.set(
+                            key.clone(),
+                            value,
+                            SetOpts {
+                                expires_at: Some(now - Duration::from_millis(1)),
+                                ..Default::default()
+                            },
+                            now,
+                        );
+                        let _ = st.get(&key, now);
+                    }
+                    _ => st.flush(),
+                }
+                st.check_invariants();
+                for slot in &slots {
+                    let indexed: HashSet<Bytes> = st
+                        .keys_in_slot(*slot, usize::MAX)
+                        .unwrap()
+                        .into_iter()
+                        .collect();
+                    let scanned: HashSet<Bytes> = (0..st.shard_count())
+                        .flat_map(|shard| st.dump_shard(shard).into_iter().map(|entry| entry.0))
+                        .filter(|key| key_slot(key) == *slot)
+                        .collect();
+                    assert_eq!(indexed, scanned);
+                    assert_eq!(st.count_keys_in_slot(*slot), Some(indexed.len() as u32));
+                }
+            }
+        }
+
+        #[test]
+        fn accounting_invariants_hold_after_random_operations(
+            ops in prop::collection::vec((0u8..11, 0u8..8, 0u8..32), 0..250)
+        ) {
+            let st = Store::new(4);
+            let base = Instant::now();
+            for (step, (op, key_id, value_id)) in ops.into_iter().enumerate() {
+                let now = base + Duration::from_millis(step as u64);
+                let key = b(&format!("k{key_id}"));
+                let value = b(&"v".repeat(value_id as usize));
+                match op {
+                    0 | 1 => {
+                        let opts = if op == 1 {
+                            SetOpts {
+                                expires_at: Some(now + Duration::from_millis(value_id as u64)),
+                                ..Default::default()
+                            }
+                        } else {
+                            SetOpts::default()
+                        };
+                        let _ = st.set(key, value, opts, now);
+                    }
+                    2 => {
+                        let _ = st.incr_by(&key, i64::from(value_id), now);
+                    }
+                    3 => {
+                        st.del(&[key], now);
+                    }
+                    4 => {
+                        let other = b(&format!("k{}", (key_id + 1) % 8));
+                        st.mset(vec![(key, value), (other, b("mset"))], now).unwrap();
+                    }
+                    5 => {
+                        let at = if value_id % 2 == 0 {
+                            now + Duration::from_millis(value_id as u64)
+                        } else {
+                            now.checked_sub(Duration::from_millis(value_id as u64)).unwrap_or(now)
+                        };
+                        st.expire_at(&key, at, now);
+                    }
+                    6 => {
+                        st.sweep(now, value_id as usize);
+                    }
+                    7 => {
+                        st.flush();
+                    }
+                    8 => {
+                        st.persist(&key, now);
+                    }
+                    9 => {
+                        let other = b(&format!("k{}", (key_id + 1) % 8));
+                        match value_id % 6 {
+                            0 => st.apply(Effect::Set {
+                                key,
+                                val: value,
+                                exp: None,
+                            }),
+                            1 => st.apply(Effect::MSet(vec![
+                                (key, value),
+                                (other, b("applied")),
+                            ])),
+                            2 => st.apply(Effect::Del(vec![key, other])),
+                            3 => st.apply(Effect::ExpireAt(
+                                key,
+                                clock().unix_ms(now + Duration::from_millis(10)),
+                            )),
+                            4 => st.apply(Effect::Persist(key)),
+                            _ => st.apply(Effect::Flush),
+                        }
+                    }
+                    _ => st.load(key, value, None),
+                }
+                st.check_invariants();
+            }
+        }
+
+        #[test]
+        fn replay_and_snapshot_load_ignore_the_memory_limit(
+            ops in prop::collection::vec((0u8..4, 0u8..16, 0u8..64), 1..100)
+        ) {
+            let st = Store::with_limits(1, 1, Eviction::NoEviction);
+            st.apply(Effect::Set {
+                key: b("initial"),
+                val: b("over-budget"),
+                exp: None,
+            });
+            for (op, key_id, value_id) in ops {
+                let key = b(&format!("recovered-{key_id}"));
+                let value = b(&"v".repeat(value_id as usize + 1));
+                match op {
+                    0 => st.apply(Effect::Set {
+                        key,
+                        val: value,
+                        exp: None,
+                    }),
+                    1 => st.apply(Effect::MSet(vec![(key, value)])),
+                    2 => st.load(key, value, None),
+                    _ => st.apply(Effect::Del(vec![key])),
+                }
+                st.check_invariants();
+            }
+            prop_assert_eq!(st.evicted_total(), 0);
+            prop_assert!(st.used_memory() > st.maxmemory());
+        }
+    }
+
+    #[test]
+    fn allkeys_lru_preserves_recently_accessed_keys() {
+        let budget = 1000 * string_entry_size(b"k0000", b"v");
+        let st = Store::with_limits(1, budget, Eviction::AllKeysLru);
+        let base = Instant::now();
+        for i in 0..1000 {
+            let key = b(&format!("k{i:04}"));
+            st.set(
+                key,
+                b("v"),
+                SetOpts::default(),
+                base + Duration::from_millis(i),
+            )
+            .unwrap();
+        }
+        let mut access = 0u64;
+        for _ in 0..5 {
+            for i in 0..500 {
+                let key = format!("k{i:04}");
+                st.get(
+                    key.as_bytes(),
+                    base + Duration::from_secs(10) + Duration::from_millis(access),
+                );
+                access += 1;
+            }
+        }
+        for i in 0..500 {
+            let key = b(&format!("n{i:04}"));
+            st.set(
+                key,
+                b("v"),
+                SetOpts::default(),
+                base + Duration::from_secs(20) + Duration::from_millis(i),
+            )
+            .unwrap();
+        }
+        let checked_at = base + Duration::from_secs(20_000);
+        let hot_survivors = (0..500)
+            .filter(|i| st.get(format!("k{i:04}").as_bytes(), checked_at).is_some())
+            .count();
+        let cold_survivors = (500..1000)
+            .filter(|i| st.get(format!("k{i:04}").as_bytes(), checked_at).is_some())
+            .count();
+        println!(
+            "LRU survivors: hot {hot_survivors}/500 ({:.1}%), cold {cold_survivors}/500 ({:.1}%)",
+            hot_survivors as f64 / 5.0,
+            cold_survivors as f64 / 5.0
+        );
+        assert!(
+            hot_survivors >= 450,
+            "hot LRU survivors: {hot_survivors}/500 ({:.1}%)",
+            hot_survivors as f64 / 5.0
+        );
+        assert!(
+            cold_survivors <= 200,
+            "cold LRU survivors: {cold_survivors}/500 ({:.1}%)",
+            cold_survivors as f64 / 5.0
+        );
+        st.check_invariants();
+        st.check_budget();
+    }
+
+    #[test]
+    fn sampled_lru_falls_back_when_draws_miss_the_only_eligible_key() {
+        let now = Instant::now();
+        let mut shard = Shard::new(6);
+        for i in 0..10 {
+            shard.insert(b(&format!("k{i:02}")), Value::Str(b("v")), None, now);
+        }
+        let protected: Vec<Bytes> = (0..9).map(|i| b(&format!("k{i:02}"))).collect();
+        let budget = shard.used;
+        let victims = shard
+            .eviction_plan(budget + 1, &protected, budget, Eviction::AllKeysLru)
+            .unwrap();
+        assert_eq!(victims, vec![b("k09")]);
+    }
+
+    #[test]
+    fn allkeys_lru_allows_a_large_write_that_needs_nine_evictions() {
+        let small_size = string_entry_size(b"k000", b"v");
+        let budget = 10 * small_size;
+        let st = Store::with_limits(1, budget, Eviction::AllKeysLru);
+        let now = Instant::now();
+        for i in 0..10 {
+            st.set(b(&format!("k{i:03}")), b("v"), SetOpts::default(), now)
+                .unwrap();
+        }
+
+        let large_key = b("large");
+        let large_value_len = 9 * small_size - large_key.len() - ENTRY_OVERHEAD;
+        let large_value = Bytes::from(vec![b'x'; large_value_len]);
+        assert_eq!(string_entry_size(&large_key, &large_value), 9 * small_size);
+        st.set(large_key.clone(), large_value, SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(st.used_memory(), budget);
+        assert_eq!(st.len(), 2);
+        assert_eq!(st.evicted_total(), 9);
+        st.check_invariants();
+        st.check_budget();
+    }
+
+    #[test]
+    fn noeviction_returns_oom_but_del_and_reads_still_work() {
+        let budget = string_entry_size(b"k", b"v");
+        let st = Store::with_limits(1, budget, Eviction::NoEviction);
+        let now = Instant::now();
+        st.set(b("k"), b("v"), SetOpts::default(), now).unwrap();
+        assert_eq!(st.get(b"k", now), Some(b("v")));
+        assert_eq!(
+            st.set(b("x"), b("v"), SetOpts::default(), now),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(st.del(&[b"k"], now), 1);
+        assert_eq!(
+            st.set(b("x"), b("v"), SetOpts::default(), now),
+            Ok((true, None))
+        );
+        st.check_invariants();
+        st.check_budget();
+    }
+
+    #[test]
+    fn volatile_lru_only_evicts_keys_with_a_ttl() {
+        let budget = string_entry_size(b"k", b"v");
+        let now = Instant::now();
+        let no_volatile = Store::with_limits(1, budget, Eviction::VolatileLru);
+        no_volatile
+            .set(b("k"), b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(
+            no_volatile.set(b("x"), b("v"), SetOpts::default(), now),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(no_volatile.get(b"k", now), Some(b("v")));
+
+        let with_volatile = Store::with_limits(1, budget, Eviction::VolatileLru);
+        with_volatile
+            .set(
+                b("k"),
+                b("v"),
+                SetOpts {
+                    expires_at: Some(now + S),
+                    ..Default::default()
+                },
+                now,
+            )
+            .unwrap();
+        with_volatile
+            .set(b("x"), b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(with_volatile.get(b"k", now), None);
+        assert_eq!(with_volatile.evicted_total(), 1);
+        with_volatile.check_invariants();
+        with_volatile.check_budget();
+    }
+
+    #[test]
+    fn mset_does_not_write_any_key_if_one_shard_cannot_fit() {
+        let budget = string_entry_size(b"k0000", b"v");
+        let st = Store::with_limits(2, budget * 2, Eviction::NoEviction);
+        let keys: Vec<String> = (0..10_000).map(|i| format!("k{i:04}")).collect();
+        let existing = keys
+            .iter()
+            .find(|key| st.shard_of(key.as_bytes()) == 0)
+            .cloned()
+            .unwrap();
+        let empty_shard_key = keys
+            .iter()
+            .find(|key| st.shard_of(key.as_bytes()) == 1)
+            .cloned()
+            .unwrap();
+        let full_shard_key = keys
+            .iter()
+            .find(|key| st.shard_of(key.as_bytes()) == 0 && key.as_str() != existing.as_str())
+            .cloned()
+            .unwrap();
+        let now = Instant::now();
+        st.set(b(&existing), b("v"), SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(
+            st.mset(
+                vec![(b(&empty_shard_key), b("v")), (b(&full_shard_key), b("v")),],
+                now,
+            ),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(st.get(empty_shard_key.as_bytes(), now), None);
+        assert_eq!(st.get(full_shard_key.as_bytes(), now), None);
+        assert_eq!(st.get(existing.as_bytes(), now), Some(b("v")));
+        st.check_invariants();
+    }
+
+    #[test]
+    fn successful_writes_respect_each_shard_budget() {
+        let st = Store::with_limits(4, 1024, Eviction::AllKeysRandom);
+        let now = Instant::now();
+        for i in 0..200 {
+            let key = b(&format!("k{i:04}"));
+            if st.set(key.clone(), b("v"), SetOpts::default(), now).is_ok() {
+                st.check_invariants();
+            }
+            if i % 10 == 0 {
+                let _ = st.incr_by(&key, 1, now);
+                st.check_invariants();
+                st.check_budget();
+            }
+        }
+    }
+
+    #[test]
+    fn hash_growth_uses_the_shard_budget_and_keeps_the_hash_as_one_key() {
+        let budget = string_entry_size(b"hash", b"");
+        let store = Store::with_limits(1, budget + FIELD_OVERHEAD + 9, Eviction::NoEviction);
+        let now = Instant::now();
+        assert_eq!(
+            store.hset(b("hash"), vec![(b("f"), b("12345678"))], now),
+            Ok(1)
+        );
+        assert_eq!(
+            store.hset(b("hash"), vec![(b("g"), b("x"))], now),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(store.key_type(b"hash", now), Some(ValueType::Hash));
+        assert_eq!(store.hlen(b"hash", now), Ok(1));
+        store.check_invariants();
+        store.check_budget();
+    }
+
+    proptest! {
+        #[test]
+        fn random_string_hash_and_list_operations_preserve_accounting(
+            ops in prop::collection::vec((0u8..12, 0u8..16, 0u8..8, 0u8..32), 0..256)
+        ) {
+            let store = Store::with_limits(4, 512, Eviction::AllKeysLru);
+            let base = Instant::now();
+            for (i, (op, key_id, field_id, value_id)) in ops.into_iter().enumerate() {
+                let now = base + Duration::from_millis(i as u64);
+                let key = b(&format!("k{key_id}"));
+                let field = b(&format!("f{field_id}"));
+                let value = b(&format!("v{value_id}"));
+                match op {
+                    0 => { let _ = store.set(key, value, SetOpts::default(), now); }
+                    1 => { let _ = store.hset(key, vec![(field, value)], now); }
+                    2 => { let _ = store.hsetnx(key, field, value, now); }
+                    3 => { let _ = store.hdel(&key, &[field], now); }
+                    4 => { let _ = store.incr_by(&key, i as i64 % 5, now); }
+                    5 => { let _ = store.hincrby(key, field, i as i64 % 5, now); }
+                    6 => { let _ = store.expire_at(&key, now + S, now); }
+                    7 => { let _ = store.del(&[key], now); }
+                    8 => {
+                        let side = if field_id % 2 == 0 { ListSide::Left } else { ListSide::Right };
+                        let _ = store.list_push(key, vec![value], side, false, now);
+                    }
+                    9 => {
+                        let side = if field_id % 2 == 0 { ListSide::Left } else { ListSide::Right };
+                        let _ = store.list_pop(&key, 1, side, now);
+                    }
+                    10 => { let _ = store.list_set(&key, i as i64 % 5 - 2, value, now); }
+                    _ => { let _ = store.list_trim(&key, -3, 4, now); }
+                }
+                store.check_invariants();
+                store.check_budget();
+            }
+        }
+    }
+
+    #[test]
+    fn eviction_del_precedes_write_and_oom_appends_nothing() {
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let budget = string_entry_size(b"k1", b"v");
+        let st = Store::with_journal_and_limits(1, journal.clone(), budget, Eviction::AllKeysLru);
+        let now = Instant::now();
+        st.set(b("k1"), b("v"), SetOpts::default(), now).unwrap();
+        st.set(b("k2"), b("v"), SetOpts::default(), now).unwrap();
+
+        let (mut encoded, _) = journal.take_aof(Duration::ZERO);
+        let mut effects = Vec::new();
+        while !encoded.is_empty() {
+            let command = parse_command(&mut encoded, &Limits::default())
+                .unwrap()
+                .unwrap();
+            effects.push(Effect::parse(&command).unwrap());
+        }
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Set {
+                    key: b("k1"),
+                    val: b("v"),
+                    exp: None,
+                },
+                Effect::Del(vec![b("k1")]),
+                Effect::Set {
+                    key: b("k2"),
+                    val: b("v"),
+                    exp: None,
+                },
+            ]
+        );
+
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let st = Store::with_journal_and_limits(1, journal.clone(), budget, Eviction::NoEviction);
+        st.set(b("k1"), b("v"), SetOpts::default(), now).unwrap();
+        let offset = journal.offset();
+        assert_eq!(
+            st.set(b("k2"), b("v"), SetOpts::default(), now),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(journal.offset(), offset);
+        st.check_invariants();
+    }
+
+    #[test]
+    fn list_operations_keep_accounting_and_obey_budget() {
+        let now = Instant::now();
+        let store = Store::with_limits(1, 100, Eviction::NoEviction);
+        assert_eq!(
+            store
+                .list_push(b("l"), vec![b("a")], ListSide::Right, false, now)
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(store.used_memory(), 82);
+        assert_eq!(
+            store.list_push(
+                b("l"),
+                vec![b("12345678901234567890")],
+                ListSide::Right,
+                false,
+                now
+            ),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(store.list_range(b"l", 0, -1, now).unwrap(), vec![b("a")]);
+        assert_eq!(
+            store.list_set(b"missing", 0, b("v"), now),
+            Err(StoreError::NoSuchKey)
+        );
+        assert_eq!(
+            store.list_set(b"l", 4, b("v"), now),
+            Err(StoreError::IndexOutOfRange)
+        );
+        assert_eq!(store.list_rem(b"l", 0, b"a", now).unwrap(), 1);
+        assert_eq!(store.list_len(b"l", now).unwrap(), 0);
+        assert_eq!(store.key_type(b"l", now), None);
+        store.check_invariants();
+        store.check_budget();
+
+        let store = Store::with_limits(1, 100, Eviction::AllKeysLru);
+        store
+            .list_push(b("first"), vec![b("a")], ListSide::Right, false, now)
+            .unwrap();
+        store
+            .list_push(b("second"), vec![b("b")], ListSide::Right, false, now)
+            .unwrap();
+        assert_eq!(store.key_type(b"first", now), None);
+        assert_eq!(store.list_len(b"second", now).unwrap(), 1);
+        assert_eq!(store.evicted_total(), 1);
+        store.check_invariants();
+    }
+
+    #[tokio::test]
+    async fn cross_shard_blocking_move_preserves_reliable_queue() {
+        let store = Arc::new(Store::new(4));
+        let src = b("source");
+        let dst = (0..)
+            .map(|n| b(&format!("queue-{n}")))
+            .find(|key| store.shard_of(key) != store.shard_of(&src))
+            .expect("found destination on another shard");
+        assert_ne!(store.shard_of(&src), store.shard_of(&dst));
+
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            let (src, dst) = (src.clone(), dst.clone());
+            async move {
+                store
+                    .blocking_move(
+                        src,
+                        dst,
+                        ListSide::Left,
+                        ListSide::Right,
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.blocked_clients() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("BLMOVE waiter was not registered");
+
+        assert_eq!(
+            store
+                .list_push(
+                    src.clone(),
+                    vec![b("job-1")],
+                    ListSide::Right,
+                    false,
+                    Instant::now()
+                )
+                .unwrap(),
+            Some(1)
+        );
+        assert_eq!(waiting.await.unwrap().unwrap(), Some(b("job-1")));
+        assert_eq!(store.list_len(&src, Instant::now()).unwrap(), 0);
+        assert_eq!(
+            store.list_range(&dst, 0, -1, Instant::now()).unwrap(),
+            vec![b("job-1")]
+        );
+        store.check_invariants();
+    }
+
+    #[tokio::test]
+    async fn blocking_stream_read_resolves_dollar_at_registration() {
+        let store = Arc::new(Store::new(4));
+        let key = b("events");
+        let now = Instant::now();
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        let first = txn
+            .stream_add(
+                key.clone(),
+                StreamIdSpec::Explicit(StreamId { ms: 1, seq: 0 }),
+                vec![(b("field"), b("old"))].into_boxed_slice(),
+                1,
+                now,
+            )
+            .unwrap();
+        drop(txn);
+
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            let key = key.clone();
+            async move {
+                store
+                    .blocking_stream_read(
+                        vec![(key, StreamReadId::AtEnd)],
+                        Some(1),
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.blocked_clients() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("XREAD waiter was not registered");
+
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        let next = txn
+            .stream_add(
+                key.clone(),
+                StreamIdSpec::Explicit(StreamId { ms: 2, seq: 0 }),
+                vec![(b("field"), b("new"))].into_boxed_slice(),
+                2,
+                Instant::now(),
+            )
+            .unwrap();
+        drop(txn);
+        store.serve_blocked(&key);
+        let entries = waiting.await.unwrap().unwrap().unwrap();
+        assert_eq!(entries[0].1[0].0, next);
+        assert_ne!(entries[0].1[0].0, first);
+    }
+
+    #[tokio::test]
+    async fn blocking_group_read_delivers_to_pel_when_served() {
+        let store = Arc::new(Store::new(4));
+        let key = b("events");
+        let now = Instant::now();
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        txn.stream_add(
+            key.clone(),
+            StreamIdSpec::Explicit(StreamId { ms: 1, seq: 0 }),
+            vec![(b("field"), b("old"))].into_boxed_slice(),
+            1,
+            now,
+        )
+        .unwrap();
+        txn.stream_create_group(
+            key.clone(),
+            b("workers"),
+            StreamId { ms: 1, seq: 0 },
+            Some(1),
+            false,
+            now,
+        )
+        .unwrap();
+        drop(txn);
+
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            let key = key.clone();
+            async move {
+                store
+                    .blocking_stream_group_read(
+                        vec![key],
+                        b("workers"),
+                        b("consumer-1"),
+                        Some(1),
+                        false,
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.blocked_clients() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("XREADGROUP waiter was not registered");
+
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        let delivered = txn
+            .stream_add(
+                key.clone(),
+                StreamIdSpec::Explicit(StreamId { ms: 2, seq: 0 }),
+                vec![(b("field"), b("new"))].into_boxed_slice(),
+                2,
+                Instant::now(),
+            )
+            .unwrap();
+        drop(txn);
+        store.serve_blocked(&key);
+        let entries = waiting.await.unwrap().unwrap().unwrap();
+        assert_eq!(entries[0].1[0].0, delivered);
+
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        let consumer = txn
+            .with_stream(&key, Instant::now(), |stream| {
+                stream
+                    .and_then(|stream| stream.groups.get(&b("workers")))
+                    .and_then(|group| group.pel.get(&delivered))
+                    .map(|pending| pending.consumer.clone())
+            })
+            .unwrap();
+        assert_eq!(consumer, Some(b("consumer-1")));
     }
 }

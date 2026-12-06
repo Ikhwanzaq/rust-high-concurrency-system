@@ -10,14 +10,14 @@ mod common;
 
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use bytes::BytesMut;
 use common::{Client, Kvd};
-use rhcs::resp::{parse_command, Limits, Reply};
+use rhcs::resp::{encode_command, parse_command, Limits, Reply};
 
 fn node(extra: &[&str]) -> Kvd {
     Kvd::spawn(None, extra).expect("kvd exited at start")
@@ -212,6 +212,33 @@ fn followers_converge_under_load_with_a_late_joiner_and_a_cut_link() {
 }
 
 #[test]
+fn leader_evictions_replicate_without_follower_eviction() {
+    let leader = node(&["--maxmemory", "64kb", "--maxmemory-policy", "allkeys-lru"]);
+    let replicaof = format!("127.0.0.1:{}", leader.port);
+    let follower = node(&["--replicaof", &replicaof]);
+    let (mut lc, mut fc) = (leader.client(), follower.client());
+    until("follower link", || link_up(&mut fc));
+
+    let value = "v".repeat(1024);
+    let commands: Vec<_> = (0..1024)
+        .map(|i| vec!["SET".to_string(), format!("k{i}"), value.clone()])
+        .collect();
+    let refs: Vec<Vec<&str>> = commands
+        .iter()
+        .map(|command| command.iter().map(String::as_str).collect())
+        .collect();
+    let refs: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+    lc.send(&refs).unwrap();
+    for _ in 0..commands.len() {
+        assert_eq!(lc.read(), Some(Reply::ok()));
+    }
+    assert!(lc.info("evicted_keys").parse::<u64>().unwrap() > 0);
+    let converged = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(digest(&mut fc), converged);
+    assert_eq!(fc.info("evicted_keys"), "0");
+}
+
+#[test]
 fn falling_out_of_the_backlog_forces_a_full_resync() {
     let leader = node(&["--repl-backlog-size", "4096"]);
     let proxy = Proxy::to(leader.port);
@@ -391,6 +418,12 @@ fn follower_acknowledges_exactly_what_it_applied_and_resumes_from_there() {
         .unwrap();
     s.write_all(b"*3\r\n$3\r\nSET\r\n$4\r\nfull\r\n$1\r\n1\r\n")
         .unwrap();
+    let mut markers = BytesMut::new();
+    for shard in 0..16 {
+        let shard = shard.to_string();
+        encode_command(&mut markers, &["SYNCSHARD", "16", &shard, "1000"]);
+    }
+    s.write_all(&markers).unwrap();
     // The copy is not finished: reads are refused, not answered from half
     // a keyspace.
     until("loading", || fc.info("master_sync_in_progress") == "1");
@@ -469,8 +502,26 @@ fn wait_counts_only_followers_that_acknowledged_the_write() {
         f.buf.extend_from_slice(&chunk[..n]);
     };
     assert_eq!(next(&mut f), ["FLUSHALL"]);
-    assert_eq!(next(&mut f), ["SET", "old", "1"]);
-    assert_eq!(next(&mut f), ["SYNCEND"]);
+    let mut old_set = false;
+    let mut markers = Vec::new();
+    loop {
+        let command = next(&mut f);
+        match command.first().map(String::as_str) {
+            Some("SET") => {
+                assert_eq!(command, ["SET", "old", "1"]);
+                old_set = true;
+            }
+            Some("SYNCSHARD") => markers.push(command),
+            Some("SYNCEND") => break,
+            _ => panic!("unexpected full-resync command: {command:?}"),
+        }
+    }
+    assert!(old_set);
+    assert_eq!(markers.len(), 16);
+    for (index, marker) in markers.iter().enumerate() {
+        assert_eq!(marker[1], "16");
+        assert_eq!(marker[2], index.to_string());
+    }
     until("registered", || lc.info("connected_slaves") == "1");
 
     assert_eq!(lc.cmd(&["SET", "k", "v"]), Reply::ok());
@@ -516,4 +567,209 @@ fn wait_counts_only_followers_that_acknowledged_the_write() {
     assert!(matches!(lc.cmd(&["WAIT", "x", "1"]), Reply::Error(_)));
     drop(f);
     until("deregistered", || lc.info("connected_slaves") == "0");
+}
+
+#[test]
+fn full_resync_transfers_large_ttl_hash_in_hset_chunks() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    let mut args = vec!["HSET".to_string(), "large-hash".to_string()];
+    for i in 0..1100 {
+        args.push(format!("field-{i}"));
+        args.push(format!("value-{i}"));
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    assert_eq!(lc.cmd(&args), Reply::Int(1100));
+    assert_eq!(lc.cmd(&["PEXPIRE", "large-hash", "600000"]), Reply::Int(1));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("large hash full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(fc.cmd(&["HLEN", "large-hash"]), Reply::Int(1100));
+    assert!(matches!(fc.cmd(&["PTTL", "large-hash"]), Reply::Int(ms) if ms > 0));
+    assert_eq!(digest(&mut fc), leader_digest);
+}
+
+#[test]
+fn full_resync_transfers_large_ttl_list_in_rpush_chunks() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    let mut args = vec!["RPUSH".to_string(), "large-list".to_string()];
+    args.extend((0..1_100).map(|i| format!("value-{i}")));
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    assert_eq!(lc.cmd(&args), Reply::Int(1_100));
+    assert_eq!(lc.cmd(&["PEXPIRE", "large-list", "600000"]), Reply::Int(1));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("large list full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(fc.cmd(&["LLEN", "large-list"]), Reply::Int(1_100));
+    assert!(matches!(
+        fc.cmd(&["PTTL", "large-list"]),
+        Reply::Int(ms) if ms > 0
+    ));
+    assert_eq!(
+        fc.cmd(&["LINDEX", "large-list", "-1"]),
+        Reply::bulk("value-1099")
+    );
+    assert_eq!(digest(&mut fc), leader_digest);
+}
+
+#[test]
+fn full_resync_transfers_large_ttl_sorted_set_in_zadd_chunks() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    for start in (0..5_000).step_by(500) {
+        let mut args = vec!["ZADD".to_string(), "large-zset".to_string()];
+        for i in start..(start + 500) {
+            args.push((i as f64 / 10.0).to_string());
+            args.push(format!("member-{i:05}"));
+        }
+        let refs: Vec<_> = args.iter().map(String::as_str).collect();
+        assert!(matches!(lc.cmd(&refs), Reply::Int(_)));
+    }
+    assert_eq!(lc.cmd(&["PEXPIRE", "large-zset", "600000"]), Reply::Int(1));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("large zset full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(fc.cmd(&["ZCARD", "large-zset"]), Reply::Int(5_000));
+    assert!(matches!(fc.cmd(&["PTTL", "large-zset"]), Reply::Int(ms) if ms > 0));
+    assert_eq!(digest(&mut fc), leader_digest);
+}
+
+#[test]
+fn full_resync_preserves_stream_group_and_pending_entries() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    for (id, value) in [("1-0", "one"), ("2-0", "two"), ("3-0", "three")] {
+        assert_eq!(
+            lc.cmd(&["XADD", "orders", id, "id", value]),
+            Reply::bulk(id)
+        );
+    }
+    assert_eq!(
+        lc.cmd(&["XGROUP", "CREATE", "orders", "workers", "0-0"]),
+        Reply::ok()
+    );
+    assert!(matches!(
+        lc.cmd(&[
+            "XREADGROUP",
+            "GROUP",
+            "workers",
+            "consumer-a",
+            "COUNT",
+            "2",
+            "STREAMS",
+            "orders",
+            ">"
+        ]),
+        Reply::Array(Some(_))
+    ));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("stream group full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(
+        fc.cmd(&["XINFO", "GROUPS", "orders"]),
+        lc.cmd(&["XINFO", "GROUPS", "orders"])
+    );
+    assert_eq!(
+        fc.cmd(&["XPENDING", "orders", "workers"]),
+        lc.cmd(&["XPENDING", "orders", "workers"])
+    );
+    assert_eq!(digest(&mut fc), leader_digest);
+}
+
+#[test]
+fn full_resync_converges_during_concurrent_list_push_pop_traffic() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    let mut keys = Vec::new();
+    for k in 0..128 {
+        let key = format!("dump-list-{k}");
+        let mut command = vec!["RPUSH".to_string(), key.clone()];
+        command.extend((0..128).map(|v| format!("base-{k}-{v}")));
+        let refs: Vec<_> = command.iter().map(String::as_str).collect();
+        assert!(matches!(lc.cmd(&refs), Reply::Int(128)));
+        keys.push(key);
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let writes = Arc::new(AtomicU64::new(0));
+    let port = leader.port;
+    let writer_stop = stop.clone();
+    let writer_writes = writes.clone();
+    let writer_keys = keys.clone();
+    let writer = thread::spawn(move || {
+        let mut client = Client::connect(port).unwrap();
+        let mut i = 0u64;
+        while !writer_stop.load(Relaxed) {
+            let key = &writer_keys[i as usize % writer_keys.len()];
+            let value = format!("live-{i}");
+            assert!(matches!(client.cmd(&["RPUSH", key, &value]), Reply::Int(_)));
+            assert!(matches!(client.cmd(&["LPOP", key]), Reply::Bulk(Some(_))));
+            writer_writes.fetch_add(1, Relaxed);
+            i += 1;
+        }
+        i
+    });
+    thread::sleep(Duration::from_millis(50));
+    let writes_before_resync = writes.load(Relaxed);
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("list full resync", || link_up(&mut fc));
+    assert!(writes.load(Relaxed) > writes_before_resync);
+    stop.store(true, Relaxed);
+    assert!(writer.join().unwrap() > 0);
+
+    assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(lc.info("sync_full"), "1");
+}
+
+#[test]
+fn blocked_list_pop_effects_replicate_before_wait_returns() {
+    let leader = node(&[]);
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let (mut lc, mut fc) = (leader.client(), follower.client());
+    until("list follower link", || link_up(&mut fc));
+
+    let readonly = "READONLY You can't write against a read only replica.";
+    assert_eq!(
+        fc.cmd(&["RPUSH", "readonly-list", "value"]),
+        Reply::Error(readonly.into())
+    );
+    assert_eq!(
+        fc.cmd(&["BLPOP", "readonly-list", "0.01"]),
+        Reply::Error(readonly.into())
+    );
+
+    let port = leader.port;
+    let consumer = thread::spawn(move || {
+        let mut client = Client::connect(port).unwrap();
+        client.send(&[&["BLPOP", "jobs", "5"]]).unwrap();
+        client.read().unwrap()
+    });
+    until("blocked list consumer", || {
+        lc.info("blocked_clients") == "1"
+    });
+    assert_eq!(lc.cmd(&["RPUSH", "jobs", "job-1"]), Reply::Int(1));
+    assert_eq!(
+        consumer.join().unwrap(),
+        Reply::Array(Some(vec![Reply::bulk("jobs"), Reply::bulk("job-1")]))
+    );
+    assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(fc.cmd(&["LLEN", "jobs"]), Reply::Int(0));
 }

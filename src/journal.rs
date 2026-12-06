@@ -11,13 +11,10 @@
 //! Effects are encoded as RESP commands that real Redis also understands
 //! (`SET k v [PXAT ms]`, `MSET`, `DEL`, `PEXPIREAT`, `PERSIST`, `FLUSHALL`).
 //!
-//! **Replay rule.** Every effect either overwrites the whole state of its keys
-//! (`SET`, `MSET`, `DEL`, `FLUSHALL`) or only changes the deadline of a key
-//! that exists (`PEXPIREAT`, `PERSIST`). Applying a suffix of the journal on
-//! top of a state that already contains some of that suffix therefore
-//! converges to the same state. Snapshots rely on this: they copy one shard at
-//! a time while writes continue, and recovery replays the journal from a point
-//! before the first shard was copied.
+//! Snapshot replay uses generation-local record offsets and per-shard
+//! watermarks captured under each shard lock. This is required for destructive
+//! effects such as list pops, which are not safe to replay over data already
+//! included in a snapshot.
 
 use std::cell::Cell;
 use std::collections::VecDeque;
@@ -30,6 +27,7 @@ use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 
 use crate::resp;
+use crate::stream::StreamId;
 
 /// Maps the store's monotonic deadlines to wall-clock milliseconds and back.
 /// Anchored once per process, so later wall-clock jumps do not move deadlines.
@@ -88,17 +86,448 @@ pub enum Effect {
         exp: Option<u64>,
     },
     MSet(Vec<(Bytes, Bytes)>),
+    HSet {
+        key: Bytes,
+        fields: Vec<(Bytes, Bytes)>,
+    },
+    HDel {
+        key: Bytes,
+        fields: Vec<Bytes>,
+    },
+    ZAdd {
+        key: Bytes,
+        entries: Vec<(Bytes, Bytes)>,
+    },
+    ZRem {
+        key: Bytes,
+        members: Vec<Bytes>,
+    },
+    ListPush {
+        key: Bytes,
+        values: Vec<Bytes>,
+        left: bool,
+    },
+    ListPop {
+        key: Bytes,
+        count: usize,
+        left: bool,
+    },
+    ListSet {
+        key: Bytes,
+        index: i64,
+        value: Bytes,
+    },
+    ListTrim {
+        key: Bytes,
+        start: i64,
+        stop: i64,
+    },
+    ListRem {
+        key: Bytes,
+        count: i64,
+        value: Bytes,
+    },
+    XAdd {
+        key: Bytes,
+        id: StreamId,
+        fields: Vec<(Bytes, Bytes)>,
+    },
+    XDel {
+        key: Bytes,
+        ids: Vec<StreamId>,
+    },
+    XGroupCreate {
+        key: Bytes,
+        group: Bytes,
+        id: StreamId,
+        entries_read: Option<u64>,
+        mkstream: bool,
+    },
+    XGroupSetId {
+        key: Bytes,
+        group: Bytes,
+        id: StreamId,
+        entries_read: Option<u64>,
+    },
+    XGroupDestroy {
+        key: Bytes,
+        group: Bytes,
+    },
+    XConsumerCreate {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+        now_ms: u64,
+    },
+    XConsumerDel {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+    },
+    XDeliver {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+        now_ms: u64,
+        last_delivered: StreamId,
+        entries_read: Option<u64>,
+        ids: Vec<StreamId>,
+    },
+    XAck {
+        key: Bytes,
+        group: Bytes,
+        ids: Vec<StreamId>,
+    },
+    XClaimSet {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+        delivery_ms: u64,
+        ids: Vec<(StreamId, u64)>,
+    },
+    XStreamMeta {
+        key: Bytes,
+        last_id: StreamId,
+        entries_added: u64,
+        max_deleted_id: StreamId,
+    },
+    XConsumerState {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+        seen_ms: u64,
+        active_ms: u64,
+    },
     Del(Vec<Bytes>),
     ExpireAt(Bytes, u64),
     Persist(Bytes),
     Flush,
+    FlushShards(Vec<usize>),
+    Txn(Vec<Effect>),
 }
 
 impl Effect {
+    fn arg_count(&self) -> usize {
+        match self {
+            Effect::Set { exp: None, .. } => 3,
+            Effect::Set { exp: Some(_), .. } => 5,
+            Effect::MSet(pairs) => 1 + 2 * pairs.len(),
+            Effect::HSet { fields, .. } => 2 + 2 * fields.len(),
+            Effect::HDel { fields, .. } => 2 + fields.len(),
+            Effect::ZAdd { entries, .. } => 2 + 2 * entries.len(),
+            Effect::ZRem { members, .. } => 2 + members.len(),
+            Effect::ListPush { values, .. } => 2 + values.len(),
+            Effect::ListPop { .. } => 3,
+            Effect::ListSet { .. } | Effect::ListTrim { .. } | Effect::ListRem { .. } => 4,
+            Effect::XAdd { fields, .. } => 3 + fields.len() * 2,
+            Effect::XDel { ids, .. } => 2 + ids.len(),
+            Effect::XAck { ids, .. } => 3 + ids.len(),
+            Effect::XGroupCreate { .. } => 6,
+            Effect::XGroupSetId { .. } => 5,
+            Effect::XGroupDestroy { .. } => 3,
+            Effect::XConsumerCreate { .. } => 5,
+            Effect::XConsumerDel { .. } => 4,
+            Effect::XDeliver { ids, .. } => 7 + ids.len(),
+            Effect::XClaimSet { ids, .. } => 5 + ids.len() * 2,
+            Effect::XStreamMeta { .. } => 5,
+            Effect::XConsumerState { .. } => 6,
+            Effect::Del(keys) => 1 + keys.len(),
+            Effect::ExpireAt(_, _) => 3,
+            Effect::Persist(_) => 2,
+            Effect::Flush => 1,
+            Effect::FlushShards(_) => unreachable!("internal replay effect"),
+            Effect::Txn(_) => unreachable!("nested transaction effect"),
+        }
+    }
+
+    fn encode_args(&self, out: &mut BytesMut) {
+        match self {
+            Effect::Set { key, val, exp } => {
+                resp::bulk(out, b"SET");
+                resp::bulk(out, key);
+                resp::bulk(out, val);
+                if let Some(exp) = exp {
+                    resp::bulk(out, b"PXAT");
+                    let mut b = itoa::Buffer::new();
+                    resp::bulk(out, b.format(*exp).as_bytes());
+                }
+            }
+            Effect::MSet(pairs) => {
+                resp::bulk(out, b"MSET");
+                for (key, val) in pairs {
+                    resp::bulk(out, key);
+                    resp::bulk(out, val);
+                }
+            }
+            Effect::HSet { key, fields } => {
+                resp::bulk(out, b"HSET");
+                resp::bulk(out, key);
+                for (field, val) in fields {
+                    resp::bulk(out, field);
+                    resp::bulk(out, val);
+                }
+            }
+            Effect::HDel { key, fields } => {
+                resp::bulk(out, b"HDEL");
+                resp::bulk(out, key);
+                for field in fields {
+                    resp::bulk(out, field);
+                }
+            }
+            Effect::ZAdd { key, entries } => {
+                resp::bulk(out, b"ZADD");
+                resp::bulk(out, key);
+                for (score, member) in entries {
+                    resp::bulk(out, score);
+                    resp::bulk(out, member);
+                }
+            }
+            Effect::ZRem { key, members } => {
+                resp::bulk(out, b"ZREM");
+                resp::bulk(out, key);
+                for member in members {
+                    resp::bulk(out, member);
+                }
+            }
+            Effect::ListPush { key, values, left } => {
+                resp::bulk(out, if *left { b"LPUSH" } else { b"RPUSH" });
+                resp::bulk(out, key);
+                for value in values {
+                    resp::bulk(out, value);
+                }
+            }
+            Effect::ListPop { key, count, left } => {
+                resp::bulk(out, if *left { b"LPOP" } else { b"RPOP" });
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*count).as_bytes());
+            }
+            Effect::ListSet { key, index, value } => {
+                resp::bulk(out, b"LSET");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*index).as_bytes());
+                resp::bulk(out, value);
+            }
+            Effect::ListTrim { key, start, stop } => {
+                resp::bulk(out, b"LTRIM");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*start).as_bytes());
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*stop).as_bytes());
+            }
+            Effect::ListRem { key, count, value } => {
+                resp::bulk(out, b"LREM");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*count).as_bytes());
+                resp::bulk(out, value);
+            }
+            Effect::XAdd { key, id, fields } => {
+                resp::bulk(out, b"XADD");
+                resp::bulk(out, key);
+                let id = format!("{}-{}", id.ms, id.seq);
+                resp::bulk(out, id.as_bytes());
+                for (field, value) in fields {
+                    resp::bulk(out, field);
+                    resp::bulk(out, value);
+                }
+            }
+            Effect::XDel { key, ids } | Effect::XAck { key, group: _, ids } => {
+                resp::bulk(
+                    out,
+                    if matches!(self, Effect::XDel { .. }) {
+                        b"XDEL"
+                    } else {
+                        b"XACK"
+                    },
+                );
+                resp::bulk(out, key);
+                if let Effect::XAck { group, .. } = self {
+                    resp::bulk(out, group);
+                }
+                for id in ids {
+                    let id = format!("{}-{}", id.ms, id.seq);
+                    resp::bulk(out, id.as_bytes());
+                }
+            }
+            Effect::XGroupCreate {
+                key,
+                group,
+                id,
+                entries_read,
+                mkstream,
+            } => {
+                resp::bulk(out, b"XGROUPCREATE");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                let id = format!("{}-{}", id.ms, id.seq);
+                resp::bulk(out, id.as_bytes());
+                resp::bulk(
+                    out,
+                    entries_read
+                        .map_or_else(|| "-1".into(), |n| n.to_string())
+                        .as_bytes(),
+                );
+                resp::bulk(out, if *mkstream { b"1" } else { b"0" });
+            }
+            Effect::XGroupSetId {
+                key,
+                group,
+                id,
+                entries_read,
+            } => {
+                resp::bulk(out, b"XGROUPSETID");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                let id = format!("{}-{}", id.ms, id.seq);
+                resp::bulk(out, id.as_bytes());
+                resp::bulk(
+                    out,
+                    entries_read
+                        .map_or_else(|| "-1".into(), |n| n.to_string())
+                        .as_bytes(),
+                );
+            }
+            Effect::XGroupDestroy { key, group } => {
+                resp::bulk(out, b"XGROUPDESTROY");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+            }
+            Effect::XConsumerCreate {
+                key,
+                group,
+                consumer,
+                now_ms,
+            } => {
+                resp::bulk(out, b"XCONSUMERCREATE");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*now_ms).as_bytes());
+            }
+            Effect::XConsumerDel {
+                key,
+                group,
+                consumer,
+            } => {
+                resp::bulk(out, b"XCONSUMERDEL");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+            }
+            Effect::XDeliver {
+                key,
+                group,
+                consumer,
+                now_ms,
+                last_delivered,
+                entries_read,
+                ids,
+            } => {
+                resp::bulk(out, b"XDELIVER");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*now_ms).as_bytes());
+                let last_delivered = format!("{}-{}", last_delivered.ms, last_delivered.seq);
+                resp::bulk(out, last_delivered.as_bytes());
+                resp::bulk(
+                    out,
+                    entries_read
+                        .map_or_else(|| "-1".into(), |n| n.to_string())
+                        .as_bytes(),
+                );
+                for id in ids {
+                    let id = format!("{}-{}", id.ms, id.seq);
+                    resp::bulk(out, id.as_bytes());
+                }
+            }
+            Effect::XClaimSet {
+                key,
+                group,
+                consumer,
+                delivery_ms,
+                ids,
+            } => {
+                resp::bulk(out, b"XCLAIMSET");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*delivery_ms).as_bytes());
+                for (id, count) in ids {
+                    let id = format!("{}-{}", id.ms, id.seq);
+                    resp::bulk(out, id.as_bytes());
+                    let mut b = itoa::Buffer::new();
+                    resp::bulk(out, b.format(*count).as_bytes());
+                }
+            }
+            Effect::XStreamMeta {
+                key,
+                last_id,
+                entries_added,
+                max_deleted_id,
+            } => {
+                resp::bulk(out, b"XSTREAMMETA");
+                resp::bulk(out, key);
+                let last_id = format!("{}-{}", last_id.ms, last_id.seq);
+                resp::bulk(out, last_id.as_bytes());
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*entries_added).as_bytes());
+                let max_deleted_id = format!("{}-{}", max_deleted_id.ms, max_deleted_id.seq);
+                resp::bulk(out, max_deleted_id.as_bytes());
+            }
+            Effect::XConsumerState {
+                key,
+                group,
+                consumer,
+                seen_ms,
+                active_ms,
+            } => {
+                resp::bulk(out, b"XCONSUMERSTATE");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*seen_ms).as_bytes());
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*active_ms).as_bytes());
+            }
+            Effect::Del(keys) => {
+                resp::bulk(out, b"DEL");
+                for key in keys {
+                    resp::bulk(out, key);
+                }
+            }
+            Effect::ExpireAt(key, at) => {
+                resp::bulk(out, b"PEXPIREAT");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*at).as_bytes());
+            }
+            Effect::Persist(key) => {
+                resp::bulk(out, b"PERSIST");
+                resp::bulk(out, key);
+            }
+            Effect::Flush => resp::bulk(out, b"FLUSHALL"),
+            Effect::FlushShards(_) => unreachable!("internal replay effect"),
+            Effect::Txn(_) => unreachable!("nested transaction effect"),
+        }
+    }
+
     /// Decodes a record written by [`Journal`]. Strict on purpose: anything
     /// else in an AOF or a replication stream is corruption, not input.
     pub fn parse(a: &[Bytes]) -> Option<Effect> {
         let ms = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
+        let signed = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<i64>().ok();
+        let entries_read = |b: &Bytes| match &b[..] {
+            b"-1" => Some(None),
+            _ => Some(Some(ms(b)?)),
+        };
         Some(match (&a.first()?[..], a.len()) {
             (b"SET", 3) => Effect::Set {
                 key: a[1].clone(),
@@ -116,10 +545,176 @@ impl Effect {
                     .map(|p| (p[0].clone(), p[1].clone()))
                     .collect(),
             ),
+            (b"HSET", n) if n >= 4 && n % 2 == 0 => Effect::HSet {
+                key: a[1].clone(),
+                fields: a[2..]
+                    .chunks(2)
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .collect(),
+            },
+            (b"HDEL", n) if n >= 3 => Effect::HDel {
+                key: a[1].clone(),
+                fields: a[2..].to_vec(),
+            },
+            (b"ZADD", n) if n >= 4 && n % 2 == 0 => {
+                let mut entries = Vec::with_capacity((n - 2) / 2);
+                for pair in a[2..].chunks(2) {
+                    crate::zset::parse_score(&pair[0])?;
+                    entries.push((pair[0].clone(), pair[1].clone()));
+                }
+                Effect::ZAdd {
+                    key: a[1].clone(),
+                    entries,
+                }
+            }
+            (b"ZREM", n) if n >= 3 => Effect::ZRem {
+                key: a[1].clone(),
+                members: a[2..].to_vec(),
+            },
+            (b"LPUSH" | b"RPUSH", n) if n >= 3 => Effect::ListPush {
+                key: a[1].clone(),
+                values: a[2..].to_vec(),
+                left: &a[0][..] == b"LPUSH",
+            },
+            (b"LPOP" | b"RPOP", 3) => Effect::ListPop {
+                key: a[1].clone(),
+                count: usize::try_from(signed(&a[2])?)
+                    .ok()
+                    .filter(|count| *count > 0)?,
+                left: &a[0][..] == b"LPOP",
+            },
+            (b"LSET", 4) => Effect::ListSet {
+                key: a[1].clone(),
+                index: signed(&a[2])?,
+                value: a[3].clone(),
+            },
+            (b"LTRIM", 4) => Effect::ListTrim {
+                key: a[1].clone(),
+                start: signed(&a[2])?,
+                stop: signed(&a[3])?,
+            },
+            (b"LREM", 4) => Effect::ListRem {
+                key: a[1].clone(),
+                count: signed(&a[2])?,
+                value: a[3].clone(),
+            },
+            (b"XADD", n) if n >= 5 && n % 2 == 1 => Effect::XAdd {
+                key: a[1].clone(),
+                id: StreamId::parse(&a[2])?,
+                fields: a[3..]
+                    .chunks(2)
+                    .map(|pair| (pair[0].clone(), pair[1].clone()))
+                    .collect(),
+            },
+            (b"XDEL", n) if n >= 3 => Effect::XDel {
+                key: a[1].clone(),
+                ids: a[2..]
+                    .iter()
+                    .map(|id| StreamId::parse(id))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+            (b"XGROUPCREATE", 6) if &a[5][..] == b"0" || &a[5][..] == b"1" => {
+                Effect::XGroupCreate {
+                    key: a[1].clone(),
+                    group: a[2].clone(),
+                    id: StreamId::parse(&a[3])?,
+                    entries_read: entries_read(&a[4])?,
+                    mkstream: &a[5][..] == b"1",
+                }
+            }
+            (b"XGROUPSETID", 5) => Effect::XGroupSetId {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                id: StreamId::parse(&a[3])?,
+                entries_read: entries_read(&a[4])?,
+            },
+            (b"XGROUPDESTROY", 3) => Effect::XGroupDestroy {
+                key: a[1].clone(),
+                group: a[2].clone(),
+            },
+            (b"XCONSUMERCREATE", 5) => Effect::XConsumerCreate {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+                now_ms: ms(&a[4])?,
+            },
+            (b"XCONSUMERDEL", 4) => Effect::XConsumerDel {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+            },
+            (b"XDELIVER", n) if n >= 7 => Effect::XDeliver {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+                now_ms: ms(&a[4])?,
+                last_delivered: StreamId::parse(&a[5])?,
+                entries_read: entries_read(&a[6])?,
+                ids: a[7..]
+                    .iter()
+                    .map(|id| StreamId::parse(id))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+            (b"XACK", n) if n >= 4 => Effect::XAck {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                ids: a[3..]
+                    .iter()
+                    .map(|id| StreamId::parse(id))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+            (b"XCLAIMSET", n) if n >= 7 && n % 2 == 1 => Effect::XClaimSet {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+                delivery_ms: ms(&a[4])?,
+                ids: a[5..]
+                    .chunks(2)
+                    .map(|pair| Some((StreamId::parse(&pair[0])?, ms(&pair[1])?)))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+            (b"XSTREAMMETA", 5) => Effect::XStreamMeta {
+                key: a[1].clone(),
+                last_id: StreamId::parse(&a[2])?,
+                entries_added: ms(&a[3])?,
+                max_deleted_id: StreamId::parse(&a[4])?,
+            },
+            (b"XCONSUMERSTATE", 6) => Effect::XConsumerState {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+                seen_ms: ms(&a[4])?,
+                active_ms: ms(&a[5])?,
+            },
             (b"DEL", n) if n >= 2 => Effect::Del(a[1..].to_vec()),
             (b"PEXPIREAT", 3) => Effect::ExpireAt(a[1].clone(), ms(&a[2])?),
             (b"PERSIST", 2) => Effect::Persist(a[1].clone()),
             (b"FLUSHALL", 1) => Effect::Flush,
+            (b"__TXN", n) if n >= 2 => {
+                let count = usize::try_from(ms(&a[1])?).ok()?;
+                if count > a.len() {
+                    return None;
+                }
+                let mut effects = Vec::with_capacity(count);
+                let mut pos = 2usize;
+                for _ in 0..count {
+                    let argc = usize::try_from(ms(a.get(pos)?)?).ok()?;
+                    if argc == 0 {
+                        return None;
+                    }
+                    let end = pos.checked_add(1)?.checked_add(argc)?;
+                    let effect = Effect::parse(a.get(pos + 1..end)?)?;
+                    if matches!(effect, Effect::Txn(_)) {
+                        return None;
+                    }
+                    effects.push(effect);
+                    pos = end;
+                }
+                if pos != a.len() {
+                    return None;
+                }
+                Effect::Txn(effects)
+            }
             _ => return None,
         })
     }
@@ -142,6 +737,8 @@ pub fn take_mark() -> Option<u64> {
 struct Inner {
     /// Bytes appended since the journal was created.
     offset: u64,
+    /// Bytes appended to the current AOF generation.
+    aof_position: u64,
     scratch: BytesMut,
     /// Records not yet taken by the AOF writer; `None` while there is no AOF.
     aof: Option<BytesMut>,
@@ -174,6 +771,8 @@ pub struct Journal {
     /// wait on it.
     tick: watch::Sender<()>,
     has_backlog: AtomicBool,
+    #[cfg(test)]
+    append_hook: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
 }
 
 impl Default for Journal {
@@ -184,6 +783,8 @@ impl Default for Journal {
             wake: Condvar::new(),
             tick: watch::channel(()).0,
             has_backlog: AtomicBool::new(false),
+            #[cfg(test)]
+            append_hook: Mutex::new(None),
         }
     }
 }
@@ -191,6 +792,11 @@ impl Default for Journal {
 impl Journal {
     pub fn new() -> Journal {
         Journal::default()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_append_hook(&self, hook: Option<Box<dyn Fn() + Send + Sync>>) {
+        *self.append_hook.lock() = hook;
     }
 
     /// Starts keeping the last `cap` bytes of records for replicas. A no-op
@@ -253,6 +859,17 @@ impl Journal {
         self.inner.lock().offset
     }
 
+    /// Current byte position in the active AOF generation.
+    pub fn position(&self) -> u64 {
+        self.inner.lock().aof_position
+    }
+
+    pub fn set_aof_position(&self, position: u64) {
+        let mut inner = self.inner.lock();
+        debug_assert!(inner.aof.as_ref().map_or(true, BytesMut::is_empty));
+        inner.aof_position = position;
+    }
+
     /// Starts buffering records for the AOF writer.
     pub fn enable_aof(&self) {
         self.inner.lock().aof.get_or_insert_with(BytesMut::new);
@@ -280,6 +897,17 @@ impl Journal {
         )
     }
 
+    /// Drains the current generation and starts counting positions from zero.
+    /// The generation boundary and the position reset are atomic with appends.
+    pub fn rotate_aof(&self) -> (BytesMut, u64) {
+        let mut inner = self.inner.lock();
+        inner.interrupted = false;
+        let offset = inner.offset;
+        let bytes = inner.aof.as_mut().map(std::mem::take).unwrap_or_default();
+        inner.aof_position = 0;
+        (bytes, offset)
+    }
+
     /// Wakes the AOF writer. Called once per batch, not per record.
     pub fn kick(&self) {
         self.wake.notify_all();
@@ -303,9 +931,11 @@ impl Journal {
         let g = &mut *g;
         g.scratch.clear();
         encode(&mut g.scratch);
-        g.offset += g.scratch.len() as u64;
+        let len = g.scratch.len() as u64;
+        g.offset += len;
         if let Some(aof) = &mut g.aof {
             aof.extend_from_slice(&g.scratch);
+            g.aof_position += len;
         }
         if let Some(b) = &mut g.backlog {
             b.buf.extend(&g.scratch[..]);
@@ -316,6 +946,57 @@ impl Journal {
             }
         }
         MARK.set(g.offset);
+        #[cfg(test)]
+        if let Some(hook) = self.append_hook.lock().as_ref() {
+            hook();
+        }
+    }
+
+    pub(crate) fn effect(&self, effect: Effect) {
+        self.append(|out| {
+            resp::array_len(out, effect.arg_count());
+            effect.encode_args(out);
+        });
+    }
+
+    pub fn list_push(&self, key: &[u8], values: &[Bytes], left: bool) {
+        self.effect(Effect::ListPush {
+            key: Bytes::copy_from_slice(key),
+            values: values.to_vec(),
+            left,
+        });
+    }
+
+    pub fn list_pop(&self, key: &[u8], count: usize, left: bool) {
+        self.effect(Effect::ListPop {
+            key: Bytes::copy_from_slice(key),
+            count,
+            left,
+        });
+    }
+
+    pub fn list_set(&self, key: &[u8], index: i64, value: &Bytes) {
+        self.effect(Effect::ListSet {
+            key: Bytes::copy_from_slice(key),
+            index,
+            value: value.clone(),
+        });
+    }
+
+    pub fn list_trim(&self, key: &[u8], start: i64, stop: i64) {
+        self.effect(Effect::ListTrim {
+            key: Bytes::copy_from_slice(key),
+            start,
+            stop,
+        });
+    }
+
+    pub fn list_rem(&self, key: &[u8], count: i64, value: &[u8]) {
+        self.effect(Effect::ListRem {
+            key: Bytes::copy_from_slice(key),
+            count,
+            value: Bytes::copy_from_slice(value),
+        });
     }
 
     pub fn set(&self, key: &[u8], val: &[u8], exp: Option<Instant>) {
@@ -336,6 +1017,58 @@ impl Journal {
             for (k, v) in pairs {
                 resp::bulk(out, k);
                 resp::bulk(out, v);
+            }
+        });
+    }
+
+    pub fn hset(&self, key: &[u8], fields: &[(Bytes, Bytes)]) {
+        self.append(|out| {
+            resp::array_len(out, 2 + 2 * fields.len());
+            resp::bulk(out, b"HSET");
+            resp::bulk(out, key);
+            for (field, val) in fields {
+                resp::bulk(out, field);
+                resp::bulk(out, val);
+            }
+        });
+    }
+
+    pub fn hdel(&self, key: &[u8], fields: &[Bytes]) {
+        if fields.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            resp::array_len(out, 2 + fields.len());
+            resp::bulk(out, b"HDEL");
+            resp::bulk(out, key);
+            for field in fields {
+                resp::bulk(out, field);
+            }
+        });
+    }
+
+    pub fn zadd(&self, key: &[u8], entries: &[(Bytes, Bytes)]) {
+        self.append(|out| {
+            resp::array_len(out, 2 + 2 * entries.len());
+            resp::bulk(out, b"ZADD");
+            resp::bulk(out, key);
+            for (score, member) in entries {
+                resp::bulk(out, score);
+                resp::bulk(out, member);
+            }
+        });
+    }
+
+    pub fn zrem(&self, key: &[u8], members: &[Bytes]) {
+        if members.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            resp::array_len(out, 2 + members.len());
+            resp::bulk(out, b"ZREM");
+            resp::bulk(out, key);
+            for member in members {
+                resp::bulk(out, member);
             }
         });
     }
@@ -367,6 +1100,27 @@ impl Journal {
 
     pub fn flush(&self) {
         self.append(|out| resp::encode_command(out, &[b"FLUSHALL"]));
+    }
+
+    pub fn txn(&self, effects: &[Effect]) {
+        if effects.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            let args = effects
+                .iter()
+                .map(|effect| 1 + effect.arg_count())
+                .sum::<usize>();
+            resp::array_len(out, 2 + args);
+            resp::bulk(out, b"__TXN");
+            let mut count = itoa::Buffer::new();
+            resp::bulk(out, count.format(effects.len()).as_bytes());
+            for effect in effects {
+                let mut argc = itoa::Buffer::new();
+                resp::bulk(out, argc.format(effect.arg_count()).as_bytes());
+                effect.encode_args(out);
+            }
+        });
     }
 }
 
@@ -419,11 +1173,25 @@ mod tests {
             (Bytes::from("a"), Bytes::from("1")),
             (Bytes::from("b"), Bytes::from("2")),
         ]);
+        j.hset(b"h", &[(Bytes::from("field"), Bytes::from("value"))]);
+        j.hdel(b"h", &[Bytes::from("field")]);
         j.del(&["a", "b"]);
         j.del::<&str>(&[]);
         j.expire_at(b"k", at);
         j.persist(b"k");
         j.flush();
+        j.txn(&[
+            Effect::Set {
+                key: Bytes::from_static(b"tx"),
+                val: Bytes::from_static(b"1"),
+                exp: Some(1_900_000_000_123),
+            },
+            Effect::HSet {
+                key: Bytes::from_static(b"tx-hash"),
+                fields: vec![(Bytes::from_static(b"f"), Bytes::from_static(b"2"))],
+            },
+            Effect::Del(vec![Bytes::from_static(b"old")]),
+        ]);
         let (mut buf, upto) = j.take_aof(Duration::ZERO);
         assert_eq!(upto, buf.len() as u64);
         assert_eq!(take_mark(), Some(upto));
@@ -448,10 +1216,30 @@ mod tests {
                     exp: Some(1_900_000_000_123)
                 },
                 Effect::MSet(vec![(b(b"a"), b(b"1")), (b(b"b"), b(b"2"))]),
+                Effect::HSet {
+                    key: b(b"h"),
+                    fields: vec![(b(b"field"), b(b"value"))],
+                },
+                Effect::HDel {
+                    key: b(b"h"),
+                    fields: vec![b(b"field")],
+                },
                 Effect::Del(vec![b(b"a"), b(b"b")]),
                 Effect::ExpireAt(b(b"k"), 1_900_000_000_123),
                 Effect::Persist(b(b"k")),
                 Effect::Flush,
+                Effect::Txn(vec![
+                    Effect::Set {
+                        key: b(b"tx"),
+                        val: b(b"1"),
+                        exp: Some(1_900_000_000_123)
+                    },
+                    Effect::HSet {
+                        key: b(b"tx-hash"),
+                        fields: vec![(b(b"f"), b(b"2"))],
+                    },
+                    Effect::Del(vec![b(b"old")])
+                ]),
             ]
         );
         assert_eq!(j.take_aof(Duration::ZERO).0.len(), 0);
@@ -473,6 +1261,16 @@ mod tests {
                 .map(|s| Bytes::copy_from_slice(s.as_bytes()))
                 .collect();
             assert_eq!(Effect::parse(&args), None, "{bad:?}");
+        }
+
+        let b = Bytes::from_static;
+        for malformed in [
+            vec![b(b"__TXN"), b(b"1"), b(b"3"), b(b"SET"), b(b"k")],
+            vec![b(b"__TXN"), b(b"1"), b(b"2"), b(b"__TXN"), b(b"0")],
+            vec![b(b"__TXN"), b(b"1"), b(b"1"), b(b"FLUSHALL"), b(b"extra")],
+            vec![b(b"__TXN"), b(b"not-a-count")],
+        ] {
+            assert_eq!(Effect::parse(&malformed), None, "{malformed:?}");
         }
     }
 

@@ -8,16 +8,155 @@ step() { printf '\n== %s\n' "$*"; }
 step "cargo fmt";    cargo fmt --all -- --check
 step "cargo clippy"; cargo clippy -q --all-targets --locked -- -D warnings
 step "cargo test";   cargo test -q --locked
-step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication
+step "cluster checker RESP encoding regression"; python3 -m unittest discover -s scripts -p 'test_check_cluster_placement.py'
+step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication --test transactions
+step "docker compose cluster profile config"; docker compose --profile cluster config -q
 step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/null
-step "release build"; cargo build -q --release --locked
+step "release build"; cargo build -q --release --bins --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
-docker_clean() { docker rm -f rhcs-ci >/dev/null 2>&1; docker volume rm -f rhcs-ci-data >/dev/null 2>&1; true; }
+docker_clean() {
+  docker rm -f rhcs-ci rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
+  docker volume rm -f rhcs-ci-data rhcs-cluster-a-data rhcs-cluster-b-data rhcs-cluster-c-data >/dev/null 2>&1
+  true
+}
 docker_clean
 trap docker_clean EXIT
 docker run -d --name rhcs-ci -p 16379:6379 -v rhcs-ci-data:/data rust-high-concurrency-system:ci --dir /data >/dev/null
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16379) 2>/dev/null && break; sleep 0.1; done
+step "redis-cli MULTI/INCR/EXEC smoke"
+txn_reply=$(printf 'MULTI\nINCR rhcs:txn-smoke\nEXEC\n' | docker run --rm -i --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379)
+txn_reply=${txn_reply//$'\r'/}
+printf '%s\n' "$txn_reply"
+[[ "$txn_reply" == $'OK\nQUEUED\n1' ]]
+step "redis-cli HSET/HGETALL smoke"
+hash_reply=$(printf 'HSET rhcs:hash-smoke field value\nHGETALL rhcs:hash-smoke\n' | docker run --rm -i --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379)
+hash_reply=${hash_reply//$'\r'/}
+printf '%s\n' "$hash_reply"
+[[ "$hash_reply" == $'1\nfield\nvalue' ]]
+step "redis-cli list RPUSH/LRANGE/BLPOP and blocking timeout smoke"
+list_reply=$(printf 'RPUSH rhcs:list-smoke one two\nLRANGE rhcs:list-smoke 0 -1\nBLPOP rhcs:list-smoke 0.1\nBLPOP rhcs:list-smoke 0.1\nBLPOP rhcs:list-smoke 0.01\n' | docker run --rm -i --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379)
+list_reply=${list_reply//$'\r'/}
+printf '%s\n' "$list_reply"
+[[ "$list_reply" == $'2\none\ntwo\nrhcs:list-smoke\none\nrhcs:list-smoke\ntwo' ]]
+step "Redis 7.4 sorted-set TCP differential"
+docker run -d --name rhcs-zset-diff-redis -p 127.0.0.1:16380:6379 redis:7.4 >/dev/null
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16380) 2>/dev/null && break; sleep 0.1; done
+python3 scripts/zset_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16380
 ./target/release/kvbench --addr 127.0.0.1:16379 --conns 8 --requests 20000
+step "Redis 7.4 streams TCP differential"
+docker run -d --name rhcs-stream-diff-redis -p 127.0.0.1:16381:6379 redis:7.4 >/dev/null
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16381) 2>/dev/null && break; sleep 0.1; done
+python3 scripts/stream_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16381
+step "stream consumer-group at-least-once TCP test"
+python3 scripts/stream_at_least_once.py --addr 127.0.0.1:16379
+step "three-node cluster routing and Redis CLI smoke"
+docker run -d --entrypoint kvd --network host --name rhcs-cluster-a -v rhcs-cluster-a-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16400 --metrics "" --dir /data --cluster-enabled >/dev/null
+docker run -d --entrypoint kvd --network host --name rhcs-cluster-b -v rhcs-cluster-b-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16401 --metrics "" --dir /data --cluster-enabled >/dev/null
+docker run -d --entrypoint kvd --network host --name rhcs-cluster-c -v rhcs-cluster-c-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16402 --metrics "" --dir /data --cluster-enabled >/dev/null
+for port in 16400 16401 16402; do
+  for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && break; sleep 0.1; done
+done
+./target/release/kvd-cluster create 127.0.0.1:16400 127.0.0.1:16401 127.0.0.1:16402
+cluster_key=$(python3 - <<'PY'
+def slot(key):
+    start = key.find(b"{")
+    if start >= 0:
+        end = key.find(b"}", start + 1)
+        if end > start + 1:
+            key = key[start + 1:end]
+    crc = 0
+    for byte in key:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xffff if crc & 0x8000 else (crc << 1) & 0xffff
+    return crc & 0x3fff
+for index in range(100000):
+    key = f"cluster-smoke-{index}".encode()
+    if 5461 <= slot(key) <= 10922:
+        print(key.decode())
+        break
+else:
+    raise SystemExit("no key found in node B's slot range")
+PY
+)
+redis_set=$(docker run --rm --network host redis:7.4 redis-cli -c --raw -h 127.0.0.1 -p 16400 SET "$cluster_key" cluster-value)
+redis_get=$(docker run --rm --network host redis:7.4 redis-cli -c --raw -h 127.0.0.1 -p 16402 GET "$cluster_key")
+[[ "$redis_set" == "OK" && "$redis_get" == "cluster-value" ]]
+cluster_bench=$(docker run --rm --network host redis:7.4 redis-benchmark --cluster -h 127.0.0.1 -p 16400 -t set,get -n 1000 -c 10 -P 16 -r 1000 -q)
+printf '%s\n' "$cluster_bench"
+cluster_check=$(docker run --rm --network host redis:7.4 redis-cli --cluster check 127.0.0.1:16400)
+printf '%s\n' "$cluster_check"
+[[ "$cluster_check" == *"All 16384 slots covered."* ]]
+./target/release/kvd-cluster check --seed 127.0.0.1:16400
+step "live cluster reshard under eight-client load"
+node_a=$(docker run --rm --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16400 CLUSTER MYID)
+node_b=$(docker run --rm --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16401 CLUSTER MYID)
+node_c=$(docker run --rm --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16402 CLUSTER MYID)
+for port in 16400 16401 16402; do
+  docker run --rm --network host redis:7.4 redis-cli -h 127.0.0.1 -p "$port" FLUSHALL >/dev/null
+done
+load_tag=$(python3 - <<'PY'
+def slot(key):
+    start = key.find(b"{")
+    if start >= 0:
+        end = key.find(b"}", start + 1)
+        if end > start + 1:
+            key = key[start + 1:end]
+    crc = 0
+    for byte in key:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xffff if crc & 0x8000 else (crc << 1) & 0xffff
+    return crc & 0x3fff
+for index in range(100000):
+    tag = f"live-{index}"
+    if slot(f"{{{tag}}}".encode()) < 2048:
+        print(tag)
+        break
+PY
+)
+counter_prefix="cluster-counter"
+list_key="cluster-list{$load_tag}"
+cluster_work_dir="${HOME:-.}"
+ready_file="$cluster_work_dir/cluster-live-ready-$$"
+state_file="$cluster_work_dir/cluster-live-state.json"
+cluster_log="$cluster_work_dir/cluster-live-reshard.log"
+python3 scripts/cluster_load.py --seed 127.0.0.1:16400 --counter-prefix "$counter_prefix" --list "$list_key" --tasks 8 --increments 10000 --seed-keys 2000 --delay-ms 1 --ready-file "$ready_file" --state-file "$state_file" > "$cluster_log" 2>&1 &
+load_pid=$!
+for _ in $(seq 1 100); do [[ -f "$ready_file" ]] && break; sleep 0.1; done
+[[ -f "$ready_file" ]]
+reshard_start=$(date +%s%N)
+reshard_a=$(./target/release/kvd-cluster reshard --seed 127.0.0.1:16400 --from "$node_a" --to "$node_b" --slots 4096)
+printf '%s\n' "$reshard_a"
+reshard_b=$(./target/release/kvd-cluster reshard --seed 127.0.0.1:16401 --from "$node_b" --to "$node_c" --slots 2048)
+printf '%s\n' "$reshard_b"
+reshard_finish=$(date +%s%N)
+load_status=0
+wait "$load_pid" || load_status=$?
+cat "$cluster_log"
+rm -f "$ready_file"
+[[ $load_status == 0 ]]
+keys_a=$(sed -n 's/.*keys=\([0-9][0-9]*\).*/\1/p' <<<"$reshard_a" | tail -n 1)
+keys_b=$(sed -n 's/.*keys=\([0-9][0-9]*\).*/\1/p' <<<"$reshard_b" | tail -n 1)
+keys_migrated=$(( ${keys_a:-0} + ${keys_b:-0} ))
+reshard_elapsed_ms=$(( (reshard_finish - reshard_start) / 1000000 ))
+((reshard_elapsed_ms == 0)) && reshard_elapsed_ms=1
+printf 'live_reshard keys_migrated=%s keys_per_sec=%s elapsed_ms=%s\n' "$keys_migrated" "$((keys_migrated * 1000 / reshard_elapsed_ms))" "$reshard_elapsed_ms"
+python3 scripts/check_cluster_placement.py --a 127.0.0.1:16400 --b 127.0.0.1:16401 --c 127.0.0.1:16402 --counter-prefix "$counter_prefix" --list "$list_key"
+step "restart all cluster nodes from AOF"
+for node in a b c; do docker stop -t 10 "rhcs-cluster-$node" >/dev/null; docker rm "rhcs-cluster-$node" >/dev/null; done
+docker run -d --entrypoint kvd --network host --name rhcs-cluster-a -v rhcs-cluster-a-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16400 --metrics "" --dir /data --cluster-enabled >/dev/null
+docker run -d --entrypoint kvd --network host --name rhcs-cluster-b -v rhcs-cluster-b-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16401 --metrics "" --dir /data --cluster-enabled >/dev/null
+docker run -d --entrypoint kvd --network host --name rhcs-cluster-c -v rhcs-cluster-c-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16402 --metrics "" --dir /data --cluster-enabled >/dev/null
+for port in 16400 16401 16402; do
+  for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null && break; sleep 0.1; done
+done
+./target/release/kvd-cluster check --seed 127.0.0.1:16400
+redis_cli_reply=$(docker run --rm --network host redis:7.4 redis-cli --cluster check 127.0.0.1:16400)
+printf '%s\n' "$redis_cli_reply"
+[[ "$redis_cli_reply" == *"All 16384 slots covered."* ]]
+python3 scripts/cluster_load.py --seed 127.0.0.1:16400 --counter-prefix "$counter_prefix" --list "$list_key" --verify-state-file "$state_file"
+python3 scripts/check_cluster_placement.py --a 127.0.0.1:16400 --b 127.0.0.1:16401 --c 127.0.0.1:16402 --counter-prefix "$counter_prefix" --list "$list_key"
 docker stop -t 10 rhcs-ci >/dev/null
 docker logs rhcs-ci 2>&1 | grep -q "shutdown complete"
 [[ $(docker inspect -f '{{.State.ExitCode}}' rhcs-ci) == 0 ]]

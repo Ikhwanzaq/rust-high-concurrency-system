@@ -8,6 +8,8 @@
 | `--metrics` | `127.0.0.1:9121` | `/metrics`, `/healthz`; empty string disables |
 | `--shards` | 16 × cores | Rounded up to a power of two |
 | `--threads` | cores | tokio worker threads |
+| `--maxmemory` | 0 (unlimited) | Bytes, or `kb`/`mb`/`gb` (1024-based); divided per shard |
+| `--maxmemory-policy` | `noeviction` | `noeviction`, `allkeys-lru`, `volatile-lru`, `allkeys-random` |
 | `--max-clients` | 10000 | Also check `ulimit -n` is higher |
 | `--max-bulk` | 16 MiB | Largest value/argument |
 | `--idle-timeout` | 0 (off) | Seconds |
@@ -20,6 +22,7 @@
 | `--replicaof` | unset (leader) | `host:port` of the leader; the node starts read-only and copies it |
 | `--repl-backlog-size` | 16 MiB | Journal bytes a leader keeps for reconnecting followers; must exceed what is written during a full copy |
 | `--repl-timeout` | 5 | Seconds of silence after which a follower reconnects; also the limit for a peer that stops reading |
+| `--cluster-enabled` | off | Enables Redis slot routing; requires `--dir` and persistent `nodes.json` |
 
 Logging: `RUST_LOG=debug` (default `info`).
 
@@ -29,9 +32,14 @@ Logging: `RUST_LOG=debug` (default `info`).
 |---|---|---|
 | `kv_connections_rejected_total` | rate > 0 | Hitting `--max-clients`: raise it or find the leaking client |
 | `kv_connections_active` | near max-clients | Same, earlier warning |
+| `kv_blocked_clients` | sustained unexpected growth | Connections waiting on `BLPOP`, `BRPOP`, or `BLMOVE`; check producers, key names, and timeout behavior |
+| `rate(kv_blocked_timeouts_total[5m])` | unexpectedly high | Blocking timeouts are frequent; check producer health and list-key routing |
+| `rate(kv_blocked_served_total[5m])` | — | Number of blocked clients served by list writes |
 | `kv_protocol_errors_total` | rate spike | Non-RESP traffic or oversized frames; check client versions |
 | `kv_command_errors_total` / `kv_commands_total` | ratio > 1% | Clients sending wrong types/arity |
-| `kv_keys` | growth without bound | No TTLs on keys; there is no eviction yet |
+| `(kv_maxmemory_bytes > 0) and (kv_used_memory_bytes / kv_maxmemory_bytes > 0.9)` | sustained > 5 min | A leader is near its per-shard limits; increase memory or reduce key/value sizes. Replicas intentionally ignore local maxmemory and may exceed it. |
+| `rate(kv_evicted_keys_total[5m])` | sustained rate > 0 | Eviction is active; investigate write volume, policy, and whether the configured budget is undersized |
+| `kv_keys` | growth without bound | Check for keys without TTLs and review the configured memory policy |
 | `kv_commands_total / kv_batches_total` | — | Average pipeline depth; ~1 means clients do not pipeline |
 | `kv_aof_write_errors_total` | rate > 0 | AOF `write` failing (disk full?). Writes stall until it succeeds; free space |
 | `kv_rewrite_failures_total` | rate > 0 | Snapshot failed; the AOF keeps growing. Check disk space and the log |
@@ -48,12 +56,35 @@ Logging: `RUST_LOG=debug` (default `info`).
 
 ## Operations
 
+- **Hashes**: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HLEN`, `HEXISTS`, `HGETALL`,
+  `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`, and `HINCRBYFLOAT` operate on one hash key. A hash is
+  one eviction victim; field storage is included in the shard budget. String and hash commands
+  against the wrong value type return `WRONGTYPE`. `HGETALL` is O(n) and holds the shard lock
+  while it copies the fields, so use it with care for very large hashes.
+- **Lists**: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`,
+  `LSET`, `LTRIM`, `LREM`, and `LMOVE` operate on one list key (two for `LMOVE`). Blocking
+  `BLPOP`, `BRPOP`, and `BLMOVE` timeouts are seconds; zero waits forever. Watch
+  `kv_blocked_clients` and `INFO blocked_clients` when diagnosing consumers that are waiting longer
+  than expected.
+- **Snapshot compatibility**: `KVDSNAP3` includes the source shard count and per-shard AOF
+  watermarks along with string, hash, and list tags. Recovery still accepts `KVDSNAP1` and
+  `KVDSNAP2`, assigning them zero watermarks. Full replication resync remains RESP-based and
+  carries `SYNCSHARD` markers so streamed effects can be filtered per key.
+- **Transactions**: `MULTI`/`EXEC` makes the queued commands atomic to readers and commits their
+  effects as one AOF/replication record. Queue-time errors dirty the transaction; runtime errors
+  are returned per command and do not roll back successful effects. `WATCH` aborts `EXEC` with a
+  null array when a watched key changes; retry the whole optimistic operation.
 - **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s, plus the final
   fsync or snapshot. Without `--dir` data is in memory only and a restart empties the store.
 - **Persistence**: `kvd --dir /var/lib/kvd`. In Docker mount a volume and pass the flag:
   `docker run -v kvd-data:/data kvd --dir /data`. The image runs as uid 65532 and ships an empty
   `/data` owned by it, so a named volume works as is; a bind-mounted host directory must be
   writable by that uid.
+- **Memory limit and replicas**: set `--maxmemory` and `--maxmemory-policy` on the leader. Evictions
+  are journaled as `DEL` before their triggering write, so AOF recovery and replicas reproduce
+  them. Replay and snapshots do not evict; after recovery an over-budget warning means the next
+  memory-requiring write applies the configured policy. Replicas do not evict locally, matching Redis
+  `replica-ignore-maxmemory yes`, and can use more memory than their local setting.
 - **Backup**: `redis-cli BGSAVE`, wait for `LASTSAVE` to change, copy `snapshot.*.kvs` and
   `appendonly.*.aof` together. One instance per directory; nothing locks it.
 - **Start refused with "checksum mismatch" / "not a journal record" / "at byte N"**: the files are
@@ -82,3 +113,16 @@ Logging: `RUST_LOG=debug` (default `info`).
 - **Health**: `curl :9121/healthz` or `redis-cli PING`.
 - **Inspect**: `redis-cli INFO`, `redis-cli DBSIZE`.
 - **Load test**: `kvbench --addr host:6379 --conns 50 --pipeline 16`.
+- **Static cluster**: start each node with `--cluster-enabled --dir <node-dir>`, then run
+  `kvd-cluster create host-a:6379 host-b:6379 host-c:6379`. Use
+  `kvd-cluster reshard --seed host-a:6379 --from <node-id> --to <node-id> --slots N` to move slots,
+  and `kvd-cluster check --seed host-a:6379` to verify ownership agreement. `CLUSTER SETCONFIG` and
+  `SETSLOT` (including KVD's `SETSLOT BATCH` admin extension) are accepted from any client: firewall
+  cluster endpoints so only trusted operators can reach them. Redis-compatible slot routing does
+  not include gossip or automatic failover.
+- **Compose cluster**: `docker compose --profile cluster up` starts three nodes and runs the
+  one-shot `cluster-init` service. Clients on the Compose network should use the advertised
+  `kvd-a`, `kvd-b`, and `kvd-c` endpoints; host-published ports are 16379–16381, but redirects use
+  the Compose service names.
+- **Migration**: KVD's `DUMP` payload is versioned and checksummed but not Redis-RDB-compatible.
+  `MIGRATE` waits for target acknowledgements and rechecks source key versions before deletion.

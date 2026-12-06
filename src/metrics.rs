@@ -28,6 +28,10 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn render(&self, store: &Store) -> String {
+        self.render_with_keyspace(store, store.len(), store.used_memory())
+    }
+
+    pub fn render_with_keyspace(&self, store: &Store, keys: usize, used_memory: usize) -> String {
         let mut out = String::with_capacity(2048);
         let mut put = |name: &str, kind: &str, help: &str, v: u64| {
             let _ = writeln!(
@@ -94,13 +98,49 @@ impl Metrics {
             "keys",
             "gauge",
             "Stored keys, including expired keys not yet reclaimed.",
-            store.len() as u64,
+            keys as u64,
+        );
+        put(
+            "used_memory_bytes",
+            "gauge",
+            "Bytes used by stored key/value entries.",
+            used_memory as u64,
+        );
+        put(
+            "maxmemory_bytes",
+            "gauge",
+            "Configured maximum store memory in bytes; zero means unlimited.",
+            store.maxmemory() as u64,
+        );
+        put(
+            "evicted_keys_total",
+            "counter",
+            "Keys removed by maxmemory eviction.",
+            store.evicted_total(),
         );
         put(
             "expired_keys_total",
             "counter",
             "Keys removed by expiry.",
             store.expired_total(),
+        );
+        put(
+            "blocked_clients",
+            "gauge",
+            "Clients waiting on blocking list commands.",
+            store.blocked_clients(),
+        );
+        put(
+            "blocked_served_total",
+            "counter",
+            "Blocking list commands served by a write.",
+            store.blocked_served_total(),
+        );
+        put(
+            "blocked_timeouts_total",
+            "counter",
+            "Blocking list commands that timed out.",
+            store.blocked_timeouts_total(),
         );
         put(
             "shards",

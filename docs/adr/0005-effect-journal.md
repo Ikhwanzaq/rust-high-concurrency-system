@@ -12,13 +12,15 @@ either stopping all writes or `fork()` with its copy-on-write memory spike.
 
 ## Decision
 The store appends a record to one journal while holding the shard lock(s) of the keys it changed.
-Records are effects (`SET k v PXAT ms`, `MSET`, `DEL`, `PEXPIREAT`, `PERSIST`, `FLUSHALL`): each
-overwrites its keys entirely or only moves the deadline of an existing key.
+Records are deterministic effects (`SET k v PXAT ms`, `MSET`, `DEL`, `PEXPIREAT`, `PERSIST`,
+`FLUSHALL`, and list operations).
 
 - The AOF is the journal, written by one thread with group commit.
-- A snapshot copies one shard at a time without pausing writes. It is not a consistent cut, and
-  does not need to be: recovery replays the journal from a point before the first shard was copied,
-  and re-applying records the snapshot already contains is harmless.
+- A `KVDSNAP3` snapshot copies one shard at a time without pausing writes and records the current
+  AOF position under each shard lock. Recovery filters each effect by stable shard and record
+  start offset; destructive effects such as list pops are not replayed over data already copied.
+  Legacy `KVDSNAP1`/`KVDSNAP2` snapshots use zero marks because they contain only idempotent value
+  effects.
 - Replies wait for the `write` (`everysec`, `no`) or the `fsync` (`always`) covering their batch.
 
 ## Alternatives rejected
@@ -34,7 +36,7 @@ overwrites its keys entirely or only moves the deadline of an existing key.
 ## Consequences
 - One mutex (the journal buffer) is shared by all writes when persistence is on; critical section
   is one record encode + append.
-- Expiry is journalled as `DEL`, and replay never consults the clock, so the same journal gives
-  the same state whenever it is replayed. Replication can ship the same records.
+- Expiry is journalled as `DEL`, and replay never consults the clock, so the same journal and
+  snapshot boundary always recover the same state. Replication can ship the same records.
 - Eviction, or any future way a key disappears, must journal a `DEL` under the shard lock.
 - A snapshot alone is not point-in-time; snapshot + the AOF of the same generation is.

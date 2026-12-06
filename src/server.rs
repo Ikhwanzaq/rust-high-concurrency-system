@@ -32,19 +32,24 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::cmd::{execute, Ctx, Outcome, Tally};
+use crate::cluster::ClusterState;
+use crate::cmd::{
+    execute, execute_blocking, is_blocking_command, ConnectionState, Ctx, Outcome, Tally,
+};
 use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
 use crate::persist::{PersistConfig, Persistence};
 use crate::replication::{self, ReplConfig, Replication};
 use crate::resp::{self, Limits};
-use crate::store::Store;
+use crate::store::{Eviction, Store};
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub addr: SocketAddr,
     pub metrics_addr: Option<SocketAddr>,
     pub shards: usize,
+    pub maxmemory: usize,
+    pub eviction: Eviction,
     pub max_clients: usize,
     pub limits: Limits,
     /// Unparsed input allowed per connection before it is closed.
@@ -61,6 +66,7 @@ pub struct Config {
     /// Data directory and durability policy; `None` keeps everything in memory.
     pub persist: Option<PersistConfig>,
     pub repl: ReplConfig,
+    pub cluster_enabled: bool,
 }
 
 impl Default for Config {
@@ -70,6 +76,8 @@ impl Default for Config {
             addr: ([127, 0, 0, 1], 6379).into(),
             metrics_addr: None,
             shards: (cores * 16).next_power_of_two(),
+            maxmemory: 0,
+            eviction: Eviction::NoEviction,
             max_clients: 10_000,
             limits: Limits::default(),
             max_query_buffer: 64 << 20,
@@ -81,6 +89,7 @@ impl Default for Config {
             sweep_budget: 256,
             persist: None,
             repl: ReplConfig::default(),
+            cluster_enabled: false,
         }
     }
 }
@@ -91,6 +100,7 @@ pub struct Shared {
     pub journal: Arc<Journal>,
     pub persist: Option<Persistence>,
     pub repl: Replication,
+    pub cluster: Option<Arc<ClusterState>>,
 }
 
 pub struct Server {
@@ -111,12 +121,36 @@ impl Server {
         sock.set_reuseaddr(true)?;
         sock.bind(cfg.addr)?;
         let listener = sock.listen(4096)?;
+        let bound_addr = listener.local_addr()?;
         let metrics_listener = match cfg.metrics_addr {
             Some(a) => Some(TcpListener::bind(a).await?),
             None => None,
         };
+        let cluster = if cfg.cluster_enabled {
+            let persist = cfg.persist.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cluster mode requires --dir for persistent nodes.json",
+                )
+            })?;
+            Some(ClusterState::open(
+                &persist.dir,
+                bound_addr.ip().to_string(),
+                bound_addr.port(),
+            )?)
+        } else {
+            None
+        };
         let journal = Arc::new(Journal::new());
-        let store = Store::with_journal(cfg.shards, journal.clone());
+        let mut store = Store::with_journal_and_limits(
+            cfg.shards,
+            journal.clone(),
+            cfg.maxmemory,
+            cfg.eviction,
+        );
+        if cluster.is_some() {
+            store.enable_cluster_index();
+        }
         let metrics = Metrics::default();
         // Recovery finishes before the first connection is accepted; clients
         // that connect meanwhile wait in the listen backlog.
@@ -131,6 +165,16 @@ impl Server {
             }
             None => (store, None),
         };
+        if cfg.maxmemory > 0 {
+            let used = store.used_memory();
+            if used > cfg.maxmemory {
+                warn!(
+                    used_memory = used,
+                    maxmemory = cfg.maxmemory,
+                    "recovered keyspace exceeds maxmemory; the configured policy will apply on the next write"
+                );
+            }
+        }
         let repl = Replication::new(cfg.repl.clone(), &store, metrics.repl.clone());
         let shared = Arc::new(Shared {
             repl,
@@ -138,6 +182,7 @@ impl Server {
             metrics,
             journal,
             persist,
+            cluster,
         });
         Ok(Server {
             listener,
@@ -278,6 +323,7 @@ async fn connection(
     let mut rbuf = BytesMut::with_capacity(16 << 10);
     let mut wbuf = BytesMut::with_capacity(16 << 10);
     let mut commit = sh.persist.as_ref().map(|p| p.commit());
+    let mut client = ConnectionState::new(&sh.store);
 
     loop {
         let cx = Ctx {
@@ -287,6 +333,7 @@ async fn connection(
             persist: sh.persist.as_ref(),
             repl: &sh.repl,
             journal: &sh.journal,
+            cluster: sh.cluster.as_deref(),
         };
         // `WAIT` and `PSYNC` end the batch: both need the connection itself.
         let mut wait = None;
@@ -296,7 +343,7 @@ async fn connection(
         loop {
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
-                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") => {
+                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") && !client.in_multi() => {
                     tally.commands += 1;
                     match wait_args(&args) {
                         Ok(w) => {
@@ -311,12 +358,24 @@ async fn connection(
                     }
                     break;
                 }
-                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") => {
+                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") && !client.in_multi() => {
                     psync = Some(args);
                     break;
                 }
+                Ok(Some(args)) if is_blocking_command(&args) && !client.in_multi() => {
+                    let stopped = tokio::select! {
+                        _ = stop.changed() => true,
+                        _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally, &mut client) => false,
+                    };
+                    if stopped {
+                        close = true;
+                    } else {
+                        more = true;
+                    }
+                    break;
+                }
                 Ok(Some(args)) => {
-                    if execute(&args, &cx, &mut wbuf, &mut tally) == Outcome::Close {
+                    if execute(&args, &cx, &mut wbuf, &mut tally, &mut client) == Outcome::Close {
                         close = true;
                         break;
                     }

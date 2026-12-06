@@ -1,0 +1,56 @@
+services:
+  kvd:
+    build: .
+    ports:
+      - "6379:6379"
+      - "9121:9121"
+    volumes:
+      - kvd-data:/data
+    command: ["--dir", "/data"]
+
+  kvd-a:
+    profiles: ["cluster"]
+    build: .
+    entrypoint: ["kvd", "--bind", "0.0.0.0:6379", "--metrics", ""]
+    command: ["--dir", "/data", "--cluster-enabled"]
+    ports:
+      - "16379:6379"
+    volumes:
+      - kvd-a-data:/data
+
+  kvd-b:
+    profiles: ["cluster"]
+    build: .
+    entrypoint: ["kvd", "--bind", "0.0.0.0:6379", "--metrics", ""]
+    command: ["--dir", "/data", "--cluster-enabled"]
+    ports:
+      - "16380:6379"
+    volumes:
+      - kvd-b-data:/data
+
+  kvd-c:
+    profiles: ["cluster"]
+    build: .
+    entrypoint: ["kvd", "--bind", "0.0.0.0:6379", "--metrics", ""]
+    command: ["--dir", "/data", "--cluster-enabled"]
+    ports:
+      - "16381:6379"
+    volumes:
+      - kvd-c-data:/data
+
+  cluster-init:
+    profiles: ["cluster"]
+    build: .
+    entrypoint: ["kvd-cluster"]
+    command: ["create", "kvd-a:6379", "kvd-b:6379", "kvd-c:6379"]
+    depends_on:
+      - kvd-a
+      - kvd-b
+      - kvd-c
+    restart: "no"
+
+volumes:
+  kvd-data:
+  kvd-a-data:
+  kvd-b-data:
+  kvd-c-data:

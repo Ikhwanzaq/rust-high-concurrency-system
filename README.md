@@ -9,6 +9,7 @@ consumers, connection limits, and a graceful shutdown that answers every command
 clients ─TCP─▶ accept loop ─(semaphore: max-clients)─▶ 1 task per connection
                                                        │ parse all buffered commands (zero-copy)
                                                        │ execute against the store
+                                                       │ MULTI/EXEC locks its shard set once
                                                        │ one write_all per batch
                                                        ▼
                        Store: 2^k shards × Mutex<HashMap + expiry heap>
@@ -32,6 +33,9 @@ rerun it on your machine before quoting them. ops/s, p99 in parentheses.
 | kvbench, 200 conns, pipeline 16, 100% SET | 2.29M (5.01 ms) | 0.66M (14.8 ms) |
 | redis-benchmark SET, 50 conns, P16 | 824k rps | 642k rps |
 | redis-benchmark GET, 50 conns, P16 | 819k rps | 747k rps |
+| redis-benchmark ZADD, 50 conns, P16, single key | 111k rps | 485k rps |
+| redis-benchmark ZADD, 50 conns, P16, single key, kvd `--threads 1` | 294k rps | 485k rps |
+| redis-benchmark ZADD, 50 conns, P16, 100k random keys | 802k rps | 605k rps |
 
 **AOF, `appendfsync everysec`** (kvd `--dir`, Redis `--appendonly yes`)
 
@@ -61,6 +65,11 @@ Read these with care:
   honest fsync the `always` rows drop for both servers.
 - `always` with group commit is faster than Redis mostly because many connections share one
   fsync; with a single unpipelined connection there is nothing to share.
+- The ZADD rows are medians of three 2M-request runs (`-r 100000`, `-c 50`, `-P 16`) with
+  persistence off and kvd using 16 shards. The single-key rows use `redis-benchmark -t zadd`;
+  the single-worker row starts kvd with `--threads 1`. The multi-key row uses
+  `ZADD z:__rand_int__ __rand_int__ m:__rand_int__`; `DBSIZE` was 100,000 on both servers.
+- The multi-key KVD ZADD runs ranged from 526k to 895k ops/s, so the table reports their median.
 
 Redis is single-threaded on purpose; the point is not "faster than Redis" but that the
 lock-striped design scales with cores without giving up atomic multi-key commands. The client
@@ -71,8 +80,32 @@ competes for the same 8 cores, which caps both servers.
 | Property | Test |
 |---|---|
 | Every split of the input stream parses identically; garbage never panics | [`resp.rs`](src/resp.rs) (incl. proptest) |
+| Store accounting and key slots stay exact across random mutations; sampled LRU protects hot keys | [`store.rs`](src/store.rs) |
+| `maxmemory` evicts under pipelined writes and noeviction OOM keeps TCP open | [`maxmemory_allkeys_lru_evicts_during_pipelined_sets`](tests/server.rs), [`noeviction_oom_keeps_tcp_connection_open`](tests/server.rs) |
 | 32 clients × 1000 `INCR` return exactly `1..=32000`, no duplicates | [`concurrent_incr_is_linearizable`](tests/server.rs) |
 | `MGET` never observes a half-applied `MSET` across shards | [`mset_mget_are_atomic_over_tcp`](tests/server.rs) |
+| Hash commands, type errors, overflow and float formatting follow the Redis contract | [`hash_commands_and_wrongtype_semantics`](tests/server.rs) |
+| Sorted-set commands, score ordering, flags, WRONGTYPE, and blocking FIFO behavior | [`sorted_set_commands_match_redis_order_and_errors`](tests/server.rs), [`blocking_zset_pops_are_fifo_and_multi_is_nonblocking`](tests/server.rs) |
+| 2,000 × 200 randomized sorted-set mutations match a BTreeMap model with invariant checks | [`skiplist_matches_ordered_model_for_two_thousand_random_sequences`](src/zset.rs) |
+| Stream ID generation, ordered ranges, limited trims, and PEL ownership invariants | [`stream.rs`](src/stream.rs) |
+| Stream replies and errors compared with Redis 7.4 over TCP | [`stream_diff.py`](scripts/stream_diff.py) |
+| 4 producers, 6 consumer-group clients, dropped batches, and XAUTOCLAIM conserve every entry | [`stream_at_least_once.py`](scripts/stream_at_least_once.py) |
+| KVDSNAP5 preserves stream groups and PEL; KVDSNAP4 remains readable | [`persist.rs`](src/persist.rs) |
+| Large stream DUMP payload fits the RESP bulk limit | [`large_stream_dump_fits_a_resp_bulk`](src/cmd.rs) |
+| Mixed string/hash/list accounting remains exact through randomized writes and eviction | [`random_string_hash_and_list_operations_preserve_accounting`](src/store.rs) |
+| List commands preserve Redis index/count behavior and same-key `LMOVE` rotation | [`list_commands_and_blocking_multi_semantics`](tests/server.rs) |
+| Three blocked pops are served FIFO by one five-element push; surplus and timeout cleanup are exact | [`blocking_list_fifo_surplus_multikey_and_timeout_cleanup`](tests/server.rs) |
+| 32 producers and 32 consumers conserve all 1,024 values across four lists | [`blocking_list_conservation_32_producers_32_consumers`](tests/server.rs) |
+| The same 1,024-item conservation stress survives `appendfsync always` and restart | [`blocking_list_conservation_aof_always_restart_digest`](tests/persistence.rs) |
+| Eight FIFO `BLMOVE` waiters across shards move every queue value exactly once | [`blocking_move_across_shards_preserves_queue_order_and_values`](tests/server.rs) |
+| List element accounting is exact and growth respects the shard OOM budget | [`list_operations_keep_accounting_and_obey_budget`](src/store.rs) |
+| `EXEC` transfers a value across shards without a broken sum in concurrent `MGET`s | [`cross_shard_transfer_and_mget_preserve_the_sum`](tests/server.rs) |
+| 16 concurrent `WATCH` clients × 500 `INCR`s finish at exactly 8000 | [`concurrent_watch_incr_clients_reach_exact_total`](tests/transactions.rs) |
+| AOF `always` restart preserves a transaction; a torn `__TXN` record is dropped whole | [`transactions.rs`](tests/transactions.rs) |
+| AOF restart preserves the hash digest; HSET/HINCRBY replay atomically inside `__TXN` | [`hash_aof_restart_preserves_digest`](tests/persistence.rs), [`transactions.rs`](tests/transactions.rs) |
+| `KVDSNAP1` and `KVDSNAP2` remain readable; `KVDSNAP3` round-trips lists | [`persist.rs`](src/persist.rs) |
+| Per-shard snapshot marks recover list pop/push/LMOVE, cross-shard transaction, and FLUSHALL races exactly | [`watermarks_make_rotation_races_recover_exactly`](src/persist.rs) |
+| Replication applies transfers atomically; `WAIT` then yields matching digests | [`replication_applies_transfers_atomically_and_converges_after_wait`](tests/transactions.rs) |
 | A client that never reads gets backpressure, others are not slowed | [`slow_consumer_gets_backpressure_and_is_isolated`](tests/server.rs) |
 | Shutdown mid-pipeline: answered == applied, idle clients see EOF | [`graceful_shutdown_answers_everything_it_executed`](tests/server.rs) |
 | Expired keys are reclaimed without being read | [`active_expiry_reclaims_untouched_keys`](tests/server.rs) |
@@ -87,6 +120,8 @@ competes for the same 8 cores, which caps both servers.
 | Leader + 2 followers under mixed write load, one joining midway, one with its link cut: identical keys, values and deadlines | [`followers_converge_under_load_with_a_late_joiner_and_a_cut_link`](tests/replication.rs) |
 | Leader killed with SIGKILL: the promoted follower has every write `WAIT 1` confirmed; old leader and a killed follower rejoin and converge | [`failover_keeps_every_write_a_follower_acknowledged`](tests/replication.rs) |
 | A follower that falls out of the backlog gets a full resync | [`falling_out_of_the_backlog_forces_a_full_resync`](tests/replication.rs) |
+| Full resync transfers a TTL hash larger than 1024 fields; `WAIT` yields a matching digest | [`full_resync_transfers_large_ttl_hash_in_hset_chunks`](tests/replication.rs) |
+| Full resync during concurrent list pushes/pops converges after `WAIT` | [`full_resync_converges_during_concurrent_list_push_pop_traffic`](tests/replication.rs) |
 | A follower acknowledges exactly the bytes it applied and resumes there; `WAIT` counts only such acknowledgements | [`follower_acknowledges_exactly_...`](tests/replication.rs), [`wait_counts_only_...`](tests/replication.rs) |
 
 ## Quick start
@@ -96,24 +131,79 @@ cargo run --release -- --bind 127.0.0.1:6379      # metrics on 127.0.0.1:9121
 cargo run --release -- --dir ./data               # + AOF and snapshots, recovered at startup
 cargo run --release -- --bind 127.0.0.1:6380 --metrics "" --replicaof 127.0.0.1:6379   # follower
 redis-cli SET k v EX 10 && redis-cli TTL k
+cargo run --release -- --maxmemory 256mb --maxmemory-policy allkeys-lru
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
+cargo run --release -- --dir ./node-a --cluster-enabled --bind 127.0.0.1:6379
+cargo run --release --bin kvd-cluster -- create 127.0.0.1:6379 127.0.0.1:6380 127.0.0.1:6381
 ./ci/local.sh            # merge gate: fmt, clippy, tests, docker build + SIGTERM smoke, links
 ./ci/local.sh --bench    # also the kvd vs Redis comparison
 ```
 
 Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
+For an isolated three-node static cluster, use `docker compose --profile cluster up`; the
+`cluster-init` service assigns slots. Cluster administration commands are accepted from every
+client, so do not expose cluster endpoints to untrusted networks. Clients on the Compose network
+should use the advertised `kvd-a`, `kvd-b`, and `kvd-c` addresses so MOVED and ASK redirects resolve.
+
+| Memory flag | Default | Notes |
+|---|---|---|
+| `--maxmemory` | `0` (unlimited) | Bytes, or a `kb`, `mb` or `gb` suffix (1024-based) |
+| `--maxmemory-policy` | `noeviction` | `noeviction`, `allkeys-lru`, `volatile-lru` or `allkeys-random` |
+
+With `noeviction`, memory-requiring writes that exceed the per-shard budget return an OOM error.
+LRU and random policies evict keys when needed; `volatile-lru` only selects keys with a TTL.
+Evicted keys are journaled as `DEL` effects before the write that triggered them, so AOF recovery
+and replication reproduce the leader's keyspace. Replay and snapshot loading never evict. Replicas
+also do not enforce their local maxmemory setting (like Redis `replica-ignore-maxmemory yes`), so
+their usage can exceed that setting while they follow a leader; the leader's eviction `DEL`s keep
+the keyspaces converged. Recovery warns if loaded usage is over maxmemory, and the next write
+applies the configured policy (eviction, or OOM under `noeviction`).
 
 ## Commands
 
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
+HSET HSETNX HGET HMGET HDEL HLEN HEXISTS HGETALL HKEYS HVALS HSTRLEN HINCRBY HINCRBYFLOAT
+LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LTRIM LREM LMOVE BLPOP BRPOP BLMOVE
+ZADD ZINCRBY ZREM ZCARD ZSCORE ZMSCORE ZRANK ZREVRANK ZCOUNT ZLEXCOUNT ZRANGE ZRANGEBYSCORE
+ZREVRANGEBYSCORE ZRANGEBYLEX ZREVRANGEBYLEX ZREVRANGE ZPOPMIN ZPOPMAX BZPOPMIN BZPOPMAX
+ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX XADD XLEN XRANGE XREVRANGE XDEL XTRIM XREAD
+XGROUP XREADGROUP XACK XPENDING XCLAIM XAUTOCLAIM XINFO TYPE DUMP RESTORE MIGRATE
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
-REPLICAOF WAIT QUIT`, plus `COMMAND`,
-`CONFIG` and `CLIENT` stubs for client handshakes. Replies and error strings match Redis.
+REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
+cluster-only `CLUSTER` subcommands `KEYSLOT`, `MYID`, `SLOTS`, `NODES`, `INFO`,
+`COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `SETCONFIG`, and `SETSLOT` (including KVD's `BATCH` admin form).
+String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
+commands remain available after OOM. Each collection is one eviction victim, and wrong-type
+accesses return Redis' `WRONGTYPE` error. Blocking list, zset, and stream reads use FIFO waiters
+and are interrupted cleanly by server shutdown; their timeouts are floating-point seconds and `0`
+waits forever. `XREADGROUP` delivery and PEL updates happen atomically when a waiter is served.
+Snapshots use `KVDSNAP5` with shard count, per-shard AOF watermarks, and string, hash, list, zset,
+and stream tags; recovery also loads `KVDSNAP1` through `KVDSNAP4`. Replication full resync remains
+a RESP stream, using per-shard `SYNCSHARD` markers, bounded collection chunks, exact stream group
+and PEL state, and `PEXPIREAT` for TTL collections.
+`XINFO STREAM` keeps Redis' reply fields, but `radix-tree-keys` and `radix-tree-nodes` are
+representation-specific because KVD stores entries in an ordered map rather than Redis listpacks.
+
+Optional cluster mode requires `--dir` and `--cluster-enabled`; use `kvd-cluster create`, `reshard`,
+and `check` to maintain static slot maps. It supports `CLUSTER KEYSLOT`, `MYID`, `SLOTS`, `NODES`,
+`INFO`, `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `ASKING`, `READONLY`, and `READWRITE`. KVD's
+versioned/checksummed `DUMP` payload is internal to KVD and is not compatible with Redis RDB files.
+`kvd-cluster reshard` uses KVD's administrative `CLUSTER SETSLOT BATCH` extension to persist each
+phase's slot updates together; the Redis-compatible single-slot `SETSLOT` form remains available.
+Automatic failover and cluster gossip are not implemented.
+
+`MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
+per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
+commands. A nonempty transaction is one internal journal record, so AOF recovery and replication
+apply its effects atomically.
 
 ## Docs
 
 - [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication
+- [ADR-0011](docs/adr/0011-sorted-set-data-type.md) — sorted-set representation, memory, persistence, and replication
+- [ADR-0012](docs/adr/0012-cluster-mode.md) — static cluster metadata, routing, resharding, and limits
+- [ADR-0013](docs/adr/0013-streams.md) — stream entries, consumer groups, blocking reads, and durability
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
 ## CI
