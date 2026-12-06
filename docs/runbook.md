@@ -14,6 +14,14 @@
 | `--max-bulk` | 16 MiB | Largest value/argument |
 | `--idle-timeout` | 0 (off) | Seconds |
 | `--shutdown-grace` | 5 | Seconds to drain on SIGTERM |
+| `--dir` | unset (memory only) | Data directory; enables persistence and recovery at startup |
+| `--appendonly` | `yes` | `no`: snapshots only (`--snapshot-interval`, `BGSAVE`, shutdown) |
+| `--appendfsync` | `everysec` | `always` / `everysec` / `no`; see the table in [DESIGN](../DESIGN.md#aof-and-group-commit) |
+| `--aof-rewrite-min-size` | 64 MiB | Rewrite when the AOF reaches this and the last snapshot's size; 0 = never |
+| `--snapshot-interval` | 60 | Seconds, only with `--appendonly no`; 0 = never |
+| `--replicaof` | unset (leader) | `host:port` of the leader; the node starts read-only and copies it |
+| `--repl-backlog-size` | 16 MiB | Journal bytes a leader keeps for reconnecting followers; must exceed what is written during a full copy |
+| `--repl-timeout` | 5 | Seconds of silence after which a follower reconnects; also the limit for a peer that stops reading |
 
 Logging: `RUST_LOG=debug` (default `info`).
 
@@ -29,11 +37,52 @@ Logging: `RUST_LOG=debug` (default `info`).
 | `rate(kv_evicted_keys_total[5m])` | sustained rate > 0 | Eviction is active; investigate write volume, policy, and whether the configured budget is undersized |
 | `kv_keys` | growth without bound | Check for keys without TTLs and review the configured memory policy |
 | `kv_commands_total / kv_batches_total` | — | Average pipeline depth; ~1 means clients do not pipeline |
+| `kv_aof_write_errors_total` | rate > 0 | AOF `write` failing (disk full?). Writes stall until it succeeds; free space |
+| `kv_rewrite_failures_total` | rate > 0 | Snapshot failed; the AOF keeps growing. Check disk space and the log |
+| `kv_aof_size_bytes` | far above `--aof-rewrite-min-size` | Rewrites are not completing |
+| `kv_last_save_timestamp_seconds` | — | Last completed snapshot (0 = none since start) |
+| `kv_recovery_truncated_bytes` | > 0 after a start | The previous run died mid-write; the torn record was dropped |
+| `kv_aof_fsyncs_total`, `kv_snapshot_size_bytes`, `kv_rewrites_total`, `kv_recovery_snapshot_keys`, `kv_recovery_aof_records` | — | Informational |
+| `kv_repl_link_up` | 0 on a follower for > 30 s | Follower cannot reach or sync with its leader; see its log ("replication link down") |
+| `kv_repl_link_drops_total` | rate > 0 | Flapping link, or the follower keeps falling out of the backlog |
+| `kv_repl_full_syncs_total` | rising without restarts | Backlog too small for the write rate: raise `--repl-backlog-size` |
+| `kv_repl_connected_replicas` | below the expected count on the leader | A follower is gone |
+| leader `master_repl_offset` minus follower `kv_repl_leader_offset` | growing | Follower cannot keep up (`INFO` on the leader shows `lag_bytes` per follower) |
+| `kv_repl_is_replica`, `kv_repl_partial_syncs_total` | — | Informational |
 
 ## Operations
 
-- **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s. Data is in memory
-  only; a restart empties the store.
+- **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s, plus the final
+  fsync or snapshot. Without `--dir` data is in memory only and a restart empties the store.
+- **Persistence**: `kvd --dir /var/lib/kvd`. In Docker mount a volume and pass the flag:
+  `docker run -v kvd-data:/data kvd --dir /data`. The image runs as uid 65532 and ships an empty
+  `/data` owned by it, so a named volume works as is; a bind-mounted host directory must be
+  writable by that uid.
+- **Backup**: `redis-cli BGSAVE`, wait for `LASTSAVE` to change, copy `snapshot.*.kvs` and
+  `appendonly.*.aof` together. One instance per directory; nothing locks it.
+- **Start refused with "checksum mismatch" / "not a journal record" / "at byte N"**: the files are
+  damaged beyond a torn tail and kvd did not touch them. Restore a backup, or, to accept the loss,
+  truncate the named AOF at the reported byte (`truncate -s N file`), or delete the damaged
+  snapshot (everything that was only in it is lost; the remaining AOF is still replayed).
+- **Disk full**: writes stall (reads continue) and `kv_aof_write_errors_total` grows. Free space;
+  writing resumes by itself and nothing acknowledged is lost.
+- **fsync error**: kvd aborts on purpose (see DESIGN). Check the disk, then restart; recovery reads
+  what really reached it.
+- **Export to Redis**: `redis-cli BGSAVE` is not needed; the AOF is RESP:
+  `redis-cli --pipe < appendonly.N.aof`.
+- **Add a follower**: `kvd --replicaof leader:6379 [--dir ...]`, or `redis-cli REPLICAOF leader 6379`
+  on a running node. Its keyspace is replaced by the leader's. Wait for
+  `master_link_status:up` in `INFO`. The role is not saved: pass `--replicaof` on every start.
+- **Failover (leader lost)**: there is no automatic election.
+  1. Make sure the old leader is really down or unreachable for clients; otherwise two nodes
+     accept writes and the old leader's are lost later.
+  2. Pick the follower with the highest `slave_repl_offset` and run `redis-cli REPLICAOF NO ONE`.
+  3. Point clients at it, and the other followers with `REPLICAOF newleader 6379` (full copy).
+  4. Bring the old leader back with `--replicaof newleader:6379`. It discards its own state.
+  Writes the old leader acknowledged but had not sent are lost unless the client used
+  `WAIT 1 <ms>` and got `1` back.
+- **Planned switch**: stop writers, `redis-cli WAIT <followers> 5000` on the leader until it
+  returns the full count, then promote as above.
 - **Health**: `curl :9121/healthz` or `redis-cli PING`.
 - **Inspect**: `redis-cli INFO`, `redis-cli DBSIZE`.
 - **Load test**: `kvbench --addr host:6379 --conns 50 --pipeline 16`.

@@ -12,6 +12,10 @@
 //! server memory per connection stays bounded by `max_query_buffer` plus one
 //! batch of output. Shutdown is checked only between phases, so every command
 //! that was executed has had its reply written.
+//!
+//! With persistence a third step sits between the two: after executing, the
+//! task waits until the AOF has caught up with the batch's journal records
+//! (fsynced under `appendfsync always`) before it writes the replies.
 
 use std::future::Future;
 use std::io;
@@ -20,16 +24,19 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
 use crate::cmd::{execute, Ctx, Outcome, Tally};
+use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
+use crate::persist::{PersistConfig, Persistence};
+use crate::replication::{self, ReplConfig, Replication};
 use crate::resp::{self, Limits};
 use crate::store::{Eviction, Store};
 
@@ -53,6 +60,9 @@ pub struct Config {
     pub sweep_interval: Duration,
     /// Max keys the active expiry sweep removes per shard per tick.
     pub sweep_budget: usize,
+    /// Data directory and durability policy; `None` keeps everything in memory.
+    pub persist: Option<PersistConfig>,
+    pub repl: ReplConfig,
 }
 
 impl Default for Config {
@@ -73,6 +83,8 @@ impl Default for Config {
             shutdown_grace: Duration::from_secs(5),
             sweep_interval: Duration::from_millis(100),
             sweep_budget: 256,
+            persist: None,
+            repl: ReplConfig::default(),
         }
     }
 }
@@ -80,6 +92,9 @@ impl Default for Config {
 pub struct Shared {
     pub store: Store,
     pub metrics: Metrics,
+    pub journal: Arc<Journal>,
+    pub persist: Option<Persistence>,
+    pub repl: Replication,
 }
 
 pub struct Server {
@@ -91,14 +106,57 @@ pub struct Server {
 
 impl Server {
     pub async fn bind(cfg: Config) -> io::Result<Server> {
-        let listener = TcpListener::bind(cfg.addr).await?;
+        // std's default backlog of 128 overflows when a few hundred clients
+        // connect at once; each dropped SYN costs that client a 1 s retry.
+        let sock = match cfg.addr {
+            SocketAddr::V4(_) => TcpSocket::new_v4()?,
+            SocketAddr::V6(_) => TcpSocket::new_v6()?,
+        };
+        sock.set_reuseaddr(true)?;
+        sock.bind(cfg.addr)?;
+        let listener = sock.listen(4096)?;
         let metrics_listener = match cfg.metrics_addr {
             Some(a) => Some(TcpListener::bind(a).await?),
             None => None,
         };
+        let journal = Arc::new(Journal::new());
+        let store = Store::with_journal_and_limits(
+            cfg.shards,
+            journal.clone(),
+            cfg.maxmemory,
+            cfg.eviction,
+        );
+        let metrics = Metrics::default();
+        // Recovery finishes before the first connection is accepted; clients
+        // that connect meanwhile wait in the listen backlog.
+        let (store, persist) = match cfg.persist.clone() {
+            Some(p) => {
+                let (j, stats) = (journal.clone(), metrics.persist.clone());
+                tokio::task::spawn_blocking(move || {
+                    Persistence::open(p, &store, j, stats).map(|p| (store, Some(p)))
+                })
+                .await
+                .map_err(io::Error::other)??
+            }
+            None => (store, None),
+        };
+        if cfg.maxmemory > 0 {
+            let used = store.used_memory();
+            if used > cfg.maxmemory {
+                warn!(
+                    used_memory = used,
+                    maxmemory = cfg.maxmemory,
+                    "recovered keyspace exceeds maxmemory; eviction will run on the next write"
+                );
+            }
+        }
+        let repl = Replication::new(cfg.repl.clone(), &store, metrics.repl.clone());
         let shared = Arc::new(Shared {
-            store: Store::with_limits(cfg.shards, cfg.maxmemory, cfg.eviction),
-            metrics: Metrics::default(),
+            repl,
+            store,
+            metrics,
+            journal,
+            persist,
         });
         Ok(Server {
             listener,
@@ -137,6 +195,14 @@ impl Server {
         let mut conns = JoinSet::new();
         let mut background = JoinSet::new();
         background.spawn(sweeper(shared.clone(), cfg.clone(), stop_rx.clone()));
+        if shared.persist.is_some() {
+            background.spawn(persister(shared.clone(), stop_rx.clone()));
+        }
+        background.spawn(replication::follower(
+            shared.clone(),
+            cfg.limits,
+            stop_rx.clone(),
+        ));
         if let Some(l) = metrics_listener {
             background.spawn(serve_metrics(l, shared.clone(), stop_rx.clone()));
         }
@@ -152,7 +218,7 @@ impl Server {
                         Ok(permit) => {
                             let (sh, cfg, stop) = (shared.clone(), cfg.clone(), stop_rx.clone());
                             conns.spawn(async move {
-                                connection(sock, &sh, &cfg, stop).await;
+                                connection(sock, sh, &cfg, stop).await;
                                 drop(permit);
                             });
                         }
@@ -187,6 +253,14 @@ impl Server {
             conns.shutdown().await;
         }
         while background.join_next().await.is_some() {}
+        // Nothing writes any more: flush and fsync what is buffered.
+        let sh = shared.clone();
+        tokio::task::spawn_blocking(move || match &sh.persist {
+            Some(p) => p.shutdown(&sh.store),
+            None => Ok(()),
+        })
+        .await
+        .map_err(io::Error::other)??;
         info!("shutdown complete");
         Ok(())
     }
@@ -210,10 +284,11 @@ impl Drop for Gauge<'_> {
 
 async fn connection(
     mut sock: TcpStream,
-    sh: &Shared,
+    sh: Arc<Shared>,
     cfg: &Config,
     mut stop: watch::Receiver<bool>,
 ) {
+    let sh = &*sh;
     let _ = sock.set_nodelay(true);
     let m = &sh.metrics;
     m.connections_total.fetch_add(1, Relaxed);
@@ -221,18 +296,44 @@ async fn connection(
     let _active = Gauge(&m.connections_active);
     let mut rbuf = BytesMut::with_capacity(16 << 10);
     let mut wbuf = BytesMut::with_capacity(16 << 10);
+    let mut commit = sh.persist.as_ref().map(|p| p.commit());
 
     loop {
         let cx = Ctx {
             store: &sh.store,
             metrics: m,
             now: Instant::now(),
+            persist: sh.persist.as_ref(),
+            repl: &sh.repl,
+            journal: &sh.journal,
         };
+        // `WAIT` and `PSYNC` end the batch: both need the connection itself.
+        let mut wait = None;
+        let mut psync = None;
         let mut tally = Tally::default();
         let (mut close, mut more) = (false, false);
         loop {
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
+                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") => {
+                    tally.commands += 1;
+                    match wait_args(&args) {
+                        Ok(w) => {
+                            wait = Some(w);
+                            more = true;
+                        }
+                        Err(e) => {
+                            tally.errors += 1;
+                            resp::error(&mut wbuf, e);
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") => {
+                    psync = Some(args);
+                    break;
+                }
                 Ok(Some(args)) => {
                     if execute(&args, &cx, &mut wbuf, &mut tally) == Outcome::Close {
                         close = true;
@@ -260,6 +361,24 @@ async fn connection(
         m.commands_total.fetch_add(tally.commands, Relaxed);
         m.command_errors_total.fetch_add(tally.errors, Relaxed);
 
+        // Nothing above yields, so the mark is this batch's last record.
+        if let Some(mark) = journal::take_mark() {
+            sh.journal.kick();
+            if let Some(c) = &mut commit {
+                c.wait(mark).await;
+            }
+        }
+        if let Some((want, limit)) = wait {
+            // Everything journalled so far, which includes this connection's
+            // writes; stricter than Redis' "this client's last write".
+            let target = sh.journal.offset();
+            let n = tokio::select! {
+                n = sh.repl.wait_acks(target, want, limit) => n,
+                _ = stop.changed() => break,
+            };
+            resp::int(&mut wbuf, n as i64);
+        }
+
         if !wbuf.is_empty() {
             m.batches_total.fetch_add(1, Relaxed);
             m.bytes_written_total.fetch_add(wbuf.len() as u64, Relaxed);
@@ -271,6 +390,12 @@ async fn connection(
             if wbuf.capacity() > 4 << 20 {
                 wbuf = BytesMut::with_capacity(16 << 10);
             }
+        }
+        if let Some(args) = psync {
+            if let Err(e) = replication::serve_replica(sock, rbuf, sh, &args, stop).await {
+                debug!(error = %e, "replica link closed");
+            }
+            return;
         }
         if close {
             break;
@@ -298,6 +423,18 @@ async fn connection(
         }
     }
     lingering_close(sock).await;
+}
+
+/// `WAIT numreplicas timeout-ms`; a timeout of 0 waits without limit.
+fn wait_args(a: &[Bytes]) -> Result<(usize, Option<Duration>), &'static str> {
+    let num = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
+    match a {
+        [_, n, ms] => match (num(n), num(ms)) {
+            (Some(n), Some(ms)) => Ok((n as usize, (ms > 0).then(|| Duration::from_millis(ms)))),
+            _ => Err("ERR value is not an integer or out of range"),
+        },
+        _ => Err("ERR wrong number of arguments for 'wait' command"),
+    }
 }
 
 /// Sends FIN, then discards input until the peer closes (bounded). Closing a
@@ -328,10 +465,36 @@ async fn sweeper(sh: Arc<Shared>, cfg: Arc<Config>, mut stop: watch::Receiver<bo
             _ = stop.changed() => return,
             _ = tick.tick() => {
                 let n = sh.store.sweep(Instant::now(), cfg.sweep_budget);
+                if journal::take_mark().is_some() {
+                    sh.journal.kick();
+                }
                 if n > 0 {
                     debug!(expired = n, "sweep");
                 }
             }
+        }
+    }
+}
+
+/// Runs snapshots / AOF rewrites, one at a time, off the runtime threads:
+/// when `BGSAVE` or `BGREWRITEAOF` asks, or when the periodic check is due.
+async fn persister(sh: Arc<Shared>, mut stop: watch::Receiver<bool>) {
+    let Some(p) = sh.persist.as_ref() else { return };
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = p.rewrite_requested() => {}
+            _ = tick.tick() => if !p.rewrite_due() { continue },
+        }
+        let sh2 = sh.clone();
+        let job = tokio::task::spawn_blocking(move || {
+            sh2.persist.as_ref().map(|p| p.rewrite(&sh2.store))
+        });
+        if matches!(job.await, Ok(Some(Err(_))) | Err(_)) {
+            // Already logged and counted; do not retry in a tight loop.
+            tokio::time::sleep(Duration::from_secs(10)).await;
         }
     }
 }
