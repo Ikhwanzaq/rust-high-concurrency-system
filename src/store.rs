@@ -9,16 +9,22 @@
 //! Expiry is both lazy (an expired key is removed when touched) and active
 //! (`sweep` pops due deadlines from each shard's heap). Every method takes
 //! `now` explicitly so TTL behaviour is testable without sleeping.
+//!
+//! Every change is also appended to the [`Journal`] before the shard lock is
+//! released, which is what makes the journal order equal the visible order.
 
 use std::cmp::Reverse;
 use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
+
+use crate::journal::{clock, Effect, Journal};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
@@ -79,14 +85,16 @@ pub struct Store {
     mask: usize,
     hasher: RandomState,
     expired: AtomicU64,
+    journal: Option<Arc<Journal>>,
 }
 
 impl Shard {
     /// Returns the live entry for `key`, deleting it first if it has expired.
-    fn live(&mut self, key: &[u8], now: Instant, expired: &AtomicU64) -> Option<&mut Entry> {
+    fn live(&mut self, key: &[u8], now: Instant, st: &Store) -> Option<&mut Entry> {
         if self.map.get(key).is_some_and(|e| e.dead(now)) {
             self.map.remove(key);
-            expired.fetch_add(1, Relaxed);
+            st.expired.fetch_add(1, Relaxed);
+            st.log(|j| j.del(&[key]));
             return None;
         }
         self.map.get_mut(key)
@@ -125,6 +133,25 @@ impl Store {
             mask: n - 1,
             hasher: RandomState::new(),
             expired: AtomicU64::new(0),
+            journal: None,
+        }
+    }
+
+    /// A store that appends every change to `journal`.
+    pub fn with_journal(shards: usize, journal: Arc<Journal>) -> Store {
+        Store {
+            journal: Some(journal),
+            ..Store::new(shards)
+        }
+    }
+
+    /// Runs `f` on the journal if something consumes it. Callers hold the
+    /// shard lock(s) of the keys they journal.
+    fn log(&self, f: impl FnOnce(&Journal)) {
+        if let Some(j) = &self.journal {
+            if j.is_active() {
+                f(j);
+            }
         }
     }
 
@@ -169,9 +196,7 @@ impl Store {
     }
 
     pub fn get(&self, key: &[u8], now: Instant) -> Option<Bytes> {
-        self.lock(key)
-            .live(key, now, &self.expired)
-            .map(|e| e.val.clone())
+        self.lock(key).live(key, now, self).map(|e| e.val.clone())
     }
 
     /// `SET`. Returns whether the value was written and the previous value.
@@ -183,9 +208,7 @@ impl Store {
         now: Instant,
     ) -> (bool, Option<Bytes>) {
         let mut s = self.lock(&key);
-        let old = s
-            .live(&key, now, &self.expired)
-            .map(|e| (e.val.clone(), e.exp));
+        let old = s.live(&key, now, self).map(|e| (e.val.clone(), e.exp));
         let ok = match opts.cond {
             Cond::Always => true,
             Cond::Nx => old.is_none(),
@@ -197,6 +220,7 @@ impl Store {
                 (true, None) => None,
                 (false, _) => opts.expires_at,
             };
+            self.log(|j| j.set(&key, &val, exp));
             s.insert(key, val, exp);
         }
         (ok, old.map(|(v, _)| v))
@@ -205,12 +229,13 @@ impl Store {
     /// `INCRBY`. Keeps any existing TTL, like Redis.
     pub fn incr_by(&self, key: &[u8], delta: i64, now: Instant) -> Result<i64, StoreError> {
         let mut s = self.lock(key);
-        let (cur, exp) = match s.live(key, now, &self.expired) {
+        let (cur, exp) = match s.live(key, now, self) {
             Some(e) => (parse_i64(&e.val).ok_or(StoreError::NotInteger)?, e.exp),
             None => (0, None),
         };
         let next = cur.checked_add(delta).ok_or(StoreError::Overflow)?;
         let val = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
+        self.log(|j| j.set(key, &val, exp));
         match s.map.get_mut(key) {
             Some(e) => e.val = val,
             None => s.insert(Bytes::copy_from_slice(key), val, exp),
@@ -221,26 +246,23 @@ impl Store {
     /// `DEL`: removes all keys atomically, returning how many existed.
     pub fn del<K: AsRef<[u8]>>(&self, keys: &[K], now: Instant) -> i64 {
         let mut m = self.lock_many(keys);
-        let mut n = 0;
+        let mut gone = Vec::new();
         for (i, k) in keys.iter().enumerate() {
             let s = m.shard(i);
-            if s.live(k.as_ref(), now, &self.expired).is_some() {
+            if s.live(k.as_ref(), now, self).is_some() {
                 s.map.remove(k.as_ref());
-                n += 1;
+                gone.push(k.as_ref());
             }
         }
-        n
+        self.log(|j| j.del(&gone));
+        gone.len() as i64
     }
 
     /// `EXISTS`: counts live keys; repeated keys count repeatedly.
     pub fn exists<K: AsRef<[u8]>>(&self, keys: &[K], now: Instant) -> i64 {
         let mut m = self.lock_many(keys);
         (0..keys.len())
-            .filter(|&i| {
-                m.shard(i)
-                    .live(keys[i].as_ref(), now, &self.expired)
-                    .is_some()
-            })
+            .filter(|&i| m.shard(i).live(keys[i].as_ref(), now, self).is_some())
             .count() as i64
     }
 
@@ -250,7 +272,7 @@ impl Store {
         (0..keys.len())
             .map(|i| {
                 m.shard(i)
-                    .live(keys[i].as_ref(), now, &self.expired)
+                    .live(keys[i].as_ref(), now, self)
                     .map(|e| e.val.clone())
             })
             .collect()
@@ -260,6 +282,7 @@ impl Store {
     pub fn mset(&self, pairs: Vec<(Bytes, Bytes)>) {
         let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| &k[..]).collect();
         let mut m = self.lock_many(&keys);
+        self.log(|j| j.mset(&pairs));
         for (i, (k, v)) in pairs.into_iter().enumerate() {
             m.shard(i).insert(k, v, None);
         }
@@ -269,14 +292,16 @@ impl Store {
     /// `now` deletes the key. Returns whether the key existed.
     pub fn expire_at(&self, key: &[u8], at: Instant, now: Instant) -> bool {
         let mut s = self.lock(key);
-        if s.live(key, now, &self.expired).is_none() {
+        if s.live(key, now, self).is_none() {
             return false;
         }
         if at <= now {
             s.map.remove(key);
             self.expired.fetch_add(1, Relaxed);
+            self.log(|j| j.del(&[key]));
             return true;
         }
+        self.log(|j| j.expire_at(key, at));
         s.map.get_mut(key).expect("live").exp = Some(at);
         s.push_deadline(at, Bytes::copy_from_slice(key));
         true
@@ -285,9 +310,10 @@ impl Store {
     /// `PERSIST`: returns whether a TTL was removed.
     pub fn persist(&self, key: &[u8], now: Instant) -> bool {
         let mut s = self.lock(key);
-        match s.live(key, now, &self.expired) {
+        match s.live(key, now, self) {
             Some(e) if e.exp.is_some() => {
                 e.exp = None;
+                self.log(|j| j.persist(key));
                 true
             }
             _ => false,
@@ -295,16 +321,20 @@ impl Store {
     }
 
     pub fn ttl(&self, key: &[u8], now: Instant) -> Ttl {
-        match self.lock(key).live(key, now, &self.expired) {
+        match self.lock(key).live(key, now, self) {
             None => Ttl::Missing,
             Some(Entry { exp: None, .. }) => Ttl::Persistent,
             Some(Entry { exp: Some(at), .. }) => Ttl::Expires(*at - now),
         }
     }
 
+    /// `FLUSHALL`. Holds every shard lock so the journal sees one cut: no
+    /// concurrent write lands on both sides of it.
     pub fn flush(&self) {
-        for s in self.shards.iter() {
-            *s.0.lock() = Shard::default();
+        let mut all: Vec<_> = self.shards.iter().map(|s| s.0.lock()).collect();
+        self.log(|j| j.flush());
+        for s in all.iter_mut() {
+            **s = Shard::default();
         }
     }
 
@@ -323,12 +353,76 @@ impl Store {
                 // Skip stale deadlines left by overwrites, PERSIST or re-EXPIRE.
                 if s.map.get(&key).is_some_and(|e| e.exp == Some(at)) {
                     s.map.remove(&key);
+                    self.log(|j| j.del(&[&key]));
                     removed += 1;
                 }
             }
         }
         self.expired.fetch_add(removed as u64, Relaxed);
         removed
+    }
+
+    /// Applies a journal record (AOF replay, replication). Unlike the command
+    /// methods this never consults the clock: a key whose deadline has passed
+    /// is still a key until a `DEL` record or local expiry removes it, so a
+    /// replay reaches the same state whenever it runs.
+    pub fn apply(&self, e: Effect) {
+        match e {
+            Effect::Set { key, val, exp } => {
+                let exp = exp.map(|ms| clock().instant(ms));
+                let mut s = self.lock(&key);
+                self.log(|j| j.set(&key, &val, exp));
+                s.insert(key, val, exp);
+            }
+            Effect::MSet(pairs) => self.mset(pairs),
+            Effect::Del(keys) => {
+                let mut m = self.lock_many(&keys);
+                self.log(|j| j.del(&keys));
+                for (i, k) in keys.iter().enumerate() {
+                    m.shard(i).map.remove(k);
+                }
+            }
+            Effect::ExpireAt(key, ms) => {
+                let at = clock().instant(ms);
+                let mut s = self.lock(&key);
+                if let Some(e) = s.map.get_mut(&key) {
+                    e.exp = Some(at);
+                    self.log(|j| j.expire_at(&key, at));
+                    s.push_deadline(at, key);
+                }
+            }
+            Effect::Persist(key) => {
+                let mut s = self.lock(&key);
+                if let Some(e) = s.map.get_mut(&key) {
+                    e.exp = None;
+                    self.log(|j| j.persist(&key));
+                }
+            }
+            Effect::Flush => self.flush(),
+        }
+    }
+
+    /// Copies one shard for a snapshot: `(key, value, deadline in Unix ms)`.
+    /// Values are reference-counted, so the lock is held for a pointer copy
+    /// per key, and only for this shard.
+    pub fn dump_shard(&self, i: usize) -> Vec<(Bytes, Bytes, Option<u64>)> {
+        let s = self.shards[i].0.lock();
+        s.map
+            .iter()
+            .map(|(k, e)| {
+                (
+                    k.clone(),
+                    e.val.clone(),
+                    e.exp.map(|at| clock().unix_ms(at)),
+                )
+            })
+            .collect()
+    }
+
+    /// Inserts a snapshot entry without journalling it.
+    pub fn load(&self, key: Bytes, val: Bytes, exp: Option<u64>) {
+        let exp = exp.map(|ms| clock().instant(ms));
+        self.lock(&key).insert(key, val, exp);
     }
 
     #[cfg(test)]

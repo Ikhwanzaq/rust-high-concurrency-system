@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 
 use crate::metrics::Metrics;
+use crate::persist::Persistence;
 use crate::resp;
 use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl};
 
@@ -19,6 +20,7 @@ pub struct Ctx<'a> {
     pub store: &'a Store,
     pub metrics: &'a Metrics,
     pub now: Instant,
+    pub persist: Option<&'a Persistence>,
 }
 
 /// Per-batch counters, published to [`Metrics`] by the connection.
@@ -242,6 +244,15 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 st.len(),
                 st.expired_total()
             );
+            if let Some(p) = cx.persist {
+                let c = p.config();
+                s.push_str(&format!(
+                    "# Persistence\r\naof_enabled:{}\r\nappendfsync:{}\r\ndir:{}\r\n",
+                    u8::from(c.appendonly),
+                    c.fsync.as_str(),
+                    c.dir.display()
+                ));
+            }
             s.push_str("# Metrics\r\n");
             for l in cx
                 .metrics
@@ -255,6 +266,18 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
             resp::bulk(out, s.as_bytes());
         }
         // Enough for redis-cli and redis-benchmark handshakes.
+        b"BGSAVE" | b"BGREWRITEAOF" => {
+            let p = cx
+                .persist
+                .ok_or("ERR persistence is disabled (start with --dir)")?;
+            p.request_rewrite();
+            resp::simple(out, "Background saving started");
+        }
+        b"LASTSAVE" => {
+            arity(a, a.len() == 1)?;
+            let t = &cx.metrics.persist.last_save_unix;
+            resp::int(out, t.load(std::sync::atomic::Ordering::Relaxed) as i64);
+        }
         b"COMMAND" | b"CONFIG" => resp::array_len(out, 0),
         b"CLIENT" => resp::simple(out, "OK"),
         b"QUIT" => resp::simple(out, "OK"),
@@ -279,6 +302,7 @@ mod tests {
             store: st,
             metrics: &m,
             now: Instant::now(),
+            persist: None,
         };
         let mut out = BytesMut::new();
         let mut t = Tally::default();

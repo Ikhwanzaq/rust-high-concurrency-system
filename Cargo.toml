@@ -14,6 +14,7 @@ path = "src/main.rs"
 [dependencies]
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
+crc32fast = "1"
 hdrhistogram = { version = "7", default-features = false }
 itoa = "1"
 parking_lot = "0.12"
@@ -23,6 +24,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
 proptest = "1"
+tempfile = "3"
 
 [profile.release]
 codegen-units = 1

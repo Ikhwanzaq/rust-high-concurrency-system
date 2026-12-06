@@ -1,0 +1,364 @@
+//! Effect journal: the ordered stream of keyspace changes.
+//!
+//! The store appends one record per applied change while it still holds the
+//! shard lock(s) of the keys involved, so the journal order is the order in
+//! which the changes became visible, and a multi-key command is one record.
+//! Records are *effects*, not the client's command: `INCR` is journalled as the
+//! resulting `SET`, a relative TTL as an absolute `PXAT`/`PEXPIREAT` in Unix
+//! milliseconds, a conditional `SET` only if it wrote, an expiry as a `DEL`.
+//! Replaying them never depends on the clock or on evaluating a condition.
+//!
+//! Effects are encoded as RESP commands that real Redis also understands
+//! (`SET k v [PXAT ms]`, `MSET`, `DEL`, `PEXPIREAT`, `PERSIST`, `FLUSHALL`).
+//!
+//! **Replay rule.** Every effect either overwrites the whole state of its keys
+//! (`SET`, `MSET`, `DEL`, `FLUSHALL`) or only changes the deadline of a key
+//! that exists (`PEXPIREAT`, `PERSIST`). Applying a suffix of the journal on
+//! top of a state that already contains some of that suffix therefore
+//! converges to the same state. Snapshots rely on this: they copy one shard at
+//! a time while writes continue, and recovery replays the journal from a point
+//! before the first shard was copied.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use bytes::{Bytes, BytesMut};
+use parking_lot::{Condvar, Mutex};
+
+use crate::resp;
+
+/// Maps the store's monotonic deadlines to wall-clock milliseconds and back.
+/// Anchored once per process, so later wall-clock jumps do not move deadlines.
+pub struct Clock {
+    instant: Instant,
+    unix_ms: u64,
+}
+
+pub fn clock() -> &'static Clock {
+    static CLOCK: OnceLock<Clock> = OnceLock::new();
+    CLOCK.get_or_init(|| Clock {
+        instant: Instant::now(),
+        unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+    })
+}
+
+impl Clock {
+    /// Never returns 0, which snapshots use for "no deadline".
+    pub fn unix_ms(&self, at: Instant) -> u64 {
+        let ms = match at.checked_duration_since(self.instant) {
+            Some(d) => self.unix_ms.saturating_add(d.as_millis() as u64),
+            None => self
+                .unix_ms
+                .saturating_sub((self.instant - at).as_millis() as u64),
+        };
+        ms.max(1)
+    }
+
+    /// A deadline too far in the past to represent becomes "already due".
+    pub fn instant(&self, unix_ms: u64) -> Instant {
+        if unix_ms >= self.unix_ms {
+            let d = Duration::from_millis(unix_ms - self.unix_ms);
+            self.instant
+                .checked_add(d)
+                .unwrap_or(self.instant + Duration::from_secs(100 * 365 * 86400))
+        } else {
+            self.instant
+                .checked_sub(Duration::from_millis(self.unix_ms - unix_ms))
+                .unwrap_or(self.instant)
+        }
+    }
+
+    pub fn now_unix_ms(&self) -> u64 {
+        self.unix_ms(Instant::now())
+    }
+}
+
+/// One decoded journal record. Deadlines are Unix milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    Set {
+        key: Bytes,
+        val: Bytes,
+        exp: Option<u64>,
+    },
+    MSet(Vec<(Bytes, Bytes)>),
+    Del(Vec<Bytes>),
+    ExpireAt(Bytes, u64),
+    Persist(Bytes),
+    Flush,
+}
+
+impl Effect {
+    /// Decodes a record written by [`Journal`]. Strict on purpose: anything
+    /// else in an AOF or a replication stream is corruption, not input.
+    pub fn parse(a: &[Bytes]) -> Option<Effect> {
+        let ms = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
+        Some(match (&a.first()?[..], a.len()) {
+            (b"SET", 3) => Effect::Set {
+                key: a[1].clone(),
+                val: a[2].clone(),
+                exp: None,
+            },
+            (b"SET", 5) if &a[3][..] == b"PXAT" => Effect::Set {
+                key: a[1].clone(),
+                val: a[2].clone(),
+                exp: Some(ms(&a[4])?),
+            },
+            (b"MSET", n) if n >= 3 && n % 2 == 1 => Effect::MSet(
+                a[1..]
+                    .chunks(2)
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .collect(),
+            ),
+            (b"DEL", n) if n >= 2 => Effect::Del(a[1..].to_vec()),
+            (b"PEXPIREAT", 3) => Effect::ExpireAt(a[1].clone(), ms(&a[2])?),
+            (b"PERSIST", 2) => Effect::Persist(a[1].clone()),
+            (b"FLUSHALL", 1) => Effect::Flush,
+            _ => return None,
+        })
+    }
+}
+
+thread_local! {
+    /// End offset of the last record this thread appended; see [`take_mark`].
+    static MARK: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Returns the journal offset just past the last record appended by this
+/// thread since the previous call, if any. A connection executes a batch
+/// without yielding, so this is "the offset my batch must wait for".
+pub fn take_mark() -> Option<u64> {
+    let m = MARK.replace(0);
+    (m != 0).then_some(m)
+}
+
+#[derive(Default)]
+struct Inner {
+    /// Bytes appended since the journal was created.
+    offset: u64,
+    scratch: BytesMut,
+    /// Records not yet taken by the AOF writer; `None` while there is no AOF.
+    aof: Option<BytesMut>,
+    /// Set by [`Journal::interrupt`]: the writer must not sleep.
+    interrupted: bool,
+}
+
+#[derive(Default)]
+pub struct Journal {
+    /// False until something consumes the journal, so an in-memory server
+    /// pays one relaxed load per write and nothing else.
+    active: AtomicBool,
+    inner: Mutex<Inner>,
+    wake: Condvar,
+}
+
+impl Journal {
+    pub fn new() -> Journal {
+        Journal::default()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.active.load(Relaxed)
+    }
+
+    pub fn offset(&self) -> u64 {
+        self.inner.lock().offset
+    }
+
+    /// Starts buffering records for the AOF writer.
+    pub fn enable_aof(&self) {
+        self.inner.lock().aof.get_or_insert_with(BytesMut::new);
+        self.active.store(true, Relaxed);
+    }
+
+    /// Bytes buffered for the AOF writer.
+    pub fn aof_pending(&self) -> usize {
+        self.inner.lock().aof.as_ref().map_or(0, |b| b.len())
+    }
+
+    /// Takes everything buffered for the AOF together with the offset it
+    /// reaches. Waits up to `wait` if nothing is buffered.
+    pub fn take_aof(&self, wait: Duration) -> (BytesMut, u64) {
+        let mut g = self.inner.lock();
+        let idle = g.aof.as_ref().map_or(true, |b| b.is_empty());
+        if idle && !g.interrupted && !wait.is_zero() {
+            self.wake.wait_for(&mut g, wait);
+        }
+        g.interrupted = false;
+        let offset = g.offset;
+        (
+            g.aof.as_mut().map(std::mem::take).unwrap_or_default(),
+            offset,
+        )
+    }
+
+    /// Wakes the AOF writer. Called once per batch, not per record.
+    pub fn kick(&self) {
+        self.wake.notify_all();
+    }
+
+    /// Makes the writer's current or next [`Journal::take_aof`] return
+    /// without waiting, so it notices a control message.
+    pub fn interrupt(&self) {
+        self.inner.lock().interrupted = true;
+        self.wake.notify_all();
+    }
+
+    fn append(&self, encode: impl FnOnce(&mut BytesMut)) {
+        if !self.is_active() {
+            return;
+        }
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        g.scratch.clear();
+        encode(&mut g.scratch);
+        g.offset += g.scratch.len() as u64;
+        if let Some(aof) = &mut g.aof {
+            aof.extend_from_slice(&g.scratch);
+        }
+        MARK.set(g.offset);
+    }
+
+    pub fn set(&self, key: &[u8], val: &[u8], exp: Option<Instant>) {
+        self.append(|out| match exp {
+            None => resp::encode_command(out, &[b"SET", key, val]),
+            Some(at) => {
+                let mut b = itoa::Buffer::new();
+                let ms = b.format(clock().unix_ms(at));
+                resp::encode_command(out, &[b"SET", key, val, b"PXAT", ms.as_bytes()]);
+            }
+        });
+    }
+
+    pub fn mset(&self, pairs: &[(Bytes, Bytes)]) {
+        self.append(|out| {
+            resp::array_len(out, 1 + 2 * pairs.len());
+            resp::bulk(out, b"MSET");
+            for (k, v) in pairs {
+                resp::bulk(out, k);
+                resp::bulk(out, v);
+            }
+        });
+    }
+
+    pub fn del<K: AsRef<[u8]>>(&self, keys: &[K]) {
+        if keys.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            resp::array_len(out, 1 + keys.len());
+            resp::bulk(out, b"DEL");
+            for k in keys {
+                resp::bulk(out, k.as_ref());
+            }
+        });
+    }
+
+    pub fn expire_at(&self, key: &[u8], at: Instant) {
+        self.append(|out| {
+            let mut b = itoa::Buffer::new();
+            let ms = b.format(clock().unix_ms(at));
+            resp::encode_command(out, &[b"PEXPIREAT", key, ms.as_bytes()]);
+        });
+    }
+
+    pub fn persist(&self, key: &[u8]) {
+        self.append(|out| resp::encode_command(out, &[b"PERSIST", key]));
+    }
+
+    pub fn flush(&self) {
+        self.append(|out| resp::encode_command(out, &[b"FLUSHALL"]));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resp::{parse_command, Limits};
+
+    #[test]
+    fn records_round_trip_and_are_redis_commands() {
+        let j = Journal::new();
+        j.set(b"dropped", b"inactive", None);
+        assert_eq!(j.offset(), 0);
+        j.enable_aof();
+        let at = clock().instant(1_900_000_000_123);
+        j.set(b"k", b"v", None);
+        j.set(b"k", b"", Some(at));
+        j.mset(&[
+            (Bytes::from("a"), Bytes::from("1")),
+            (Bytes::from("b"), Bytes::from("2")),
+        ]);
+        j.del(&["a", "b"]);
+        j.del::<&str>(&[]);
+        j.expire_at(b"k", at);
+        j.persist(b"k");
+        j.flush();
+        let (mut buf, upto) = j.take_aof(Duration::ZERO);
+        assert_eq!(upto, buf.len() as u64);
+        assert_eq!(take_mark(), Some(upto));
+        assert_eq!(take_mark(), None);
+        assert!(buf.starts_with(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n"));
+        let mut got = Vec::new();
+        while let Some(args) = parse_command(&mut buf, &Limits::default()).unwrap() {
+            got.push(Effect::parse(&args).unwrap());
+        }
+        let b = Bytes::from_static;
+        assert_eq!(
+            got,
+            vec![
+                Effect::Set {
+                    key: b(b"k"),
+                    val: b(b"v"),
+                    exp: None
+                },
+                Effect::Set {
+                    key: b(b"k"),
+                    val: b(b""),
+                    exp: Some(1_900_000_000_123)
+                },
+                Effect::MSet(vec![(b(b"a"), b(b"1")), (b(b"b"), b(b"2"))]),
+                Effect::Del(vec![b(b"a"), b(b"b")]),
+                Effect::ExpireAt(b(b"k"), 1_900_000_000_123),
+                Effect::Persist(b(b"k")),
+                Effect::Flush,
+            ]
+        );
+        assert_eq!(j.take_aof(Duration::ZERO).0.len(), 0);
+    }
+
+    #[test]
+    fn rejects_anything_it_did_not_write() {
+        for bad in [
+            &["GET", "k"][..],
+            &["set", "k", "v"],
+            &["SET", "k", "v", "EX", "1"],
+            &["SET", "k", "v", "PXAT", "x"],
+            &["MSET", "a"],
+            &["DEL"],
+            &["FLUSHALL", "ASYNC"],
+        ] {
+            let args: Vec<Bytes> = bad
+                .iter()
+                .map(|s| Bytes::copy_from_slice(s.as_bytes()))
+                .collect();
+            assert_eq!(Effect::parse(&args), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn clock_round_trips_and_clamps() {
+        let c = clock();
+        let at = Instant::now() + Duration::from_secs(3600);
+        let ms = c.unix_ms(at);
+        let back = c.instant(ms);
+        assert!(at >= back && at - back < Duration::from_millis(1));
+        assert!(c.instant(1) <= Instant::now());
+        assert!(c.unix_ms(c.instant(1)) >= 1);
+        let _ = c.instant(u64::MAX);
+    }
+}

@@ -1,7 +1,9 @@
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
+use rhcs::persist::{Fsync, PersistConfig};
 use rhcs::resp::Limits;
 use rhcs::server::{Config, Server};
 use tracing_subscriber::EnvFilter;
@@ -32,6 +34,33 @@ struct Args {
     /// Seconds to wait for connections to drain on SIGTERM/SIGINT.
     #[arg(long, default_value_t = 5)]
     shutdown_grace: u64,
+    /// Data directory. Enables persistence: the keyspace is recovered from it
+    /// at startup. Without it everything is in memory only.
+    #[arg(long)]
+    dir: Option<PathBuf>,
+    /// Log every write to an append-only file in --dir. With `no`, only
+    /// snapshots are written (--snapshot-interval, BGSAVE, shutdown).
+    #[arg(long, default_value = "yes", value_parser = yes_no, action = clap::ArgAction::Set)]
+    appendonly: bool,
+    /// When the append-only file is fsynced. `always`: before replying.
+    #[arg(long, value_enum, default_value = "everysec")]
+    appendfsync: Fsync,
+    /// Rewrite the append-only file into a snapshot once it reaches this many
+    /// bytes and is at least as large as the previous snapshot (0 = never).
+    #[arg(long, default_value_t = 64 << 20)]
+    aof_rewrite_min_size: u64,
+    /// With --appendonly no: seconds between snapshots (0 = only on BGSAVE
+    /// and shutdown).
+    #[arg(long, default_value_t = 60)]
+    snapshot_interval: u64,
+}
+
+fn yes_no(s: &str) -> Result<bool, String> {
+    match s {
+        "yes" => Ok(true),
+        "no" => Ok(false),
+        _ => Err("expected yes or no".into()),
+    }
 }
 
 fn main() -> std::io::Result<()> {
@@ -57,6 +86,19 @@ fn main() -> std::io::Result<()> {
             shutdown_grace: Duration::from_secs(a.shutdown_grace),
             ..Config::default()
         };
+        if let Some(dir) = a.dir {
+            cfg.persist = Some(PersistConfig {
+                appendonly: a.appendonly,
+                fsync: a.appendfsync,
+                rewrite_min_size: match a.aof_rewrite_min_size {
+                    0 => u64::MAX,
+                    n => n,
+                },
+                snapshot_interval: (a.snapshot_interval > 0)
+                    .then(|| Duration::from_secs(a.snapshot_interval)),
+                ..PersistConfig::new(dir)
+            });
+        }
         if let Some(s) = a.shards {
             cfg.shards = s;
         }
