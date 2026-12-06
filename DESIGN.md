@@ -108,6 +108,31 @@ Zset memory accounts for the key, entry allowance, and 64 bytes plus member leng
 Growth is preflighted against the shard budget and zsets remain ordinary eviction candidates.
 `BZPOPMIN`/`BZPOPMAX` reuse the per-key FIFO waiter queue and cancellation lifecycle of list pops.
 
+### Cluster mode
+
+Cluster mode is off by default. `--cluster-enabled` requires `--dir` and persists the local node ID,
+epoch, node list, slot owners, and migration state in `nodes.json`. `kvd-cluster create` distributes
+all 16,384 Redis CRC16/XMODEM slots; `reshard` marks slots importing/migrating, moves key batches
+with `MIGRATE`, and installs the new owners; `check` verifies coverage and agreement. `CLUSTER
+SETCONFIG` and `SETSLOT` are static administrative commands, not gossip. Restrict access to them to
+a trusted network.
+
+Cluster mode adds a per-shard `slot_keys` index maintained with store mutations, replay, expiry,
+eviction, flush, replication, and restore. The index costs 32 logical bytes per key and is not
+created in ordinary mode. Redis hash tags follow the first non-empty `{...}` pair. Keyed commands
+return `MOVED`, `ASK`, `TRYAGAIN`, or `CLUSTERDOWN` before dispatch as appropriate; `ASKING` applies
+to one command. `MULTI` tracks one slot and rechecks it at `EXEC`. Blocking commands require one
+slot and are redirected if ownership changes while they wait. Followers redirect writes to their
+configured leader unless the connection uses `READONLY`. Pub/Sub and keyless global commands such
+as `DBSIZE`, `FLUSHALL`, and `KEYS` remain node-local.
+
+KVD `DUMP`/`RESTORE` use a versioned, checksummed KVD payload with absolute TTLs; it is not
+Redis-RDB-compatible. `MIGRATE` performs network transfer without holding shard locks, waits for
+target `RESTORE` acknowledgements, and rechecks the source key's WATCH version before deletion.
+Changed keys are resent with bounded retries. Automatic cluster failover and the Redis cluster bus
+are out of scope; operators use the existing replica promotion procedure and publish a higher
+configuration epoch.
+
 ### Expiry
 
 - **Lazy**: any access to an expired key deletes it first.

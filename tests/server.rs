@@ -6,12 +6,14 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
-use rhcs::resp::{encode_command, parse_reply, Limits, Reply};
+use bytes::{Bytes, BytesMut};
+use rhcs::cluster::{key_slot, ClusterNode, ConfigPayload, SlotRange, SLOT_COUNT};
+use rhcs::persist::PersistConfig;
+use rhcs::resp::{encode_command, parse_command, parse_reply, Limits, Reply};
 use rhcs::server::{Config, Server, Shared};
 use rhcs::store::Eviction;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 
@@ -44,6 +46,14 @@ fn cfg() -> Config {
     }
 }
 
+fn cluster_cfg(dir: std::path::PathBuf) -> Config {
+    Config {
+        cluster_enabled: true,
+        persist: Some(PersistConfig::new(dir)),
+        ..cfg()
+    }
+}
+
 async fn start(cfg: Config) -> Running {
     let srv = Server::bind(cfg).await.unwrap();
     let (addr, metrics, shared) = (srv.local_addr().unwrap(), srv.metrics_addr(), srv.shared());
@@ -58,6 +68,33 @@ async fn start(cfg: Config) -> Running {
         stop: Some(tx),
         done,
     }
+}
+
+fn find_key_in_slot_range(start: u16, end: u16, prefix: &str) -> String {
+    (0..100_000)
+        .map(|index| format!("{prefix}-{index}"))
+        .find(|key| (start..=end).contains(&key_slot(key.as_bytes())))
+        .expect("a key in requested slot range")
+}
+
+fn ranges_for_three(nodes: &[ClusterNode]) -> Vec<SlotRange> {
+    vec![
+        SlotRange {
+            start: 0,
+            end: 5460,
+            node_id: nodes[0].id.clone(),
+        },
+        SlotRange {
+            start: 5461,
+            end: 10922,
+            node_id: nodes[1].id.clone(),
+        },
+        SlotRange {
+            start: 10923,
+            end: (SLOT_COUNT - 1) as u16,
+            node_id: nodes[2].id.clone(),
+        },
+    ]
 }
 
 struct Client {
@@ -95,6 +132,13 @@ impl Client {
         self.send(&[c(args)]).await;
         self.read().await.expect("connection closed")
     }
+
+    async fn cmd_bytes(&mut self, args: &[Bytes]) -> Reply {
+        let mut out = BytesMut::new();
+        encode_command(&mut out, args);
+        self.s.write_all(&out).await.unwrap();
+        self.read().await.expect("connection closed")
+    }
 }
 
 fn c(args: &[&str]) -> Vec<String> {
@@ -110,6 +154,605 @@ async fn eventually(what: &str, f: impl Fn() -> bool) {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cluster_commands_route_slots_and_rehash_exactly() {
+    let dirs = (0..3)
+        .map(|_| tempfile::tempdir().unwrap())
+        .collect::<Vec<_>>();
+    let a = start(cluster_cfg(dirs[0].path().to_path_buf())).await;
+    let b = start(cluster_cfg(dirs[1].path().to_path_buf())).await;
+    let c = start(cluster_cfg(dirs[2].path().to_path_buf())).await;
+    let servers = [a, b, c];
+    let mut clients = Vec::new();
+    for server in &servers {
+        clients.push(Client::connect(server.addr).await);
+    }
+    let mut ids = Vec::new();
+    for client in &mut clients {
+        match client.cmd(&["CLUSTER", "MYID"]).await {
+            Reply::Bulk(Some(id)) => ids.push(String::from_utf8(id.to_vec()).unwrap()),
+            reply => panic!("unexpected MYID reply: {reply:?}"),
+        }
+    }
+    let nodes = (0..3)
+        .map(|index| ClusterNode {
+            id: ids[index].clone(),
+            host: "127.0.0.1".into(),
+            port: servers[index].addr.port(),
+        })
+        .collect::<Vec<_>>();
+    let payload = serde_json::to_string(&ConfigPayload {
+        nodes: nodes.clone(),
+        slots: ranges_for_three(&nodes),
+    })
+    .unwrap();
+    for client in &mut clients {
+        assert_eq!(
+            client.cmd(&["CLUSTER", "SETCONFIG", "1", &payload]).await,
+            Reply::ok()
+        );
+        assert!(matches!(
+            client.cmd(&["CLUSTER", "INFO"]).await,
+            Reply::Bulk(Some(info)) if String::from_utf8_lossy(&info).contains("cluster_state:ok")
+        ));
+    }
+    assert!(matches!(
+        clients[0].cmd(&["CLUSTER", "INFO"]).await,
+        Reply::Bulk(Some(info)) if String::from_utf8_lossy(&info).contains("cluster_size:3\r\n")
+    ));
+    assert!(matches!(
+        clients[0].cmd(&["INFO"]).await,
+        Reply::Bulk(Some(info)) if String::from_utf8_lossy(&info).contains("cluster_enabled:1\r\n")
+    ));
+    assert_eq!(
+        clients[0]
+            .cmd(&["CLUSTER", "SETCONFIG", "1", &payload])
+            .await,
+        Reply::Error("ERR stale config epoch".into())
+    );
+
+    let key_a = find_key_in_slot_range(0, 5460, "cluster-a");
+    let key_b = find_key_in_slot_range(5461, 10922, "cluster-b");
+    let slot_a = key_slot(key_a.as_bytes());
+    let slot_a_text = slot_a.to_string();
+    assert_eq!(
+        clients[0].cmd(&["CLUSTER", "KEYSLOT", &key_a]).await,
+        Reply::Int(i64::from(slot_a))
+    );
+    assert!(matches!(
+        clients[0].cmd(&["CLUSTER", "SLOTS"]).await,
+        Reply::Array(Some(ranges)) if ranges.len() == 3
+    ));
+    assert_eq!(
+        clients[0].cmd(&["SET", &key_a, "value"]).await,
+        Reply::Simple("OK".into())
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot_a_text])
+            .await,
+        Reply::Int(1)
+    );
+    assert!(matches!(
+        clients[0]
+            .cmd(&["CLUSTER", "GETKEYSINSLOT", &slot_a_text, "10"])
+            .await,
+        Reply::Array(Some(keys))
+            if keys == vec![Reply::bulk(&key_a)]
+    ));
+    let dump_tag = (0..100_000)
+        .map(|index| format!("dump-tag-{index}"))
+        .find(|key| {
+            let slot = key_slot(key.as_bytes());
+            slot <= 5460 && slot != slot_a
+        })
+        .unwrap();
+    let dump_keys = [
+        format!("dump-str{{{dump_tag}}}"),
+        format!("dump-hash{{{dump_tag}}}"),
+        format!("dump-list{{{dump_tag}}}"),
+        format!("dump-zset{{{dump_tag}}}"),
+    ];
+    let restore_keys = [
+        format!("restore-str{{{dump_tag}}}"),
+        format!("restore-hash{{{dump_tag}}}"),
+        format!("restore-list{{{dump_tag}}}"),
+        format!("restore-zset{{{dump_tag}}}"),
+    ];
+    assert_eq!(
+        clients[0]
+            .cmd(&["SET", &dump_keys[0], "value", "PX", "300000"])
+            .await,
+        Reply::ok()
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["HSET", &dump_keys[1], "field", "value"])
+            .await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0].cmd(&["PEXPIRE", &dump_keys[1], "300000"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["RPUSH", &dump_keys[2], "left", "right"])
+            .await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        clients[0].cmd(&["PEXPIRE", &dump_keys[2], "300000"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["ZADD", &dump_keys[3], "1.5", "member"])
+            .await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0].cmd(&["PEXPIRE", &dump_keys[3], "300000"]).await,
+        Reply::Int(1)
+    );
+    for index in 0..dump_keys.len() {
+        let payload = match clients[0].cmd(&["DUMP", &dump_keys[index]]).await {
+            Reply::Bulk(Some(payload)) => payload,
+            reply => panic!("unexpected DUMP reply: {reply:?}"),
+        };
+        if index == 0 {
+            let foreign_key = Bytes::from(format!("foreign-payload{{{dump_tag}}}"));
+            assert_eq!(
+                clients[0]
+                    .cmd_bytes(&[
+                        Bytes::from_static(b"RESTORE"),
+                        Bytes::from(dump_keys[index].clone()),
+                        Bytes::from_static(b"0"),
+                        payload.clone(),
+                    ])
+                    .await,
+                Reply::Error("BUSYKEY Target key name already exists.".into())
+            );
+            assert_eq!(
+                clients[0]
+                    .cmd_bytes(&[
+                        Bytes::from_static(b"RESTORE"),
+                        foreign_key,
+                        Bytes::from_static(b"0"),
+                        Bytes::from_static(b"REDIS0009"),
+                    ])
+                    .await,
+                Reply::Error("ERR DUMP payload version or checksum are wrong".into())
+            );
+        }
+        assert_eq!(
+            clients[0]
+                .cmd_bytes(&[
+                    Bytes::from_static(b"RESTORE"),
+                    Bytes::from(restore_keys[index].clone()),
+                    Bytes::from_static(b"0"),
+                    payload,
+                ])
+                .await,
+            Reply::ok()
+        );
+        assert!(matches!(
+            clients[0]
+                .cmd(&["PTTL", &restore_keys[index]])
+                .await,
+            Reply::Int(ttl) if (0..=300_000).contains(&ttl)
+        ));
+    }
+    assert_eq!(
+        clients[0].cmd(&["GET", &restore_keys[0]]).await,
+        Reply::bulk("value")
+    );
+    assert_eq!(
+        clients[0].cmd(&["HGET", &restore_keys[1], "field"]).await,
+        Reply::bulk("value")
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["LRANGE", &restore_keys[2], "0", "-1"])
+            .await,
+        Reply::Array(Some(vec![Reply::bulk("left"), Reply::bulk("right")]))
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["ZRANGE", &restore_keys[3], "0", "-1", "WITHSCORES"])
+            .await,
+        Reply::Array(Some(vec![Reply::bulk("member"), Reply::bulk("1.5")]))
+    );
+    assert_eq!(
+        clients[1].cmd(&["GET", &key_a]).await,
+        Reply::Error(format!(
+            "MOVED {slot_a} 127.0.0.1:{}",
+            servers[0].addr.port()
+        ))
+    );
+    assert_eq!(
+        clients[0].cmd(&["MGET", &key_a, &key_b]).await,
+        Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
+    );
+
+    let missing_slot = 7000u16;
+    let missing_key = (0..100_000)
+        .map(|index| format!("cluster-unassigned-{index}"))
+        .find(|key| key_slot(key.as_bytes()) == missing_slot)
+        .unwrap();
+    let partial = ConfigPayload {
+        nodes: nodes.clone(),
+        slots: vec![
+            SlotRange {
+                start: 0,
+                end: 5460,
+                node_id: nodes[0].id.clone(),
+            },
+            SlotRange {
+                start: 5461,
+                end: missing_slot - 1,
+                node_id: nodes[1].id.clone(),
+            },
+            SlotRange {
+                start: missing_slot + 1,
+                end: 10922,
+                node_id: nodes[1].id.clone(),
+            },
+            SlotRange {
+                start: 10923,
+                end: (SLOT_COUNT - 1) as u16,
+                node_id: nodes[2].id.clone(),
+            },
+        ],
+    };
+    let partial = serde_json::to_string(&partial).unwrap();
+    for client in &mut clients {
+        assert_eq!(
+            client.cmd(&["CLUSTER", "SETCONFIG", "2", &partial]).await,
+            Reply::ok()
+        );
+    }
+    assert_eq!(
+        clients[1].cmd(&["GET", &missing_key]).await,
+        Reply::Error("CLUSTERDOWN Hash slot not served".into())
+    );
+    for client in &mut clients {
+        assert_eq!(
+            client.cmd(&["CLUSTER", "SETCONFIG", "3", &payload]).await,
+            Reply::ok()
+        );
+    }
+
+    let (moving_key, absent_key, moving_slot) = (0..100_000)
+        .map(|index| {
+            let tag = format!("{{moving-{index}}}");
+            let slot = key_slot(tag.as_bytes());
+            (format!("present{tag}"), format!("absent{tag}"), slot)
+        })
+        .find(|(_, _, slot)| *slot <= 5460)
+        .unwrap();
+    let moving_slot_text = moving_slot.to_string();
+    assert_eq!(
+        clients[0].cmd(&["SET", &moving_key, "present"]).await,
+        Reply::Simple("OK".into())
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&[
+                "CLUSTER",
+                "SETSLOT",
+                &moving_slot_text,
+                "MIGRATING",
+                &nodes[1].id,
+            ])
+            .await,
+        Reply::ok()
+    );
+    assert_eq!(
+        clients[1]
+            .cmd(&[
+                "CLUSTER",
+                "SETSLOT",
+                &moving_slot_text,
+                "IMPORTING",
+                &nodes[0].id,
+            ])
+            .await,
+        Reply::ok()
+    );
+    assert_eq!(
+        clients[0].cmd(&["GET", &moving_key]).await,
+        Reply::bulk("present")
+    );
+    assert_eq!(
+        clients[0].cmd(&["GET", &absent_key]).await,
+        Reply::Error(format!(
+            "ASK {moving_slot} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+    assert_eq!(
+        clients[0].cmd(&["MGET", &moving_key, &absent_key]).await,
+        Reply::Error("TRYAGAIN Multiple keys request during rehashing of slot".into())
+    );
+    assert_eq!(
+        clients[1].cmd(&["GET", &absent_key]).await,
+        Reply::Error(format!(
+            "MOVED {moving_slot} 127.0.0.1:{}",
+            servers[0].addr.port()
+        ))
+    );
+    assert_eq!(
+        clients[1].cmd(&["ASKING"]).await,
+        Reply::Simple("OK".into())
+    );
+    assert_eq!(
+        clients[1].cmd(&["GET", &absent_key]).await,
+        Reply::Bulk(None)
+    );
+    assert_eq!(
+        clients[1].cmd(&["GET", &absent_key]).await,
+        Reply::Error(format!(
+            "MOVED {moving_slot} 127.0.0.1:{}",
+            servers[0].addr.port()
+        ))
+    );
+    let target_port = servers[1].addr.port().to_string();
+    assert_eq!(
+        clients[0]
+            .cmd(&[
+                "MIGRATE",
+                "127.0.0.1",
+                &target_port,
+                "",
+                "0",
+                "5000",
+                "REPLACE",
+                "KEYS",
+                &moving_key,
+            ])
+            .await,
+        Reply::Simple("OK".into())
+    );
+    assert_eq!(
+        clients[0].cmd(&["GET", &moving_key]).await,
+        Reply::Error(format!(
+            "ASK {moving_slot} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+    assert_eq!(
+        clients[1].cmd(&["ASKING"]).await,
+        Reply::Simple("OK".into())
+    );
+    assert_eq!(
+        clients[1].cmd(&["GET", &moving_key]).await,
+        Reply::bulk("present")
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &moving_slot_text])
+            .await,
+        Reply::Int(0)
+    );
+    assert_eq!(
+        clients[1]
+            .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &moving_slot_text])
+            .await,
+        Reply::Int(1)
+    );
+
+    let blocked_key = (0..100_000)
+        .map(|index| format!("blocked-{index}"))
+        .find(|key| {
+            let slot = key_slot(key.as_bytes());
+            slot <= 5460 && slot != moving_slot && slot != slot_a
+        })
+        .unwrap();
+    let blocked_slot = key_slot(blocked_key.as_bytes());
+    let blocked_addr = servers[0].addr;
+    let (started_tx, started_rx) = oneshot::channel();
+    let blocked_key_task = blocked_key.clone();
+    let blocked = tokio::spawn(async move {
+        let mut client = Client::connect(blocked_addr).await;
+        started_tx.send(()).unwrap();
+        client.cmd(&["BLPOP", &blocked_key_task, "0"]).await
+    });
+    started_rx.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let blocked_slot_text = blocked_slot.to_string();
+    for client in &mut clients {
+        assert_eq!(
+            client
+                .cmd(&[
+                    "CLUSTER",
+                    "SETSLOT",
+                    &blocked_slot_text,
+                    "NODE",
+                    &nodes[1].id,
+                ])
+                .await,
+            Reply::ok()
+        );
+    }
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), blocked)
+            .await
+            .unwrap()
+            .unwrap(),
+        Reply::Error(format!(
+            "MOVED {blocked_slot} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+
+    assert_eq!(clients[0].cmd(&["MULTI"]).await, Reply::ok());
+    assert_eq!(
+        clients[0].cmd(&["GET", &key_a]).await,
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        clients[0].cmd(&["GET", &key_b]).await,
+        Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
+    );
+    assert_eq!(
+        clients[0].cmd(&["EXEC"]).await,
+        Reply::Error("EXECABORT Transaction discarded because of previous errors.".into())
+    );
+
+    assert_eq!(clients[0].cmd(&["MULTI"]).await, Reply::ok());
+    assert_eq!(
+        clients[0].cmd(&["GET", &key_a]).await,
+        Reply::Simple("QUEUED".into())
+    );
+    for client in &mut clients {
+        assert_eq!(
+            client
+                .cmd(&["CLUSTER", "SETSLOT", &slot_a_text, "NODE", &nodes[1].id,])
+                .await,
+            Reply::ok()
+        );
+    }
+    assert_eq!(
+        clients[0].cmd(&["EXEC"]).await,
+        Reply::Error(format!(
+            "MOVED {slot_a} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+    assert_eq!(
+        clients[1].cmd(&["SET", &key_a, "replica-value"]).await,
+        Reply::Simple("OK".into())
+    );
+    let leader_port = servers[1].addr.port().to_string();
+    assert_eq!(
+        clients[0]
+            .cmd(&["REPLICAOF", "127.0.0.1", &leader_port])
+            .await,
+        Reply::ok()
+    );
+    let mut linked = false;
+    for _ in 0..100 {
+        if matches!(
+            clients[0].cmd(&["INFO"]).await,
+            Reply::Bulk(Some(info))
+                if String::from_utf8_lossy(&info).contains("master_link_status:up")
+        ) {
+            linked = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(linked, "replica did not finish full resync");
+    assert_eq!(
+        clients[0].cmd(&["GET", &key_a]).await,
+        Reply::Error(format!(
+            "MOVED {slot_a} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+    assert_eq!(clients[0].cmd(&["READONLY"]).await, Reply::ok());
+    assert_eq!(
+        clients[0].cmd(&["GET", &key_a]).await,
+        Reply::bulk("replica-value")
+    );
+    assert_eq!(
+        clients[0].cmd(&["SET", &key_a, "not-written"]).await,
+        Reply::Error(format!(
+            "MOVED {slot_a} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+    assert_eq!(clients[0].cmd(&["READWRITE"]).await, Reply::ok());
+    assert_eq!(
+        clients[0].cmd(&["GET", &key_a]).await,
+        Reply::Error(format!(
+            "MOVED {slot_a} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+    for server in servers {
+        server.stop().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migrate_resends_a_mutated_key_before_deleting_source() {
+    let source = start(cfg()).await;
+    let key = Bytes::from_static(b"migrate-race");
+    source
+        .shared
+        .store
+        .set(
+            key.clone(),
+            Bytes::from_static(b"before"),
+            Default::default(),
+            Instant::now(),
+        )
+        .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let target_addr = listener.local_addr().unwrap();
+    let store = source.shared.clone();
+    let target_key = key.clone();
+    let (payload_tx, payload_rx) = oneshot::channel();
+    let target = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut input = BytesMut::new();
+        let mut payloads = Vec::new();
+        loop {
+            let args = loop {
+                if let Some(args) = parse_command(&mut input, &Limits::default()).unwrap() {
+                    break args;
+                }
+                assert_ne!(socket.read_buf(&mut input).await.unwrap(), 0);
+            };
+            assert_eq!(args[0].as_ref(), b"RESTORE");
+            payloads.push(args[3].clone());
+            if payloads.len() == 1 {
+                store
+                    .store
+                    .set(
+                        target_key.clone(),
+                        Bytes::from_static(b"after"),
+                        Default::default(),
+                        Instant::now(),
+                    )
+                    .unwrap();
+            }
+            socket.write_all(b"+OK\r\n").await.unwrap();
+            if payloads.len() == 2 {
+                break;
+            }
+        }
+        payload_tx.send(payloads).unwrap();
+    });
+
+    let mut client = Client::connect(source.addr).await;
+    let target_port = target_addr.port().to_string();
+    assert_eq!(
+        client
+            .cmd(&[
+                "MIGRATE",
+                "127.0.0.1",
+                &target_port,
+                "migrate-race",
+                "0",
+                "5000",
+                "REPLACE",
+            ])
+            .await,
+        Reply::Simple("OK".into())
+    );
+    let payloads = payload_rx.await.unwrap();
+    assert_eq!(payloads.len(), 2);
+    assert_ne!(payloads[0], payloads[1]);
+    assert!(source.shared.store.get(&key, Instant::now()).is_none());
+    target.await.unwrap();
+    drop(client);
+    source.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -22,6 +22,7 @@
 | `--replicaof` | unset (leader) | `host:port` of the leader; the node starts read-only and copies it |
 | `--repl-backlog-size` | 16 MiB | Journal bytes a leader keeps for reconnecting followers; must exceed what is written during a full copy |
 | `--repl-timeout` | 5 | Seconds of silence after which a follower reconnects; also the limit for a peer that stops reading |
+| `--cluster-enabled` | off | Enables Redis slot routing; requires `--dir` and persistent `nodes.json` |
 
 Logging: `RUST_LOG=debug` (default `info`).
 
@@ -112,3 +113,16 @@ Logging: `RUST_LOG=debug` (default `info`).
 - **Health**: `curl :9121/healthz` or `redis-cli PING`.
 - **Inspect**: `redis-cli INFO`, `redis-cli DBSIZE`.
 - **Load test**: `kvbench --addr host:6379 --conns 50 --pipeline 16`.
+- **Static cluster**: start each node with `--cluster-enabled --dir <node-dir>`, then run
+  `kvd-cluster create host-a:6379 host-b:6379 host-c:6379`. Use
+  `kvd-cluster reshard --seed host-a:6379 --from <node-id> --to <node-id> --slots N` to move slots,
+  and `kvd-cluster check --seed host-a:6379` to verify ownership agreement. `CLUSTER SETCONFIG` and
+  `SETSLOT` (including KVD's `SETSLOT BATCH` admin extension) are accepted from any client: firewall
+  cluster endpoints so only trusted operators can reach them. Redis-compatible slot routing does
+  not include gossip or automatic failover.
+- **Compose cluster**: `docker compose --profile cluster up` starts three nodes and runs the
+  one-shot `cluster-init` service. Clients on the Compose network should use the advertised
+  `kvd-a`, `kvd-b`, and `kvd-c` endpoints; host-published ports are 16379–16381, but redirects use
+  the Compose service names.
+- **Migration**: KVD's `DUMP` payload is versioned and checksummed but not Redis-RDB-compatible.
+  `MIGRATE` waits for target acknowledgements and rechecks source key versions before deletion.

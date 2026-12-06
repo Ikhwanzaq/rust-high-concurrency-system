@@ -32,6 +32,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+use crate::cluster::ClusterState;
 use crate::cmd::{
     execute, execute_blocking, is_blocking_command, ConnectionState, Ctx, Outcome, Tally,
 };
@@ -65,6 +66,7 @@ pub struct Config {
     /// Data directory and durability policy; `None` keeps everything in memory.
     pub persist: Option<PersistConfig>,
     pub repl: ReplConfig,
+    pub cluster_enabled: bool,
 }
 
 impl Default for Config {
@@ -87,6 +89,7 @@ impl Default for Config {
             sweep_budget: 256,
             persist: None,
             repl: ReplConfig::default(),
+            cluster_enabled: false,
         }
     }
 }
@@ -97,6 +100,7 @@ pub struct Shared {
     pub journal: Arc<Journal>,
     pub persist: Option<Persistence>,
     pub repl: Replication,
+    pub cluster: Option<Arc<ClusterState>>,
 }
 
 pub struct Server {
@@ -117,17 +121,36 @@ impl Server {
         sock.set_reuseaddr(true)?;
         sock.bind(cfg.addr)?;
         let listener = sock.listen(4096)?;
+        let bound_addr = listener.local_addr()?;
         let metrics_listener = match cfg.metrics_addr {
             Some(a) => Some(TcpListener::bind(a).await?),
             None => None,
         };
+        let cluster = if cfg.cluster_enabled {
+            let persist = cfg.persist.as_ref().ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "cluster mode requires --dir for persistent nodes.json",
+                )
+            })?;
+            Some(ClusterState::open(
+                &persist.dir,
+                bound_addr.ip().to_string(),
+                bound_addr.port(),
+            )?)
+        } else {
+            None
+        };
         let journal = Arc::new(Journal::new());
-        let store = Store::with_journal_and_limits(
+        let mut store = Store::with_journal_and_limits(
             cfg.shards,
             journal.clone(),
             cfg.maxmemory,
             cfg.eviction,
         );
+        if cluster.is_some() {
+            store.enable_cluster_index();
+        }
         let metrics = Metrics::default();
         // Recovery finishes before the first connection is accepted; clients
         // that connect meanwhile wait in the listen backlog.
@@ -159,6 +182,7 @@ impl Server {
             metrics,
             journal,
             persist,
+            cluster,
         });
         Ok(Server {
             listener,
@@ -309,6 +333,7 @@ async fn connection(
             persist: sh.persist.as_ref(),
             repl: &sh.repl,
             journal: &sh.journal,
+            cluster: sh.cluster.as_deref(),
         };
         // `WAIT` and `PSYNC` end the batch: both need the connection itself.
         let mut wait = None;
@@ -340,7 +365,7 @@ async fn connection(
                 Ok(Some(args)) if is_blocking_command(&args) && !client.in_multi() => {
                     let stopped = tokio::select! {
                         _ = stop.changed() => true,
-                        _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally) => false,
+                        _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally, &mut client) => false,
                     };
                     if stopped {
                         close = true;

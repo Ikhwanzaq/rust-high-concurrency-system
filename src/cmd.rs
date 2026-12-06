@@ -1,16 +1,21 @@
 //! Command dispatch: one function from parsed arguments to a reply.
 
+use std::future::Future;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::time::timeout;
 
-use crate::journal::Journal;
+use crate::cluster::ClusterState;
+use crate::journal::{clock, Journal};
 use crate::metrics::Metrics;
 use crate::persist::Persistence;
 use crate::replication::Replication;
 use crate::resp;
 use crate::store::{
-    parse_i64, Cond, ListSide, SetOpts, Store, StoreError, Ttl, Txn, ValueType, WatchToken,
+    parse_i64, Cond, ListSide, SetOpts, Store, StoreError, Ttl, Txn, Value, ValueType, WatchToken,
 };
 use crate::zset::{format_score, parse_score, ScoreFormatter, ZAddOptions};
 
@@ -28,6 +33,7 @@ pub struct Ctx<'a> {
     pub persist: Option<&'a Persistence>,
     pub repl: &'a Replication,
     pub journal: &'a Journal,
+    pub cluster: Option<&'a ClusterState>,
 }
 
 /// Per-batch counters, published to [`Metrics`] by the connection.
@@ -40,12 +46,15 @@ pub struct Tally {
 struct MultiQueue {
     commands: Vec<Vec<Bytes>>,
     dirty: bool,
+    slot: Option<u16>,
 }
 
 pub struct ConnectionState<'a> {
     store: &'a Store,
     multi: Option<MultiQueue>,
     watches: Vec<WatchToken>,
+    asking: bool,
+    read_only: bool,
 }
 
 impl<'a> ConnectionState<'a> {
@@ -54,6 +63,8 @@ impl<'a> ConnectionState<'a> {
             store,
             multi: None,
             watches: Vec::new(),
+            asking: false,
+            read_only: false,
         }
     }
 
@@ -99,8 +110,52 @@ pub fn execute(
     } else {
         &b"\0"[..]
     };
+    let asking = std::mem::replace(&mut state.asking, false);
+    if cx.cluster.is_some() && !matches!(name, b"CLUSTER" | b"ASKING" | b"READONLY" | b"READWRITE")
+    {
+        match cluster_command_slot(name, args, cx, asking, state.in_multi(), state.read_only) {
+            Ok(slot) => {
+                if let (Some(slot), Some(multi)) = (slot, state.multi.as_mut()) {
+                    if multi.slot.is_some_and(|queued| queued != slot) {
+                        multi.dirty = true;
+                        tally.errors += 1;
+                        resp::error(out, "CROSSSLOT Keys in request don't hash to the same slot");
+                        return Outcome::Continue;
+                    }
+                    multi.slot = Some(slot);
+                }
+            }
+            Err(error) => {
+                if let Some(multi) = state.multi.as_mut() {
+                    multi.dirty = true;
+                }
+                tally.errors += 1;
+                resp::error(out, &error);
+                return Outcome::Continue;
+            }
+        }
+    }
     let r = (|| -> R {
         match name {
+            b"CLUSTER" if cx.cluster.is_some() => cluster_command(args, cx, out),
+            b"ASKING" if cx.cluster.is_some() => {
+                arity(args, args.len() == 1)?;
+                state.asking = true;
+                resp::simple(out, "OK");
+                Ok(())
+            }
+            b"READONLY" if cx.cluster.is_some() => {
+                arity(args, args.len() == 1)?;
+                state.read_only = true;
+                resp::simple(out, "OK");
+                Ok(())
+            }
+            b"READWRITE" if cx.cluster.is_some() => {
+                arity(args, args.len() == 1)?;
+                state.read_only = false;
+                resp::simple(out, "OK");
+                Ok(())
+            }
             b"MULTI" => {
                 if let Some(multi) = state.multi.as_mut() {
                     multi.dirty = true;
@@ -110,6 +165,7 @@ pub fn execute(
                     state.multi = Some(MultiQueue {
                         commands: Vec::new(),
                         dirty: false,
+                        slot: None,
                     });
                     resp::simple(out, "OK");
                     Ok(())
@@ -202,6 +258,245 @@ pub fn execute(
     }
 }
 
+fn cluster_command_slot(
+    name: &[u8],
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    asking: bool,
+    queueing: bool,
+    read_only: bool,
+) -> Result<Option<u16>, String> {
+    let (keys, _) = command_keys(name, args);
+    let Some(first) = keys.first() else {
+        return Ok(None);
+    };
+    let slot = crate::cluster::key_slot(first);
+    if keys
+        .iter()
+        .skip(1)
+        .any(|key| crate::cluster::key_slot(key) != slot)
+    {
+        return Err("CROSSSLOT Keys in request don't hash to the same slot".into());
+    }
+    if !queueing {
+        cluster_route_keys(cx, &keys, asking, name, read_only)?;
+    }
+    Ok(Some(slot))
+}
+
+fn cluster_route_keys(
+    cx: &Ctx<'_>,
+    keys: &[Bytes],
+    asking: bool,
+    command: &[u8],
+    read_only: bool,
+) -> Result<(), String> {
+    let Some(cluster) = cx.cluster else {
+        return Ok(());
+    };
+    let Some(key) = keys.first() else {
+        return Ok(());
+    };
+    let slot = crate::cluster::key_slot(key);
+    let Some(owner_id) = cluster.owner_id(slot) else {
+        return Err("CLUSTERDOWN Hash slot not served".into());
+    };
+    if cx.repl.is_replica() {
+        if read_only && is_readonly_command(command) {
+            return Ok(());
+        }
+        if let Some((host, port)) = cx.repl.master_addr() {
+            return Err(format!("MOVED {slot} {host}:{port}"));
+        }
+    }
+    let my_id = cluster.my_id();
+    if cluster.importing_from(slot).is_some() {
+        if asking {
+            return Ok(());
+        }
+        let owner = cluster
+            .node(&owner_id)
+            .ok_or_else(|| "CLUSTERDOWN Hash slot not served".to_string())?;
+        return Err(format!("MOVED {slot} {}", owner.addr()));
+    }
+    if owner_id != my_id {
+        let owner = cluster
+            .node(&owner_id)
+            .ok_or_else(|| "CLUSTERDOWN Hash slot not served".to_string())?;
+        return Err(format!("MOVED {slot} {}", owner.addr()));
+    }
+    if let Some(target_id) = cluster.migrating_to(slot) {
+        let exists = cx.store.exists(keys, cx.now) as usize;
+        if exists == keys.len() {
+            return Ok(());
+        }
+        if keys.len() > 1 {
+            return Err("TRYAGAIN Multiple keys request during rehashing of slot".into());
+        }
+        let target = cluster
+            .node(&target_id)
+            .ok_or_else(|| "CLUSTERDOWN Hash slot not served".to_string())?;
+        return Err(format!("ASK {slot} {}", target.addr()));
+    }
+    Ok(())
+}
+
+fn is_readonly_command(command: &[u8]) -> bool {
+    matches!(
+        command,
+        b"GET"
+            | b"MGET"
+            | b"EXISTS"
+            | b"TTL"
+            | b"PTTL"
+            | b"TYPE"
+            | b"HGET"
+            | b"HMGET"
+            | b"HLEN"
+            | b"HEXISTS"
+            | b"HGETALL"
+            | b"HKEYS"
+            | b"HVALS"
+            | b"HSTRLEN"
+            | b"LLEN"
+            | b"LRANGE"
+            | b"LINDEX"
+            | b"ZCARD"
+            | b"ZSCORE"
+            | b"ZMSCORE"
+            | b"ZRANK"
+            | b"ZREVRANK"
+            | b"ZCOUNT"
+            | b"ZLEXCOUNT"
+            | b"ZRANGE"
+            | b"ZRANGEBYSCORE"
+            | b"ZREVRANGEBYSCORE"
+            | b"ZRANGEBYLEX"
+            | b"ZREVRANGEBYLEX"
+            | b"ZREVRANGE"
+            | b"DUMP"
+            | b"WATCH"
+    )
+}
+
+fn cluster_command(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
+    let cluster = cx.cluster.ok_or("ERR cluster mode is disabled")?;
+    let subcommand = args.get(1).map(|arg| arg.to_ascii_uppercase());
+    match subcommand.as_deref() {
+        Some(b"KEYSLOT") => {
+            arity(args, args.len() == 3)?;
+            resp::int(out, i64::from(crate::cluster::key_slot(&args[2])));
+        }
+        Some(b"MYID") => {
+            arity(args, args.len() == 2)?;
+            resp::bulk(out, cluster.my_id().as_bytes());
+        }
+        Some(b"NODES") => {
+            arity(args, args.len() == 2)?;
+            resp::bulk(out, cluster.nodes_text().as_bytes());
+        }
+        Some(b"SLOTS") => {
+            arity(args, args.len() == 2)?;
+            let ranges = cluster.slot_ranges();
+            resp::array_len(out, ranges.len());
+            for (start, end, node) in ranges {
+                resp::array_len(out, 3);
+                resp::int(out, i64::from(start));
+                resp::int(out, i64::from(end));
+                resp::array_len(out, 3);
+                resp::bulk(out, node.host.as_bytes());
+                resp::int(out, i64::from(node.port));
+                resp::bulk(out, node.id.as_bytes());
+            }
+        }
+        Some(b"COUNTKEYSINSLOT") => {
+            arity(args, args.len() == 3)?;
+            let slot = cluster_slot_arg(&args[2])?;
+            let count = cx
+                .store
+                .count_keys_in_slot(slot)
+                .ok_or("ERR cluster slot index is disabled")?;
+            resp::int(out, i64::from(count));
+        }
+        Some(b"GETKEYSINSLOT") => {
+            arity(args, args.len() == 4)?;
+            let slot = cluster_slot_arg(&args[2])?;
+            let count = int_arg(&args[3])?;
+            if count < 0 {
+                return Err("ERR value is out of range, must be positive".into());
+            }
+            let keys = cx
+                .store
+                .keys_in_slot(slot, count as usize)
+                .ok_or("ERR cluster slot index is disabled")?;
+            resp::array_len(out, keys.len());
+            for key in keys {
+                resp::bulk(out, &key);
+            }
+        }
+        Some(b"INFO") => {
+            arity(args, args.len() == 2)?;
+            let assigned = cluster.assigned_count();
+            let state = if assigned == crate::cluster::SLOT_COUNT {
+                "ok"
+            } else {
+                "fail"
+            };
+            let cluster_size = cluster.cluster_size();
+            let info = format!(
+                "cluster_state:{state}\r\ncluster_slots_assigned:{assigned}\r\ncluster_slots_ok:{assigned}\r\ncluster_slots_pfail:0\r\ncluster_slots_fail:{}\r\ncluster_known_nodes:{}\r\ncluster_size:{cluster_size}\r\ncluster_current_epoch:{}\r\n",
+                crate::cluster::SLOT_COUNT - assigned,
+                cluster.nodes().len(),
+                cluster.epoch()
+            );
+            resp::bulk(out, info.as_bytes());
+        }
+        Some(b"SETCONFIG") => {
+            arity(args, args.len() == 4)?;
+            let epoch =
+                u64::try_from(int_arg(&args[2])?).map_err(|_| "ERR invalid config epoch")?;
+            cluster.set_config(epoch, &args[3])?;
+            resp::simple(out, "OK");
+        }
+        Some(b"SETSLOT") => {
+            if args
+                .get(2)
+                .is_some_and(|arg| arg.eq_ignore_ascii_case(b"BATCH"))
+            {
+                arity(args, args.len() >= 6)?;
+                let action = String::from_utf8_lossy(&args[3]).to_ascii_uppercase();
+                let node = std::str::from_utf8(&args[4]).unwrap_or("");
+                let slots = args[5..]
+                    .iter()
+                    .map(|arg| cluster_slot_arg(arg))
+                    .collect::<Result<Vec<_>, _>>()?;
+                cluster.set_slots(&slots, &action, Some(node))?;
+            } else {
+                arity(args, args.len() == 4 || args.len() == 5)?;
+                let slot = cluster_slot_arg(&args[2])?;
+                let action = String::from_utf8_lossy(&args[3]).to_ascii_uppercase();
+                let node = args
+                    .get(4)
+                    .map(|arg| std::str::from_utf8(arg).unwrap_or(""));
+                cluster.set_slot(slot, &action, node)?;
+            }
+            resp::simple(out, "OK");
+        }
+        _ => {
+            return Err("ERR unknown subcommand or wrong number of arguments for 'cluster'".into())
+        }
+    }
+    Ok(())
+}
+
+fn cluster_slot_arg(arg: &[u8]) -> Result<u16, String> {
+    let slot = int_arg(arg)?;
+    u16::try_from(slot)
+        .ok()
+        .filter(|slot| usize::from(*slot) < crate::cluster::SLOT_COUNT)
+        .ok_or_else(|| "ERR invalid or out of range slot".into())
+}
+
 pub fn is_blocking_command(args: &[Bytes]) -> bool {
     args.first().is_some_and(|name| {
         name.eq_ignore_ascii_case(b"BLPOP")
@@ -209,26 +504,39 @@ pub fn is_blocking_command(args: &[Bytes]) -> bool {
             || name.eq_ignore_ascii_case(b"BLMOVE")
             || name.eq_ignore_ascii_case(b"BZPOPMIN")
             || name.eq_ignore_ascii_case(b"BZPOPMAX")
+            || name.eq_ignore_ascii_case(b"MIGRATE")
     })
 }
 
-pub async fn execute_blocking(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, tally: &mut Tally) {
+pub async fn execute_blocking(
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    out: &mut BytesMut,
+    tally: &mut Tally,
+    state: &mut ConnectionState<'_>,
+) {
     tally.commands += 1;
+    let asking = std::mem::replace(&mut state.asking, false);
     let result = async {
         let name = args.first().ok_or("ERR Protocol error: empty command")?;
+        let normalized = name.to_ascii_uppercase();
+        if cx.cluster.is_some() {
+            cluster_command_slot(&normalized, args, cx, asking, false, false)?;
+        }
         if cx.repl.is_replica() {
             return Err("READONLY You can't write against a read only replica.".into());
         }
-        if name.eq_ignore_ascii_case(b"BZPOPMIN") || name.eq_ignore_ascii_case(b"BZPOPMAX") {
+        if name.eq_ignore_ascii_case(b"MIGRATE") {
+            execute_migrate(args, cx).await?;
+            resp::simple(out, "OK");
+        } else if name.eq_ignore_ascii_case(b"BZPOPMIN") || name.eq_ignore_ascii_case(b"BZPOPMAX") {
             arity(args, args.len() >= 3)?;
             let timeout = blocking_timeout(&args[args.len() - 1])?;
             let keys = args[1..args.len() - 1].to_vec();
-            match cx
-                .store
-                .blocking_zpop(keys, name.eq_ignore_ascii_case(b"BZPOPMIN"), timeout)
-                .await
-                .map_err(store_err)?
-            {
+            let future =
+                cx.store
+                    .blocking_zpop(keys, name.eq_ignore_ascii_case(b"BZPOPMIN"), timeout);
+            match await_blocking(cx, &normalized, args, future).await? {
                 Some((key, member, score)) => {
                     resp::array_len(out, 3);
                     resp::bulk(out, &key);
@@ -246,12 +554,8 @@ pub async fn execute_blocking(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, 
                 ListSide::Right
             };
             let keys = args[1..args.len() - 1].to_vec();
-            match cx
-                .store
-                .blocking_pop(keys, side, timeout)
-                .await
-                .map_err(store_err)?
-            {
+            let future = cx.store.blocking_pop(keys, side, timeout);
+            match await_blocking(cx, &normalized, args, future).await? {
                 Some((key, value)) => {
                     resp::array_len(out, 2);
                     resp::bulk(out, &key);
@@ -262,18 +566,14 @@ pub async fn execute_blocking(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, 
         } else {
             arity(args, args.len() == 6)?;
             let timeout = blocking_timeout(&args[5])?;
-            match cx
-                .store
-                .blocking_move(
-                    args[1].clone(),
-                    args[2].clone(),
-                    list_side(&args[3])?,
-                    list_side(&args[4])?,
-                    timeout,
-                )
-                .await
-                .map_err(store_err)?
-            {
+            let future = cx.store.blocking_move(
+                args[1].clone(),
+                args[2].clone(),
+                list_side(&args[3])?,
+                list_side(&args[4])?,
+                timeout,
+            );
+            match await_blocking(cx, &normalized, args, future).await? {
                 Some(value) => resp::bulk(out, &value),
                 None => resp::null(out),
             }
@@ -284,6 +584,295 @@ pub async fn execute_blocking(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, 
     if let Err(error) = result {
         tally.errors += 1;
         resp::error(out, &error);
+    }
+}
+
+async fn await_blocking<T, F>(
+    cx: &Ctx<'_>,
+    name: &[u8],
+    args: &[Bytes],
+    future: F,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<T, StoreError>>,
+{
+    let Some(cluster) = cx.cluster else {
+        return future.await.map_err(store_err);
+    };
+    let mut revision = cluster.subscribe();
+    tokio::pin!(future);
+    loop {
+        tokio::select! {
+            result = &mut future => return result.map_err(store_err),
+            changed = revision.changed() => {
+                if changed.is_err() {
+                    continue;
+                }
+                if let Some(error) = blocked_cluster_redirect(name, args, cx) {
+                    return Err(error);
+                }
+                revision.borrow_and_update();
+            }
+        }
+    }
+}
+
+fn blocked_cluster_redirect(name: &[u8], args: &[Bytes], cx: &Ctx<'_>) -> Option<String> {
+    let cluster = cx.cluster?;
+    let keys = command_keys(name, args).0;
+    let key = keys.first()?;
+    let slot = crate::cluster::key_slot(key);
+    let Some(owner_id) = cluster.owner_id(slot) else {
+        return Some("CLUSTERDOWN Hash slot not served".into());
+    };
+    if owner_id == cluster.my_id() && !cx.repl.is_replica() {
+        return None;
+    }
+    if cx.repl.is_replica() {
+        if let Some((host, port)) = cx.repl.master_addr() {
+            return Some(format!("MOVED {slot} {host}:{port}"));
+        }
+    }
+    cluster
+        .node(&owner_id)
+        .map(|node| format!("MOVED {slot} {}", node.addr()))
+        .or_else(|| Some("CLUSTERDOWN Hash slot not served".into()))
+}
+
+async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
+    arity(args, args.len() >= 6)?;
+    let host = std::str::from_utf8(&args[1]).map_err(|_| "ERR invalid host")?;
+    let port = std::str::from_utf8(&args[2])
+        .ok()
+        .and_then(|port| port.parse::<u16>().ok())
+        .filter(|port| *port != 0)
+        .ok_or("ERR invalid port")?;
+    if int_arg(&args[4])? != 0 {
+        return Err("ERR DB index is out of range".into());
+    }
+    let timeout_ms = int_arg(&args[5])?;
+    if timeout_ms < 0 {
+        return Err("ERR timeout is out of range".into());
+    }
+    let wait = Duration::from_millis((timeout_ms as u64).max(1));
+
+    let mut copy = false;
+    let mut replace = false;
+    let mut use_keys = false;
+    let mut keys = Vec::new();
+    let mut index = 6;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"COPY") && !copy {
+            copy = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"REPLACE") && !replace {
+            replace = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"KEYS") && !use_keys {
+            use_keys = true;
+            keys.extend_from_slice(&args[index + 1..]);
+            break;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    if use_keys {
+        if !args[3].is_empty() || keys.is_empty() {
+            return Err("ERR syntax error".into());
+        }
+    } else if !args[3].is_empty() {
+        keys.push(args[3].clone());
+    } else {
+        return Err("ERR syntax error".into());
+    }
+    let mut seen = std::collections::HashSet::new();
+    keys.retain(|key| seen.insert(key.clone()));
+
+    let pooled_stream = cx.repl.migrate_connection(host, port, wait).await?;
+    let mut stream = pooled_stream.lock().await;
+    let mut transfers = Vec::new();
+    for key in keys {
+        let token = (!copy).then(|| cx.store.watch(&key));
+        match cx.store.dump_value(&key, cx.now).map_err(store_err)? {
+            Some((value, expires_at)) => {
+                let payload = match dump_payload(&value, expires_at) {
+                    Ok(payload) => payload,
+                    Err(error) => {
+                        if let Some(token) = token {
+                            cx.store.unwatch(token);
+                        }
+                        for (_, token, _) in transfers {
+                            if let Some(token) = token {
+                                cx.store.unwatch(token);
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
+                transfers.push((key, token, Some(payload)));
+            }
+            None => {
+                if let Some(token) = token {
+                    cx.store.unwatch(token);
+                }
+            }
+        }
+    }
+    let initial: Vec<_> = transfers
+        .iter()
+        .map(|(key, _, payload)| (key.clone(), payload.clone()))
+        .collect();
+    if let Err(error) =
+        migrate_send(&mut stream, &initial, cx.cluster.is_some(), replace, wait).await
+    {
+        cx.repl
+            .discard_migrate_connection(host, port, &pooled_stream);
+        for (_, token, _) in transfers {
+            if let Some(token) = token {
+                cx.store.unwatch(token);
+            }
+        }
+        return Err(error);
+    }
+    if copy {
+        return Ok(());
+    }
+
+    for (key, mut token, _) in transfers {
+        let mut token = token.take().expect("non-COPY migration token");
+        let mut completed = false;
+        for retry in 0..=3 {
+            let deleted = {
+                let mut txn = cx.store.txn(std::slice::from_ref(&key), false);
+                if txn.watches_valid(std::slice::from_ref(&token)) {
+                    txn.del(std::slice::from_ref(&key), cx.now);
+                    txn.unwatch(std::slice::from_ref(&token));
+                    true
+                } else {
+                    false
+                }
+            };
+            if deleted {
+                completed = true;
+                break;
+            }
+            cx.store.unwatch(token);
+            if retry == 3 {
+                return Err("ERR MIGRATE key changed during transfer".into());
+            }
+            token = cx.store.watch(&key);
+            let payload = match cx.store.dump_value(&key, cx.now).map_err(store_err)? {
+                Some((value, expires_at)) => match dump_payload(&value, expires_at) {
+                    Ok(payload) => Some(payload),
+                    Err(error) => {
+                        cx.store.unwatch(token);
+                        return Err(error);
+                    }
+                },
+                None => None,
+            };
+            if let Err(error) = migrate_send(
+                &mut stream,
+                &[(key.clone(), payload)],
+                cx.cluster.is_some(),
+                true,
+                wait,
+            )
+            .await
+            {
+                cx.repl
+                    .discard_migrate_connection(host, port, &pooled_stream);
+                cx.store.unwatch(token);
+                return Err(error);
+            }
+        }
+        if !completed {
+            cx.store.unwatch(token);
+            return Err("ERR MIGRATE key changed during transfer".into());
+        }
+    }
+    Ok(())
+}
+
+async fn migrate_send(
+    stream: &mut TcpStream,
+    transfers: &[(Bytes, Option<Bytes>)],
+    cluster: bool,
+    replace: bool,
+    wait: Duration,
+) -> R {
+    let mut request = BytesMut::new();
+    for (key, payload) in transfers {
+        if cluster {
+            resp::encode_command(&mut request, &[b"ASKING"]);
+        }
+        match payload {
+            Some(payload) => {
+                if replace {
+                    resp::encode_command(
+                        &mut request,
+                        &[
+                            &b"RESTORE"[..],
+                            key.as_ref(),
+                            &b"0"[..],
+                            payload.as_ref(),
+                            &b"REPLACE"[..],
+                        ],
+                    );
+                } else {
+                    resp::encode_command(
+                        &mut request,
+                        &[&b"RESTORE"[..], key.as_ref(), &b"0"[..], payload.as_ref()],
+                    );
+                }
+            }
+            None => resp::encode_command(&mut request, &[&b"DEL"[..], key.as_ref()]),
+        }
+    }
+    timeout(wait, stream.write_all(&request))
+        .await
+        .map_err(|_| "ERR MIGRATE target write timed out")?
+        .map_err(|_| "ERR MIGRATE target write failed")?;
+
+    let mut buffer = BytesMut::new();
+    for (_, payload) in transfers {
+        if cluster {
+            match read_migrate_reply(stream, &mut buffer, wait).await? {
+                resp::Reply::Simple(reply) if reply == "OK" => {}
+                resp::Reply::Error(error) => {
+                    return Err(format!("ERR MIGRATE target error: {error}"))
+                }
+                _ => return Err("ERR invalid MIGRATE target response".into()),
+            }
+        }
+        match read_migrate_reply(stream, &mut buffer, wait).await? {
+            resp::Reply::Simple(reply) if reply == "OK" && payload.is_some() => {}
+            resp::Reply::Int(_) if payload.is_none() => {}
+            resp::Reply::Error(error) => return Err(format!("ERR MIGRATE target error: {error}")),
+            _ => return Err("ERR invalid MIGRATE target response".into()),
+        }
+    }
+    Ok(())
+}
+
+async fn read_migrate_reply(
+    stream: &mut TcpStream,
+    buffer: &mut BytesMut,
+    wait: Duration,
+) -> Result<resp::Reply, String> {
+    loop {
+        if let Some(reply) =
+            resp::parse_reply(buffer).map_err(|_| "ERR invalid MIGRATE target response")?
+        {
+            return Ok(reply);
+        }
+        let read = timeout(wait, stream.read_buf(buffer))
+            .await
+            .map_err(|_| "ERR MIGRATE target read timed out")?
+            .map_err(|_| "ERR MIGRATE target read failed")?;
+        if read == 0 {
+            return Err("ERR MIGRATE target closed connection".into());
+        }
     }
 }
 
@@ -511,6 +1100,7 @@ fn store_err(e: StoreError) -> String {
         StoreError::NotInteger => NOT_INT.into(),
         StoreError::Overflow => "ERR increment or decrement would overflow".into(),
         StoreError::Oom => "OOM command not allowed when used memory > 'maxmemory'.".into(),
+        StoreError::BusyKey => "BUSYKEY Target key name already exists.".into(),
         StoreError::WrongType => {
             "WRONGTYPE Operation against a key holding the wrong kind of value".into()
         }
@@ -520,6 +1110,202 @@ fn store_err(e: StoreError) -> String {
         StoreError::HashNotFloat => "ERR hash value is not a valid float".into(),
         StoreError::HashFloatNonFinite => "ERR increment would produce NaN or Infinity".into(),
         StoreError::ZsetNan => "ERR resulting score is not a number (NaN)".into(),
+    }
+}
+
+fn dump_payload(value: &Value, expires_at: Option<u64>) -> Result<Bytes, String> {
+    let mut out = BytesMut::new();
+    out.extend_from_slice(&[1]);
+    out.extend_from_slice(&[match value {
+        Value::Str(_) => 0,
+        Value::Hash(_) => 1,
+        Value::List(_) => 2,
+        Value::ZSet(_) => 3,
+    }]);
+    match expires_at {
+        Some(expires_at) => {
+            out.extend_from_slice(&[1]);
+            out.extend_from_slice(&expires_at.to_be_bytes());
+        }
+        None => out.extend_from_slice(&[0]),
+    }
+    match value {
+        Value::Str(value) => {
+            dump_write_bytes(&mut out, value)?;
+        }
+        Value::Hash(fields) => {
+            dump_write_count(&mut out, fields.len())?;
+            let mut fields: Vec<_> = fields.iter().collect();
+            fields.sort_unstable_by_key(|(field, _)| (*field).clone());
+            for (field, value) in fields {
+                dump_write_bytes(&mut out, field)?;
+                dump_write_bytes(&mut out, value)?;
+            }
+        }
+        Value::List(values) => {
+            dump_write_count(&mut out, values.len())?;
+            for value in values {
+                dump_write_bytes(&mut out, value)?;
+            }
+        }
+        Value::ZSet(values) => {
+            let entries = values.ordered();
+            dump_write_count(&mut out, entries.len())?;
+            for (member, score) in entries {
+                dump_write_bytes(&mut out, &member)?;
+                out.extend_from_slice(&score.to_bits().to_be_bytes());
+            }
+        }
+    }
+    let checksum = dump_checksum(&out);
+    out.extend_from_slice(&checksum.to_be_bytes());
+    Ok(out.freeze())
+}
+
+fn dump_write_count(out: &mut BytesMut, count: usize) -> Result<(), String> {
+    let count = u32::try_from(count).map_err(|_| "ERR DUMP payload is too large")?;
+    out.extend_from_slice(&count.to_be_bytes());
+    Ok(())
+}
+
+fn dump_write_bytes(out: &mut BytesMut, value: &[u8]) -> Result<(), String> {
+    dump_write_count(out, value.len())?;
+    out.extend_from_slice(value);
+    Ok(())
+}
+
+fn dump_checksum(bytes: &[u8]) -> u64 {
+    let mut crc = 0u64;
+    for byte in bytes {
+        crc ^= u64::from(*byte) << 56;
+        for _ in 0..8 {
+            crc = if crc & (1 << 63) != 0 {
+                (crc << 1) ^ 0x42f0_e1eb_a9ea_3693
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc
+}
+
+fn decode_dump_payload(payload: &[u8]) -> Result<(Value, Option<u64>), String> {
+    const INVALID: &str = "ERR DUMP payload version or checksum are wrong";
+    if payload.len() < 12 || payload[0] != 1 {
+        return Err(INVALID.into());
+    }
+    let checksum_at = payload.len() - 8;
+    let expected = u64::from_be_bytes(
+        payload[checksum_at..]
+            .try_into()
+            .map_err(|_| INVALID.to_string())?,
+    );
+    if dump_checksum(&payload[..checksum_at]) != expected {
+        return Err(INVALID.into());
+    }
+
+    let mut reader = DumpReader {
+        bytes: &payload[..checksum_at],
+        pos: 1,
+    };
+    let kind = reader.byte().ok_or_else(|| INVALID.to_string())?;
+    let expires_at = match reader.byte().ok_or_else(|| INVALID.to_string())? {
+        0 => None,
+        1 => Some(reader.u64().ok_or_else(|| INVALID.to_string())?),
+        _ => return Err(INVALID.into()),
+    };
+    let value = match kind {
+        0 => Value::Str(Bytes::copy_from_slice(
+            reader.bytes().ok_or_else(|| INVALID.to_string())?,
+        )),
+        1 => {
+            let count = reader.count().ok_or_else(|| INVALID.to_string())?;
+            if count == 0 {
+                return Err(INVALID.into());
+            }
+            let mut fields = std::collections::HashMap::with_capacity(count);
+            for _ in 0..count {
+                let field =
+                    Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?);
+                let value =
+                    Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?);
+                if fields.insert(field, value).is_some() {
+                    return Err(INVALID.into());
+                }
+            }
+            Value::Hash(fields)
+        }
+        2 => {
+            let count = reader.count().ok_or_else(|| INVALID.to_string())?;
+            if count == 0 {
+                return Err(INVALID.into());
+            }
+            let mut values = std::collections::VecDeque::with_capacity(count);
+            for _ in 0..count {
+                values.push_back(Bytes::copy_from_slice(
+                    reader.bytes().ok_or_else(|| INVALID.to_string())?,
+                ));
+            }
+            Value::List(values)
+        }
+        3 => {
+            let count = reader.count().ok_or_else(|| INVALID.to_string())?;
+            if count == 0 {
+                return Err(INVALID.into());
+            }
+            let mut values = crate::zset::ZSet::new();
+            for _ in 0..count {
+                let member =
+                    Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?);
+                let score = f64::from_bits(reader.u64().ok_or_else(|| INVALID.to_string())?);
+                if score.is_nan() {
+                    return Err(INVALID.into());
+                }
+                values.insert(score, member);
+            }
+            Value::ZSet(values)
+        }
+        _ => return Err(INVALID.into()),
+    };
+    if reader.pos != reader.bytes.len() {
+        return Err(INVALID.into());
+    }
+    Ok((value, expires_at))
+}
+
+struct DumpReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl DumpReader<'_> {
+    fn take(&mut self, size: usize) -> Option<&[u8]> {
+        let end = self.pos.checked_add(size)?;
+        let value = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(value)
+    }
+
+    fn byte(&mut self) -> Option<u8> {
+        Some(*self.take(1)?.first()?)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_be_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_be_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn count(&mut self) -> Option<usize> {
+        let count = self.u32()? as usize;
+        (count <= self.bytes.len().saturating_sub(self.pos) / 4).then_some(count)
+    }
+
+    fn bytes(&mut self) -> Option<&[u8]> {
+        let len = self.u32()? as usize;
+        self.take(len)
     }
 }
 
@@ -903,13 +1689,35 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
         | b"ZINCRBY" | b"ZREM" | b"ZCARD" | b"ZSCORE" | b"ZMSCORE" | b"ZRANK" | b"ZREVRANK"
         | b"ZCOUNT" | b"ZLEXCOUNT" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE"
         | b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX" | b"ZREVRANGE" | b"ZPOPMIN" | b"ZPOPMAX"
-        | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYLEX" => {
-            (vec![a[1].clone()], false)
+        | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYLEX" | b"DUMP" | b"RESTORE" => {
+            (a.get(1).cloned().into_iter().collect(), false)
         }
-        b"LMOVE" | b"BLMOVE" => (vec![a[1].clone(), a[2].clone()], false),
-        b"BLPOP" | b"BRPOP" => (a[1..a.len() - 1].to_vec(), false),
-        b"BZPOPMIN" | b"BZPOPMAX" => (a[1..a.len() - 1].to_vec(), false),
+        b"LMOVE" | b"BLMOVE" => {
+            if a.len() >= 3 {
+                (vec![a[1].clone(), a[2].clone()], false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
+        b"BLPOP" | b"BRPOP" | b"BZPOPMIN" | b"BZPOPMAX" => {
+            if a.len() >= 3 {
+                (a[1..a.len() - 1].to_vec(), false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
         b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => (a[1..].to_vec(), false),
+        b"WATCH" => (a[1..].to_vec(), false),
+        b"MIGRATE" => match a.get(3) {
+            Some(key) if !key.is_empty() => (vec![key.clone()], false),
+            Some(_) => {
+                let Some(pos) = a.iter().position(|arg| arg.eq_ignore_ascii_case(b"KEYS")) else {
+                    return (Vec::new(), false);
+                };
+                (a.get(pos + 1..).unwrap_or_default().to_vec(), false)
+            }
+            None => (Vec::new(), false),
+        },
         b"MSET" => (
             a[1..].chunks(2).map(|pair| pair[0].clone()).collect(),
             false,
@@ -946,6 +1754,25 @@ fn exec_transaction(
         let (command_keys, command_global) = command_keys(&name, args);
         keys.extend(command_keys);
         global |= command_global;
+    }
+    let read_only_transaction = state.read_only
+        && multi.commands.iter().all(|args| {
+            args.first()
+                .is_some_and(|name| is_readonly_command(&name.to_ascii_uppercase()))
+        });
+    if let Err(error) = cluster_route_keys(
+        cx,
+        &keys,
+        false,
+        if read_only_transaction {
+            b"GET"
+        } else {
+            b"EXEC"
+        },
+        read_only_transaction,
+    ) {
+        state.clear_watches();
+        return Err(error);
     }
 
     let mut txn = cx.store.txn(&keys, global);
@@ -1784,7 +2611,8 @@ fn execute_txn_command(
         b"SELECT" => resp::simple(out, "OK"),
         b"INFO" => {
             let mut info = format!(
-                "# Server\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                u8::from(cx.cluster.is_some()),
                 env!("CARGO_PKG_VERSION"),
                 st.shard_count(),
                 txn.used_memory(),
@@ -1887,6 +2715,50 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
                 Some(ValueType::ZSet) => "zset",
             };
             resp::simple(out, kind);
+        }
+        b"DUMP" => {
+            arity(a, a.len() == 2)?;
+            match st.dump_value(&a[1], now).map_err(store_err)? {
+                Some((value, expires_at)) => {
+                    let payload = dump_payload(&value, expires_at)?;
+                    resp::bulk(out, &payload);
+                }
+                None => resp::null(out),
+            }
+        }
+        b"RESTORE" => {
+            arity(a, a.len() >= 4)?;
+            let ttl = int_arg(&a[2])?;
+            if ttl < 0 {
+                return Err("ERR invalid TTL value, must be >= 0".into());
+            }
+            let mut replace = false;
+            let mut absolute_ttl = false;
+            for option in &a[4..] {
+                if option.eq_ignore_ascii_case(b"REPLACE") && !replace {
+                    replace = true;
+                } else if option.eq_ignore_ascii_case(b"ABSTTL") && !absolute_ttl {
+                    absolute_ttl = true;
+                } else {
+                    return Err("ERR syntax error".into());
+                }
+            }
+            let (value, payload_expiry) = decode_dump_payload(&a[3])?;
+            let expires_at = if absolute_ttl {
+                Some(ttl as u64)
+            } else if ttl > 0 {
+                Some(
+                    clock()
+                        .unix_ms(now)
+                        .checked_add(ttl as u64)
+                        .ok_or_else(|| "ERR invalid TTL value, must be >= 0".to_string())?,
+                )
+            } else {
+                payload_expiry
+            };
+            st.restore_value(a[1].clone(), value, expires_at, replace, now)
+                .map_err(store_err)?;
+            resp::simple(out, "OK");
         }
         b"SET" => {
             let (opts, get) = parse_set_options(a, now)?;
@@ -2219,7 +3091,8 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
         }
         b"INFO" => {
             let mut s = format!(
-                "# Server\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                u8::from(cx.cluster.is_some()),
                 env!("CARGO_PKG_VERSION"),
                 st.shard_count(),
                 st.used_memory(),
@@ -2316,6 +3189,7 @@ mod tests {
             persist: None,
             repl: &repl,
             journal: &Journal::new(),
+            cluster: None,
         };
         let mut out = BytesMut::new();
         let mut t = Tally::default();
@@ -2336,6 +3210,119 @@ mod tests {
 
     fn err(s: &str) -> Reply {
         Reply::Error(s.into())
+    }
+
+    #[test]
+    fn dump_payload_roundtrips_all_types_and_rejects_foreign_data() {
+        let mut zset = crate::zset::ZSet::new();
+        zset.insert(2.5, Bytes::from_static(b"member"));
+        let values = [
+            Value::Str(Bytes::from_static(b"string")),
+            Value::Hash(std::collections::HashMap::from([(
+                Bytes::from_static(b"field"),
+                Bytes::from_static(b"value"),
+            )])),
+            Value::List(std::collections::VecDeque::from(vec![
+                Bytes::from_static(b"left"),
+                Bytes::from_static(b"right"),
+            ])),
+            Value::ZSet(zset),
+        ];
+        for value in values {
+            let expires_at = Some(1_700_000_000_000);
+            let payload = dump_payload(&value, expires_at).unwrap();
+            assert_eq!(decode_dump_payload(&payload), Ok((value, expires_at)));
+            let mut corrupt = payload.to_vec();
+            corrupt[2] ^= 1;
+            assert_eq!(
+                decode_dump_payload(&corrupt),
+                Err("ERR DUMP payload version or checksum are wrong".into())
+            );
+        }
+        assert_eq!(
+            decode_dump_payload(b"REDIS0009"),
+            Err("ERR DUMP payload version or checksum are wrong".into())
+        );
+    }
+
+    #[test]
+    fn restore_preserves_all_types_and_absolute_expiry() {
+        let store = Store::new(4);
+        let now = Instant::now();
+        let expires_at = Some(clock().unix_ms(now + Duration::from_secs(60)));
+        let mut zset = crate::zset::ZSet::new();
+        zset.insert(1.5, Bytes::from_static(b"member"));
+        let values = [
+            Value::Str(Bytes::from_static(b"string")),
+            Value::Hash(std::collections::HashMap::from([(
+                Bytes::from_static(b"field"),
+                Bytes::from_static(b"value"),
+            )])),
+            Value::List(std::collections::VecDeque::from(vec![
+                Bytes::from_static(b"left"),
+                Bytes::from_static(b"right"),
+            ])),
+            Value::ZSet(zset),
+        ];
+        for (index, value) in values.into_iter().enumerate() {
+            let key = Bytes::from(format!("restore-type-{index}"));
+            let payload = dump_payload(&value, expires_at).unwrap();
+            let (decoded, decoded_expiry) = decode_dump_payload(&payload).unwrap();
+            store
+                .restore_value(key.clone(), decoded, decoded_expiry, false, now)
+                .unwrap();
+            assert_eq!(
+                store.dump_value(&key, now).unwrap(),
+                Some((value, expires_at))
+            );
+        }
+    }
+
+    #[test]
+    fn restore_supports_binary_payload_replace_and_busykey_error() {
+        let store = Store::new(4);
+        let payload = dump_payload(&Value::Str(Bytes::from_static(b"restored")), None).unwrap();
+        let metrics = Metrics::default();
+        let repl = Replication::new(Default::default(), &store, metrics.repl.clone());
+        let journal = Journal::new();
+        let cx = Ctx {
+            store: &store,
+            metrics: &metrics,
+            now: Instant::now(),
+            persist: None,
+            repl: &repl,
+            journal: &journal,
+            cluster: None,
+        };
+        let mut state = ConnectionState::new(&store);
+        let mut out = BytesMut::new();
+        let mut tally = Tally::default();
+        let args = [
+            Bytes::from_static(b"RESTORE"),
+            Bytes::from_static(b"restored-key"),
+            Bytes::from_static(b"0"),
+            payload.clone(),
+        ];
+        execute(&args, &cx, &mut out, &mut tally, &mut state);
+        assert_eq!(parse_reply(&mut out).unwrap(), Some(Reply::ok()));
+        assert_eq!(
+            store.get(b"restored-key", Instant::now()).unwrap(),
+            Bytes::from_static(b"restored")
+        );
+        execute(&args, &cx, &mut out, &mut tally, &mut state);
+        assert_eq!(
+            parse_reply(&mut out).unwrap(),
+            Some(err("BUSYKEY Target key name already exists."))
+        );
+        let replace = [
+            args[0].clone(),
+            args[1].clone(),
+            args[2].clone(),
+            payload,
+            Bytes::from_static(b"REPLACE"),
+        ];
+        execute(&replace, &cx, &mut out, &mut tally, &mut state);
+        assert_eq!(parse_reply(&mut out).unwrap(), Some(Reply::ok()));
     }
 
     #[test]
@@ -2495,6 +3482,7 @@ mod tests {
             persist: None,
             repl: &repl,
             journal: &Journal::new(),
+            cluster: None,
         };
         let mut state = ConnectionState::new(&st);
         let mut out = BytesMut::new();

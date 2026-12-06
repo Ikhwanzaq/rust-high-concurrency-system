@@ -38,7 +38,7 @@ use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex as AsyncMutex};
 use tokio::time::{sleep, timeout};
 use tracing::{info, warn};
 
@@ -46,6 +46,8 @@ use crate::journal::{self, Effect, Lagged};
 use crate::resp::{self, Limits};
 use crate::server::Shared;
 use crate::store::{Store, Value};
+
+type MigrateConnection = Arc<AsyncMutex<TcpStream>>;
 
 #[derive(Debug, Clone)]
 pub struct ReplConfig {
@@ -102,6 +104,7 @@ pub struct Replication {
     next_replica: AtomicU64,
     acked: watch::Sender<()>,
     loading: AtomicBool,
+    migrate_pool: Mutex<HashMap<(String, u16), MigrateConnection>>,
     pub stats: Arc<ReplStats>,
 }
 
@@ -126,12 +129,47 @@ impl Replication {
             next_replica: AtomicU64::new(0),
             acked: watch::channel(()).0,
             loading: AtomicBool::new(false),
+            migrate_pool: Mutex::default(),
             stats,
+        }
+    }
+
+    pub async fn migrate_connection(
+        &self,
+        host: &str,
+        port: u16,
+        timeout_after: Duration,
+    ) -> Result<MigrateConnection, String> {
+        let key = (host.to_string(), port);
+        if let Some(stream) = self.migrate_pool.lock().get(&key).cloned() {
+            return Ok(stream);
+        }
+        let stream = timeout(timeout_after, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| "ERR MIGRATE connection timed out".to_string())?
+            .map_err(|_| "ERR MIGRATE connection failed".to_string())?;
+        let stream = Arc::new(AsyncMutex::new(stream));
+        let mut pool = self.migrate_pool.lock();
+        Ok(pool.entry(key).or_insert_with(|| stream.clone()).clone())
+    }
+
+    pub fn discard_migrate_connection(&self, host: &str, port: u16, stream: &MigrateConnection) {
+        let key = (host.to_string(), port);
+        let mut pool = self.migrate_pool.lock();
+        if pool
+            .get(&key)
+            .is_some_and(|cached| Arc::ptr_eq(cached, stream))
+        {
+            pool.remove(&key);
         }
     }
 
     pub fn is_replica(&self) -> bool {
         self.stats.is_replica.load(Relaxed) == 1
+    }
+
+    pub fn master_addr(&self) -> Option<(String, u16)> {
+        self.role.lock().leader.clone()
     }
 
     /// True while a full resync is replacing the keyspace.

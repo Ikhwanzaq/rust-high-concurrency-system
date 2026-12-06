@@ -128,11 +128,17 @@ cargo run --release -- --bind 127.0.0.1:6380 --metrics "" --replicaof 127.0.0.1:
 redis-cli SET k v EX 10 && redis-cli TTL k
 cargo run --release -- --maxmemory 256mb --maxmemory-policy allkeys-lru
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
+cargo run --release -- --dir ./node-a --cluster-enabled --bind 127.0.0.1:6379
+cargo run --release --bin kvd-cluster -- create 127.0.0.1:6379 127.0.0.1:6380 127.0.0.1:6381
 ./ci/local.sh            # merge gate: fmt, clippy, tests, docker build + SIGTERM smoke, links
 ./ci/local.sh --bench    # also the kvd vs Redis comparison
 ```
 
 Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
+For an isolated three-node static cluster, use `docker compose --profile cluster up`; the
+`cluster-init` service assigns slots. Cluster administration commands are accepted from every
+client, so do not expose cluster endpoints to untrusted networks. Clients on the Compose network
+should use the advertised `kvd-a`, `kvd-b`, and `kvd-c` addresses so MOVED and ASK redirects resolve.
 
 | Memory flag | Default | Notes |
 |---|---|---|
@@ -155,10 +161,11 @@ HSET HSETNX HGET HMGET HDEL HLEN HEXISTS HGETALL HKEYS HVALS HSTRLEN HINCRBY HIN
 LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LTRIM LREM LMOVE BLPOP BRPOP BLMOVE
 ZADD ZINCRBY ZREM ZCARD ZSCORE ZMSCORE ZRANK ZREVRANK ZCOUNT ZLEXCOUNT ZRANGE ZRANGEBYSCORE
 ZREVRANGEBYSCORE ZRANGEBYLEX ZREVRANGEBYLEX ZREVRANGE ZPOPMIN ZPOPMAX BZPOPMIN BZPOPMAX
-ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX TYPE
+ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX TYPE DUMP RESTORE MIGRATE
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
-REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG` and `CLIENT`
-stubs for client handshakes.
+REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
+cluster-only `CLUSTER` subcommands `KEYSLOT`, `MYID`, `SLOTS`, `NODES`, `INFO`,
+`COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `SETCONFIG`, and `SETSLOT` (including KVD's `BATCH` admin form).
 String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
 commands remain available after OOM. Each collection is one eviction victim, and wrong-type
 accesses return Redis' `WRONGTYPE` error. Blocking list and zset pops use FIFO waiters and are
@@ -167,6 +174,14 @@ forever. Snapshots use `KVDSNAP4` with shard count, per-shard AOF watermarks, an
 list, and zset tags; recovery also loads `KVDSNAP1` through `KVDSNAP3`. Replication full resync
 remains a RESP stream, using per-shard `SYNCSHARD` markers, bounded collection chunks, and
 `PEXPIREAT` for TTL collections.
+
+Optional cluster mode requires `--dir` and `--cluster-enabled`; use `kvd-cluster create`, `reshard`,
+and `check` to maintain static slot maps. It supports `CLUSTER KEYSLOT`, `MYID`, `SLOTS`, `NODES`,
+`INFO`, `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `ASKING`, `READONLY`, and `READWRITE`. KVD's
+versioned/checksummed `DUMP` payload is internal to KVD and is not compatible with Redis RDB files.
+`kvd-cluster reshard` uses KVD's administrative `CLUSTER SETSLOT BATCH` extension to persist each
+phase's slot updates together; the Redis-compatible single-slot `SETSLOT` form remains available.
+Automatic failover and cluster gossip are not implemented.
 
 `MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
 per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
@@ -177,6 +192,7 @@ apply its effects atomically.
 
 - [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
 - [ADR-0011](docs/adr/0011-sorted-set-data-type.md) — sorted-set representation, memory, persistence, and replication
+- [ADR-0012](docs/adr/0012-cluster-mode.md) — static cluster metadata, routing, resharding, and limits
 - [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
