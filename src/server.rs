@@ -181,7 +181,7 @@ impl Server {
         }
         background.spawn(replication::follower(
             shared.clone(),
-            cfg.limits.clone(),
+            cfg.limits,
             stop_rx.clone(),
         ));
         if let Some(l) = metrics_listener {
