@@ -1,0 +1,109 @@
+//! Process-wide counters and a Prometheus text renderer.
+//!
+//! Connections count commands and bytes locally and publish once per pipeline
+//! batch, so the shared atomics see one `fetch_add` per batch rather than one
+//! per command.
+
+use std::fmt::Write;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+use crate::store::Store;
+
+#[derive(Default)]
+pub struct Metrics {
+    pub connections_active: AtomicU64,
+    pub connections_total: AtomicU64,
+    pub connections_rejected: AtomicU64,
+    pub commands_total: AtomicU64,
+    pub command_errors_total: AtomicU64,
+    pub protocol_errors_total: AtomicU64,
+    pub bytes_read_total: AtomicU64,
+    pub bytes_written_total: AtomicU64,
+    pub batches_total: AtomicU64,
+}
+
+impl Metrics {
+    pub fn render(&self, store: &Store) -> String {
+        let mut out = String::with_capacity(2048);
+        let mut put = |name: &str, kind: &str, help: &str, v: u64| {
+            let _ = writeln!(
+                out,
+                "# HELP kv_{name} {help}\n# TYPE kv_{name} {kind}\nkv_{name} {v}"
+            );
+        };
+        let g = |a: &AtomicU64| a.load(Relaxed);
+        put(
+            "connections_active",
+            "gauge",
+            "Open client connections.",
+            g(&self.connections_active),
+        );
+        put(
+            "connections_total",
+            "counter",
+            "Accepted client connections.",
+            g(&self.connections_total),
+        );
+        put(
+            "connections_rejected_total",
+            "counter",
+            "Connections refused by max-clients.",
+            g(&self.connections_rejected),
+        );
+        put(
+            "commands_total",
+            "counter",
+            "Executed commands.",
+            g(&self.commands_total),
+        );
+        put(
+            "command_errors_total",
+            "counter",
+            "Commands answered with an error.",
+            g(&self.command_errors_total),
+        );
+        put(
+            "protocol_errors_total",
+            "counter",
+            "Connections closed for malformed input.",
+            g(&self.protocol_errors_total),
+        );
+        put(
+            "bytes_read_total",
+            "counter",
+            "Bytes read from clients.",
+            g(&self.bytes_read_total),
+        );
+        put(
+            "bytes_written_total",
+            "counter",
+            "Bytes written to clients.",
+            g(&self.bytes_written_total),
+        );
+        put(
+            "batches_total",
+            "counter",
+            "Pipeline batches (one write syscall each).",
+            g(&self.batches_total),
+        );
+        put(
+            "keys",
+            "gauge",
+            "Stored keys, including expired keys not yet reclaimed.",
+            store.len() as u64,
+        );
+        put(
+            "expired_keys_total",
+            "counter",
+            "Keys removed by expiry.",
+            store.expired_total(),
+        );
+        put(
+            "shards",
+            "gauge",
+            "Keyspace shards.",
+            store.shard_count() as u64,
+        );
+        out
+    }
+}

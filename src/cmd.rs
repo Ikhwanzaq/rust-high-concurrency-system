@@ -1,0 +1,378 @@
+//! Command dispatch: one function from parsed arguments to a reply.
+
+use std::time::{Duration, Instant};
+
+use bytes::{Bytes, BytesMut};
+
+use crate::metrics::Metrics;
+use crate::resp;
+use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Continue,
+    /// Reply was written; close the connection after flushing (`QUIT`).
+    Close,
+}
+
+pub struct Ctx<'a> {
+    pub store: &'a Store,
+    pub metrics: &'a Metrics,
+    pub now: Instant,
+}
+
+/// Per-batch counters, published to [`Metrics`] by the connection.
+#[derive(Default)]
+pub struct Tally {
+    pub commands: u64,
+    pub errors: u64,
+}
+
+const NOT_INT: &str = "ERR value is not an integer or out of range";
+
+/// Executes one command and appends its reply to `out`.
+pub fn execute(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, tally: &mut Tally) -> Outcome {
+    tally.commands += 1;
+    let mut name = [0u8; 16];
+    let n = args[0].len().min(name.len());
+    name[..n].copy_from_slice(&args[0][..n]);
+    name[..n].make_ascii_uppercase();
+    let name = if args[0].len() <= name.len() {
+        &name[..n]
+    } else {
+        &b"\0"[..]
+    };
+    let r = dispatch(name, args, cx, out);
+    if let Err(e) = r {
+        tally.errors += 1;
+        resp::error(out, &e);
+    }
+    if name == b"QUIT" {
+        Outcome::Close
+    } else {
+        Outcome::Continue
+    }
+}
+
+type R = Result<(), String>;
+
+fn arity(args: &[Bytes], ok: bool) -> R {
+    if ok {
+        Ok(())
+    } else {
+        Err(format!(
+            "ERR wrong number of arguments for '{}' command",
+            String::from_utf8_lossy(&args[0]).to_lowercase()
+        ))
+    }
+}
+
+fn int_arg(b: &[u8]) -> Result<i64, String> {
+    parse_i64(b).ok_or_else(|| NOT_INT.to_string())
+}
+
+fn deadline(now: Instant, amount: i64, unit_ms: bool, cmd: &str) -> Result<Instant, String> {
+    let err = || format!("ERR invalid expire time in '{cmd}' command");
+    if amount <= 0 {
+        return Err(err());
+    }
+    let d = if unit_ms {
+        Duration::from_millis(amount as u64)
+    } else {
+        Duration::from_secs(amount as u64)
+    };
+    now.checked_add(d).ok_or_else(err)
+}
+
+fn store_err(e: StoreError) -> String {
+    match e {
+        StoreError::NotInteger => NOT_INT.into(),
+        StoreError::Overflow => "ERR increment or decrement would overflow".into(),
+    }
+}
+
+fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
+    let st = cx.store;
+    let now = cx.now;
+    match name {
+        b"PING" => {
+            arity(a, a.len() <= 2)?;
+            match a.get(1) {
+                Some(m) => resp::bulk(out, m),
+                None => resp::simple(out, "PONG"),
+            }
+        }
+        b"ECHO" => {
+            arity(a, a.len() == 2)?;
+            resp::bulk(out, &a[1]);
+        }
+        b"GET" => {
+            arity(a, a.len() == 2)?;
+            match st.get(&a[1], now) {
+                Some(v) => resp::bulk(out, &v),
+                None => resp::null(out),
+            }
+        }
+        b"SET" => {
+            arity(a, a.len() >= 3)?;
+            let mut opts = SetOpts::default();
+            let mut get = false;
+            let mut i = 3;
+            let syntax = || "ERR syntax error".to_string();
+            while i < a.len() {
+                let mut o = a[i].to_vec();
+                o.make_ascii_uppercase();
+                match &o[..] {
+                    b"NX" if opts.cond == Cond::Always => opts.cond = Cond::Nx,
+                    b"XX" if opts.cond == Cond::Always => opts.cond = Cond::Xx,
+                    b"GET" => get = true,
+                    b"KEEPTTL" if opts.expires_at.is_none() => opts.keep_ttl = true,
+                    b"EX" | b"PX" if opts.expires_at.is_none() && !opts.keep_ttl => {
+                        let v = a.get(i + 1).ok_or_else(syntax)?;
+                        opts.expires_at = Some(deadline(now, int_arg(v)?, o[0] == b'P', "set")?);
+                        i += 1;
+                    }
+                    _ => return Err(syntax()),
+                }
+                i += 1;
+            }
+            let (ok, old) = st.set(a[1].clone(), a[2].clone(), opts, now);
+            match (get, ok, old) {
+                (true, _, Some(v)) => resp::bulk(out, &v),
+                (true, _, None) | (false, false, _) => resp::null(out),
+                (false, true, _) => resp::simple(out, "OK"),
+            }
+        }
+        b"DEL" | b"UNLINK" => {
+            arity(a, a.len() >= 2)?;
+            resp::int(out, st.del(&a[1..], now));
+        }
+        b"EXISTS" => {
+            arity(a, a.len() >= 2)?;
+            resp::int(out, st.exists(&a[1..], now));
+        }
+        b"INCR" | b"DECR" => {
+            arity(a, a.len() == 2)?;
+            let d = if name == b"INCR" { 1 } else { -1 };
+            resp::int(out, st.incr_by(&a[1], d, now).map_err(store_err)?);
+        }
+        b"INCRBY" | b"DECRBY" => {
+            arity(a, a.len() == 3)?;
+            let mut d = int_arg(&a[2])?;
+            if name == b"DECRBY" {
+                d = d
+                    .checked_neg()
+                    .ok_or_else(|| store_err(StoreError::Overflow))?;
+            }
+            resp::int(out, st.incr_by(&a[1], d, now).map_err(store_err)?);
+        }
+        b"MGET" => {
+            arity(a, a.len() >= 2)?;
+            let vals = st.mget(&a[1..], now);
+            resp::array_len(out, vals.len());
+            for v in vals {
+                match v {
+                    Some(v) => resp::bulk(out, &v),
+                    None => resp::null(out),
+                }
+            }
+        }
+        b"MSET" => {
+            arity(a, a.len() >= 3 && a.len() % 2 == 1)?;
+            st.mset(
+                a[1..]
+                    .chunks(2)
+                    .map(|p| (p[0].clone(), p[1].clone()))
+                    .collect(),
+            );
+            resp::simple(out, "OK");
+        }
+        b"EXPIRE" | b"PEXPIRE" => {
+            arity(a, a.len() == 3)?;
+            let n = int_arg(&a[2])?;
+            let ms = name == b"PEXPIRE";
+            let d = Duration::from_millis(if ms {
+                n.max(0) as u64
+            } else {
+                (n.max(0) as u64).saturating_mul(1000)
+            });
+            let at = if n <= 0 {
+                now
+            } else {
+                now.checked_add(d).ok_or("ERR invalid expire time")?
+            };
+            resp::int(out, st.expire_at(&a[1], at, now) as i64);
+        }
+        b"TTL" | b"PTTL" => {
+            arity(a, a.len() == 2)?;
+            resp::int(
+                out,
+                match st.ttl(&a[1], now) {
+                    Ttl::Missing => -2,
+                    Ttl::Persistent => -1,
+                    Ttl::Expires(d) if name == b"PTTL" => d.as_millis() as i64,
+                    Ttl::Expires(d) => (d.as_millis() as i64 + 500) / 1000,
+                },
+            );
+        }
+        b"PERSIST" => {
+            arity(a, a.len() == 2)?;
+            resp::int(out, st.persist(&a[1], now) as i64);
+        }
+        b"DBSIZE" => {
+            arity(a, a.len() == 1)?;
+            resp::int(out, st.len() as i64);
+        }
+        b"FLUSHALL" | b"FLUSHDB" => {
+            st.flush();
+            resp::simple(out, "OK");
+        }
+        b"SELECT" => {
+            arity(a, a.len() == 2)?;
+            if &a[1][..] != b"0" {
+                return Err("ERR DB index is out of range".into());
+            }
+            resp::simple(out, "OK");
+        }
+        b"INFO" => {
+            let mut s = format!(
+                "# Server\r\nrhcs_version:{}\r\nshards:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                env!("CARGO_PKG_VERSION"),
+                st.shard_count(),
+                st.len(),
+                st.expired_total()
+            );
+            s.push_str("# Metrics\r\n");
+            for l in cx
+                .metrics
+                .render(st)
+                .lines()
+                .filter(|l| !l.starts_with('#'))
+            {
+                s.push_str(&l.replacen(' ', ":", 1));
+                s.push_str("\r\n");
+            }
+            resp::bulk(out, s.as_bytes());
+        }
+        // Enough for redis-cli and redis-benchmark handshakes.
+        b"COMMAND" | b"CONFIG" => resp::array_len(out, 0),
+        b"CLIENT" => resp::simple(out, "OK"),
+        b"QUIT" => resp::simple(out, "OK"),
+        _ => {
+            return Err(format!(
+                "ERR unknown command '{}'",
+                String::from_utf8_lossy(&a[0][..a[0].len().min(64)])
+            ))
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::resp::{parse_reply, Reply};
+
+    fn run(st: &Store, cmds: &[&[&str]]) -> Vec<Reply> {
+        let m = Metrics::default();
+        let cx = Ctx {
+            store: st,
+            metrics: &m,
+            now: Instant::now(),
+        };
+        let mut out = BytesMut::new();
+        let mut t = Tally::default();
+        for c in cmds {
+            let args: Vec<Bytes> = c
+                .iter()
+                .map(|s| Bytes::copy_from_slice(s.as_bytes()))
+                .collect();
+            execute(&args, &cx, &mut out, &mut t);
+        }
+        let mut v = Vec::new();
+        while let Some(r) = parse_reply(&mut out).unwrap() {
+            v.push(r);
+        }
+        v
+    }
+
+    fn err(s: &str) -> Reply {
+        Reply::Error(s.into())
+    }
+
+    #[test]
+    fn replies_match_redis() {
+        let st = Store::new(4);
+        let got = run(
+            &st,
+            &[
+                &["ping"],
+                &["PING", "hi"],
+                &["SET", "k", "v"],
+                &["get", "k"],
+                &["GET", "nope"],
+                &["SET", "k", "w", "NX"],
+                &["SET", "k", "w", "XX", "GET"],
+                &["SET", "k", "x", "NX", "XX"],
+                &["SET", "k", "x", "EX", "0"],
+                &["SET", "k", "x", "EX"],
+                &["SET", "t", "x", "EX", "100"],
+                &["TTL", "t"],
+                &["PTTL", "k"],
+                &["TTL", "missing"],
+                &["INCR", "n"],
+                &["INCRBY", "n", "41"],
+                &["DECRBY", "n", "2"],
+                &["INCR", "k"],
+                &["INCRBY", "n", "x"],
+                &["MSET", "a", "1", "b"],
+                &["MSET", "a", "1", "b", "2"],
+                &["MGET", "a", "zz", "b"],
+                &["DEL", "a", "b", "zz"],
+                &["EXISTS", "k", "k"],
+                &["EXPIRE", "k", "-1"],
+                &["EXISTS", "k"],
+                &["GET"],
+                &["NOPE", "x"],
+            ],
+        );
+        let want = vec![
+            Reply::Simple("PONG".into()),
+            Reply::bulk("hi"),
+            Reply::ok(),
+            Reply::bulk("v"),
+            Reply::Bulk(None),
+            Reply::Bulk(None),
+            Reply::bulk("v"),
+            err("ERR syntax error"),
+            err("ERR invalid expire time in 'set' command"),
+            err("ERR syntax error"),
+            Reply::ok(),
+            Reply::Int(100),
+            Reply::Int(-1),
+            Reply::Int(-2),
+            Reply::Int(1),
+            Reply::Int(42),
+            Reply::Int(40),
+            err(NOT_INT),
+            err(NOT_INT),
+            err("ERR wrong number of arguments for 'mset' command"),
+            Reply::ok(),
+            Reply::Array(Some(vec![
+                Reply::bulk("1"),
+                Reply::Bulk(None),
+                Reply::bulk("2"),
+            ])),
+            Reply::Int(2),
+            Reply::Int(2),
+            Reply::Int(1),
+            Reply::Int(0),
+            err("ERR wrong number of arguments for 'get' command"),
+            err("ERR unknown command 'NOPE'"),
+        ];
+        assert_eq!(got.len(), want.len());
+        for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(g, w, "reply #{i}");
+        }
+    }
+}
