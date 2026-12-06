@@ -28,6 +28,10 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn render(&self, store: &Store) -> String {
+        self.render_with_keyspace(store, store.len(), store.used_memory())
+    }
+
+    pub fn render_with_keyspace(&self, store: &Store, keys: usize, used_memory: usize) -> String {
         let mut out = String::with_capacity(2048);
         let mut put = |name: &str, kind: &str, help: &str, v: u64| {
             let _ = writeln!(
@@ -94,13 +98,13 @@ impl Metrics {
             "keys",
             "gauge",
             "Stored keys, including expired keys not yet reclaimed.",
-            store.len() as u64,
+            keys as u64,
         );
         put(
             "used_memory_bytes",
             "gauge",
             "Bytes used by stored key/value entries.",
-            store.used_memory() as u64,
+            used_memory as u64,
         );
         put(
             "maxmemory_bytes",

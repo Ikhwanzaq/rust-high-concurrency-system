@@ -52,6 +52,10 @@ Logging: `RUST_LOG=debug` (default `info`).
 
 ## Operations
 
+- **Transactions**: `MULTI`/`EXEC` makes the queued commands atomic to readers and commits their
+  effects as one AOF/replication record. Queue-time errors dirty the transaction; runtime errors
+  are returned per command and do not roll back successful effects. `WATCH` aborts `EXEC` with a
+  null array when a watched key changes; retry the whole optimistic operation.
 - **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s, plus the final
   fsync or snapshot. Without `--dir` data is in memory only and a restart empties the store.
 - **Persistence**: `kvd --dir /var/lib/kvd`. In Docker mount a volume and pass the flag:

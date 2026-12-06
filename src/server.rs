@@ -32,7 +32,7 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
-use crate::cmd::{execute, Ctx, Outcome, Tally};
+use crate::cmd::{execute, ConnectionState, Ctx, Outcome, Tally};
 use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
 use crate::persist::{PersistConfig, Persistence};
@@ -297,6 +297,7 @@ async fn connection(
     let mut rbuf = BytesMut::with_capacity(16 << 10);
     let mut wbuf = BytesMut::with_capacity(16 << 10);
     let mut commit = sh.persist.as_ref().map(|p| p.commit());
+    let mut client = ConnectionState::new(&sh.store);
 
     loop {
         let cx = Ctx {
@@ -315,7 +316,7 @@ async fn connection(
         loop {
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
-                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") => {
+                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") && !client.in_multi() => {
                     tally.commands += 1;
                     match wait_args(&args) {
                         Ok(w) => {
@@ -330,12 +331,12 @@ async fn connection(
                     }
                     break;
                 }
-                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") => {
+                Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") && !client.in_multi() => {
                     psync = Some(args);
                     break;
                 }
                 Ok(Some(args)) => {
-                    if execute(&args, &cx, &mut wbuf, &mut tally) == Outcome::Close {
+                    if execute(&args, &cx, &mut wbuf, &mut tally, &mut client) == Outcome::Close {
                         close = true;
                         break;
                     }

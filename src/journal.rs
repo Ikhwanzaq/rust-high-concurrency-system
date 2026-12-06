@@ -92,9 +92,63 @@ pub enum Effect {
     ExpireAt(Bytes, u64),
     Persist(Bytes),
     Flush,
+    Txn(Vec<Effect>),
 }
 
 impl Effect {
+    fn arg_count(&self) -> usize {
+        match self {
+            Effect::Set { exp: None, .. } => 3,
+            Effect::Set { exp: Some(_), .. } => 5,
+            Effect::MSet(pairs) => 1 + 2 * pairs.len(),
+            Effect::Del(keys) => 1 + keys.len(),
+            Effect::ExpireAt(_, _) => 3,
+            Effect::Persist(_) => 2,
+            Effect::Flush => 1,
+            Effect::Txn(_) => unreachable!("nested transaction effect"),
+        }
+    }
+
+    fn encode_args(&self, out: &mut BytesMut) {
+        match self {
+            Effect::Set { key, val, exp } => {
+                resp::bulk(out, b"SET");
+                resp::bulk(out, key);
+                resp::bulk(out, val);
+                if let Some(exp) = exp {
+                    resp::bulk(out, b"PXAT");
+                    let mut b = itoa::Buffer::new();
+                    resp::bulk(out, b.format(*exp).as_bytes());
+                }
+            }
+            Effect::MSet(pairs) => {
+                resp::bulk(out, b"MSET");
+                for (key, val) in pairs {
+                    resp::bulk(out, key);
+                    resp::bulk(out, val);
+                }
+            }
+            Effect::Del(keys) => {
+                resp::bulk(out, b"DEL");
+                for key in keys {
+                    resp::bulk(out, key);
+                }
+            }
+            Effect::ExpireAt(key, at) => {
+                resp::bulk(out, b"PEXPIREAT");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*at).as_bytes());
+            }
+            Effect::Persist(key) => {
+                resp::bulk(out, b"PERSIST");
+                resp::bulk(out, key);
+            }
+            Effect::Flush => resp::bulk(out, b"FLUSHALL"),
+            Effect::Txn(_) => unreachable!("nested transaction effect"),
+        }
+    }
+
     /// Decodes a record written by [`Journal`]. Strict on purpose: anything
     /// else in an AOF or a replication stream is corruption, not input.
     pub fn parse(a: &[Bytes]) -> Option<Effect> {
@@ -120,6 +174,31 @@ impl Effect {
             (b"PEXPIREAT", 3) => Effect::ExpireAt(a[1].clone(), ms(&a[2])?),
             (b"PERSIST", 2) => Effect::Persist(a[1].clone()),
             (b"FLUSHALL", 1) => Effect::Flush,
+            (b"__TXN", n) if n >= 2 => {
+                let count = usize::try_from(ms(&a[1])?).ok()?;
+                if count > a.len() {
+                    return None;
+                }
+                let mut effects = Vec::with_capacity(count);
+                let mut pos = 2usize;
+                for _ in 0..count {
+                    let argc = usize::try_from(ms(a.get(pos)?)?).ok()?;
+                    if argc == 0 {
+                        return None;
+                    }
+                    let end = pos.checked_add(1)?.checked_add(argc)?;
+                    let effect = Effect::parse(a.get(pos + 1..end)?)?;
+                    if matches!(effect, Effect::Txn(_)) {
+                        return None;
+                    }
+                    effects.push(effect);
+                    pos = end;
+                }
+                if pos != a.len() {
+                    return None;
+                }
+                Effect::Txn(effects)
+            }
             _ => return None,
         })
     }
@@ -368,6 +447,27 @@ impl Journal {
     pub fn flush(&self) {
         self.append(|out| resp::encode_command(out, &[b"FLUSHALL"]));
     }
+
+    pub fn txn(&self, effects: &[Effect]) {
+        if effects.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            let args = effects
+                .iter()
+                .map(|effect| 1 + effect.arg_count())
+                .sum::<usize>();
+            resp::array_len(out, 2 + args);
+            resp::bulk(out, b"__TXN");
+            let mut count = itoa::Buffer::new();
+            resp::bulk(out, count.format(effects.len()).as_bytes());
+            for effect in effects {
+                let mut argc = itoa::Buffer::new();
+                resp::bulk(out, argc.format(effect.arg_count()).as_bytes());
+                effect.encode_args(out);
+            }
+        });
+    }
 }
 
 #[cfg(test)]
@@ -424,6 +524,14 @@ mod tests {
         j.expire_at(b"k", at);
         j.persist(b"k");
         j.flush();
+        j.txn(&[
+            Effect::Set {
+                key: Bytes::from_static(b"tx"),
+                val: Bytes::from_static(b"1"),
+                exp: Some(1_900_000_000_123),
+            },
+            Effect::Del(vec![Bytes::from_static(b"old")]),
+        ]);
         let (mut buf, upto) = j.take_aof(Duration::ZERO);
         assert_eq!(upto, buf.len() as u64);
         assert_eq!(take_mark(), Some(upto));
@@ -452,6 +560,14 @@ mod tests {
                 Effect::ExpireAt(b(b"k"), 1_900_000_000_123),
                 Effect::Persist(b(b"k")),
                 Effect::Flush,
+                Effect::Txn(vec![
+                    Effect::Set {
+                        key: b(b"tx"),
+                        val: b(b"1"),
+                        exp: Some(1_900_000_000_123)
+                    },
+                    Effect::Del(vec![b(b"old")])
+                ]),
             ]
         );
         assert_eq!(j.take_aof(Duration::ZERO).0.len(), 0);
@@ -473,6 +589,16 @@ mod tests {
                 .map(|s| Bytes::copy_from_slice(s.as_bytes()))
                 .collect();
             assert_eq!(Effect::parse(&args), None, "{bad:?}");
+        }
+
+        let b = Bytes::from_static;
+        for malformed in [
+            vec![b(b"__TXN"), b(b"1"), b(b"3"), b(b"SET"), b(b"k")],
+            vec![b(b"__TXN"), b(b"1"), b(b"2"), b(b"__TXN"), b(b"0")],
+            vec![b(b"__TXN"), b(b"1"), b(b"1"), b(b"FLUSHALL"), b(b"extra")],
+            vec![b(b"__TXN"), b(b"not-a-count")],
+        ] {
+            assert_eq!(Effect::parse(&malformed), None, "{malformed:?}");
         }
     }
 

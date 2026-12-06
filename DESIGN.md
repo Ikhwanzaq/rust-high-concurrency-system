@@ -53,6 +53,28 @@ collide).
   A global order means no deadlock; holding all locks means the operation is atomic (tested).
 - Locks are never held across `.await`, so a slow client cannot hold a shard.
 
+### Transactions and WATCH
+
+`MULTI` queues commands on the connection. Arity, syntax, and unknown-command errors are returned
+while queueing and dirty the transaction; `EXEC` then returns `EXECABORT`. At `EXEC`, a compact
+command key-spec table gathers the complete lock set. Distinct shards are locked in ascending
+order before any command runs; global operations such as `FLUSHALL`, `DBSIZE`, and `INFO` lock
+every shard. Commands execute against those already-held locks, so other readers see the state
+before or after the transaction, never an intermediate transfer.
+
+Mutations buffer their journal effects. A nonempty `EXEC` writes the ordered effects as one
+internal `__TXN` RESP record while the locks are still held; an empty/read-only transaction writes
+nothing. AOF replay and replication parse the nested effects, acquire the same shard set, and apply
+the record atomically. Runtime errors (for example, incrementing a non-integer value or OOM) are
+individual array elements; earlier successful commands are not rolled back. `EXEC` waits for the
+same journal durability point as an ordinary write.
+
+`WATCH` holds a reference-counted version slot only for each watched key. Mutations bump that
+key's version on writes, expiry, eviction, flush, replay, and replication apply. `EXEC` includes
+watched-key shards in its lock set and compares versions before running the queue; a changed key
+returns a null array, while an unrelated key in the same shard does not abort it. `EXEC`,
+`DISCARD`, `UNWATCH`, and connection close release the watch references.
+
 ### Expiry
 
 - **Lazy**: any access to an expired key deletes it first.
@@ -117,12 +139,16 @@ multi-key command is one record. Records are effects, not client commands:
 | `EXPIRE`, `PEXPIRE` | `PEXPIREAT k <unix ms>` |
 | lazy or active expiry | `DEL k` |
 | `MSET`, `DEL k1 k2`, `PERSIST`, `FLUSHALL` | themselves, once |
+| nonempty `EXEC` | one internal `__TXN` record containing its ordered effects |
 
-Each record either overwrites the whole state of its keys or changes only the deadline of a key
-that exists, so **replaying a suffix of the journal on top of a state that already contains part of
-it converges to the same state**. Snapshots and recovery rely on that rule; two property tests
-check it (real commands with a moving clock; shard copies interleaved with writes). Records are
-plain RESP that Redis accepts (`redis-cli --pipe < appendonly.N.aof` loads a kvd log).
+Each ordinary record either overwrites the whole state of its keys or changes only the deadline
+of a key that exists, so **replaying a suffix of the journal on top of a state that already
+contains part of it converges to the same state**. A transaction is one `__TXN` RESP record whose
+length-delimited children are these same effects; its children are applied together under their
+shard locks. Snapshots and recovery rely on the replay rule; property tests check it (real
+commands with a moving clock; shard copies interleaved with writes). Ordinary records are Redis
+commands, but logs containing `__TXN` records are internal to kvd and cannot be imported directly
+with `redis-cli --pipe`.
 
 The journal is one mutex-protected buffer. It is the only cross-shard contention point of a write
 and costs nothing when persistence is off (one relaxed load).
@@ -217,7 +243,9 @@ offset, and re-applying what it did not miss is harmless by the journal's replay
 no pause, no file. While a follower loads the copy it answers reads with `-LOADING`.
 
 The follower answers every batch with `REPLCONF ACK <offset>` after applying it **and** committing
-it under its own `--appendfsync` policy. An idle leader sends `PING` once a second, which is not a
+it under its own `--appendfsync` policy. A `__TXN` is one top-level RESP command in the same raw
+stream, so a follower applies the entire transaction before acknowledging its offset. An idle
+leader sends `PING` once a second, which is not a
 journal record and does not move the offset; a follower that hears nothing for `--repl-timeout`
 reconnects and asks to continue.
 

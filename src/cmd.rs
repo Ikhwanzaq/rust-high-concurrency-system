@@ -9,7 +9,7 @@ use crate::metrics::Metrics;
 use crate::persist::Persistence;
 use crate::replication::Replication;
 use crate::resp;
-use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl};
+use crate::store::{parse_i64, Cond, SetOpts, Store, StoreError, Ttl, Txn, WatchToken};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -34,11 +34,59 @@ pub struct Tally {
     pub errors: u64,
 }
 
+struct MultiQueue {
+    commands: Vec<Vec<Bytes>>,
+    dirty: bool,
+}
+
+pub struct ConnectionState<'a> {
+    store: &'a Store,
+    multi: Option<MultiQueue>,
+    watches: Vec<WatchToken>,
+}
+
+impl<'a> ConnectionState<'a> {
+    pub fn new(store: &'a Store) -> ConnectionState<'a> {
+        ConnectionState {
+            store,
+            multi: None,
+            watches: Vec::new(),
+        }
+    }
+
+    pub fn in_multi(&self) -> bool {
+        self.multi.is_some()
+    }
+
+    fn clear_watches(&mut self) {
+        for token in self.watches.drain(..) {
+            self.store.unwatch(token);
+        }
+    }
+}
+
+impl Drop for ConnectionState<'_> {
+    fn drop(&mut self) {
+        self.clear_watches();
+    }
+}
+
 const NOT_INT: &str = "ERR value is not an integer or out of range";
 
 /// Executes one command and appends its reply to `out`.
-pub fn execute(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, tally: &mut Tally) -> Outcome {
+pub fn execute(
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    out: &mut BytesMut,
+    tally: &mut Tally,
+    state: &mut ConnectionState<'_>,
+) -> Outcome {
     tally.commands += 1;
+    if args.is_empty() {
+        tally.errors += 1;
+        resp::error(out, "ERR Protocol error: empty command");
+        return Outcome::Continue;
+    }
     let mut name = [0u8; 16];
     let n = args[0].len().min(name.len());
     name[..n].copy_from_slice(&args[0][..n]);
@@ -48,25 +96,93 @@ pub fn execute(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut, tally: &mut Tal
     } else {
         &b"\0"[..]
     };
-    let r = match name {
-        b"SET" | b"DEL" | b"UNLINK" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" | b"MSET"
-        | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL" | b"FLUSHDB"
-            if cx.repl.is_replica() =>
-        {
-            Err("READONLY You can't write against a read only replica.".into())
+    let r = (|| -> R {
+        match name {
+            b"MULTI" => {
+                if let Some(multi) = state.multi.as_mut() {
+                    multi.dirty = true;
+                    Err("ERR MULTI calls can not be nested".into())
+                } else {
+                    arity(args, args.len() == 1)?;
+                    state.multi = Some(MultiQueue {
+                        commands: Vec::new(),
+                        dirty: false,
+                    });
+                    resp::simple(out, "OK");
+                    Ok(())
+                }
+            }
+            b"WATCH" => {
+                if let Some(multi) = state.multi.as_mut() {
+                    multi.dirty = true;
+                    Err("ERR WATCH inside MULTI is not allowed".into())
+                } else {
+                    arity(args, args.len() >= 2)?;
+                    for key in &args[1..] {
+                        state.watches.push(cx.store.watch(key));
+                    }
+                    resp::simple(out, "OK");
+                    Ok(())
+                }
+            }
+            b"UNWATCH" => {
+                arity(args, args.len() == 1)?;
+                state.clear_watches();
+                resp::simple(out, "OK");
+                Ok(())
+            }
+            b"EXEC" => {
+                arity(args, args.len() == 1)?;
+                exec_transaction(cx, out, tally, state)
+            }
+            b"DISCARD" => {
+                arity(args, args.len() == 1)?;
+                if state.multi.take().is_none() {
+                    state.clear_watches();
+                    Err("ERR DISCARD without MULTI".into())
+                } else {
+                    state.clear_watches();
+                    resp::simple(out, "OK");
+                    Ok(())
+                }
+            }
+            _ if state.multi.is_some() => {
+                let result = validate_queued(name, args, cx);
+                if let Err(error) = result {
+                    state.multi.as_mut().expect("checked").dirty = true;
+                    Err(error)
+                } else {
+                    state
+                        .multi
+                        .as_mut()
+                        .expect("checked")
+                        .commands
+                        .push(args.to_vec());
+                    resp::simple(out, "QUEUED");
+                    Ok(())
+                }
+            }
+            _ => match name {
+                b"SET" | b"DEL" | b"UNLINK" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY"
+                | b"MSET" | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL" | b"FLUSHDB"
+                    if cx.repl.is_replica() =>
+                {
+                    Err("READONLY You can't write against a read only replica.".into())
+                }
+                b"GET" | b"MGET" | b"EXISTS" | b"TTL" | b"PTTL" | b"DBSIZE" | b"DEBUG"
+                    if cx.repl.is_loading() =>
+                {
+                    Err("LOADING kvd is loading the dataset from its leader".into())
+                }
+                _ => dispatch(name, args, cx, out),
+            },
         }
-        b"GET" | b"MGET" | b"EXISTS" | b"TTL" | b"PTTL" | b"DBSIZE" | b"DEBUG"
-            if cx.repl.is_loading() =>
-        {
-            Err("LOADING kvd is loading the dataset from its leader".into())
-        }
-        _ => dispatch(name, args, cx, out),
-    };
+    })();
     if let Err(e) = r {
         tally.errors += 1;
         resp::error(out, &e);
     }
-    if name == b"QUIT" {
+    if name == b"QUIT" && !state.in_multi() {
         Outcome::Close
     } else {
         Outcome::Continue
@@ -111,6 +227,359 @@ fn store_err(e: StoreError) -> String {
     }
 }
 
+fn parse_set_options(a: &[Bytes], now: Instant) -> Result<(SetOpts, bool), String> {
+    arity(a, a.len() >= 3)?;
+    let mut opts = SetOpts::default();
+    let mut get = false;
+    let mut i = 3;
+    let syntax = || "ERR syntax error".to_string();
+    while i < a.len() {
+        let mut option = a[i].to_vec();
+        option.make_ascii_uppercase();
+        match &option[..] {
+            b"NX" if opts.cond == Cond::Always => opts.cond = Cond::Nx,
+            b"XX" if opts.cond == Cond::Always => opts.cond = Cond::Xx,
+            b"GET" => get = true,
+            b"KEEPTTL" if opts.expires_at.is_none() => opts.keep_ttl = true,
+            b"EX" | b"PX" if opts.expires_at.is_none() && !opts.keep_ttl => {
+                let value = a.get(i + 1).ok_or_else(syntax)?;
+                opts.expires_at = Some(deadline(now, int_arg(value)?, option[0] == b'P', "set")?);
+                i += 1;
+            }
+            _ => return Err(syntax()),
+        }
+        i += 1;
+    }
+    Ok((opts, get))
+}
+
+fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
+    if cx.repl.is_replica()
+        && matches!(
+            name,
+            b"SET"
+                | b"DEL"
+                | b"UNLINK"
+                | b"INCR"
+                | b"DECR"
+                | b"INCRBY"
+                | b"DECRBY"
+                | b"MSET"
+                | b"EXPIRE"
+                | b"PEXPIRE"
+                | b"PERSIST"
+                | b"FLUSHALL"
+                | b"FLUSHDB"
+        )
+    {
+        return Err("READONLY You can't write against a read only replica.".into());
+    }
+    if matches!(
+        name,
+        b"SUBSCRIBE"
+            | b"PSUBSCRIBE"
+            | b"UNSUBSCRIBE"
+            | b"PUNSUBSCRIBE"
+            | b"PUBLISH"
+            | b"PUBSUB"
+            | b"SAVE"
+            | b"BGSAVE"
+            | b"BGREWRITEAOF"
+            | b"REPLICAOF"
+            | b"SLAVEOF"
+            | b"PSYNC"
+            | b"WAIT"
+            | b"QUIT"
+            | b"RESET"
+            | b"REPLCONF"
+            | b"CLIENT"
+    ) {
+        return Err(format!(
+            "ERR command '{}' is not allowed in MULTI",
+            String::from_utf8_lossy(name).to_lowercase()
+        ));
+    }
+    match name {
+        b"PING" => arity(a, a.len() <= 2),
+        b"ECHO" => arity(a, a.len() == 2),
+        b"GET" | b"INCR" | b"DECR" | b"TTL" | b"PTTL" | b"PERSIST" => arity(a, a.len() == 2),
+        b"SET" => parse_set_options(a, cx.now).map(|_| ()),
+        b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => arity(a, a.len() >= 2),
+        b"INCRBY" | b"DECRBY" => {
+            arity(a, a.len() == 3)?;
+            let value = int_arg(&a[2])?;
+            if name == b"DECRBY" && value.checked_neg().is_none() {
+                return Err(store_err(StoreError::Overflow));
+            }
+            Ok(())
+        }
+        b"MSET" => arity(a, a.len() >= 3 && a.len() % 2 == 1),
+        b"EXPIRE" | b"PEXPIRE" => {
+            arity(a, a.len() == 3)?;
+            let value = int_arg(&a[2])?;
+            if value > 0 {
+                let ms = name == b"PEXPIRE";
+                let millis = if ms {
+                    value as u64
+                } else {
+                    (value as u64).saturating_mul(1000)
+                };
+                if cx.now.checked_add(Duration::from_millis(millis)).is_none() {
+                    return Err("ERR invalid expire time".into());
+                }
+            }
+            Ok(())
+        }
+        b"DBSIZE" | b"FLUSHALL" | b"FLUSHDB" | b"LASTSAVE" => arity(a, a.len() == 1),
+        b"INFO" => arity(a, a.len() <= 2),
+        b"DEBUG" => {
+            arity(a, a.len() == 2 && a[1].eq_ignore_ascii_case(b"DIGEST"))?;
+            Ok(())
+        }
+        b"SELECT" => {
+            arity(a, a.len() == 2)?;
+            if &a[1][..] != b"0" {
+                return Err("ERR DB index is out of range".into());
+            }
+            Ok(())
+        }
+        b"COMMAND" | b"CONFIG" => Ok(()),
+        _ => Err(format!(
+            "ERR unknown command '{}'",
+            String::from_utf8_lossy(&a[0][..a[0].len().min(64)])
+        )),
+    }
+}
+
+fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
+    match name {
+        b"SET" | b"GET" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"PEXPIRE"
+        | b"PERSIST" | b"TTL" | b"PTTL" => (vec![a[1].clone()], false),
+        b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => (a[1..].to_vec(), false),
+        b"MSET" => (
+            a[1..].chunks(2).map(|pair| pair[0].clone()).collect(),
+            false,
+        ),
+        b"DBSIZE" | b"INFO" | b"DEBUG" | b"FLUSHALL" | b"FLUSHDB" => (Vec::new(), true),
+        _ => (Vec::new(), false),
+    }
+}
+
+fn exec_transaction(
+    cx: &Ctx<'_>,
+    out: &mut BytesMut,
+    tally: &mut Tally,
+    state: &mut ConnectionState<'_>,
+) -> R {
+    let Some(multi) = state.multi.take() else {
+        state.clear_watches();
+        return Err("ERR EXEC without MULTI".into());
+    };
+    if multi.dirty {
+        state.clear_watches();
+        return Err("EXECABORT Transaction discarded because of previous errors.".into());
+    }
+
+    let mut keys: Vec<Bytes> = state
+        .watches
+        .iter()
+        .map(|token| token.key().clone())
+        .collect();
+    let mut global = false;
+    for args in &multi.commands {
+        let name = args[0].to_vec();
+        let name = name.to_ascii_uppercase();
+        let (command_keys, command_global) = command_keys(&name, args);
+        keys.extend(command_keys);
+        global |= command_global;
+    }
+
+    let mut txn = cx.store.txn(&keys, global);
+    if !txn.watches_valid(&state.watches) {
+        txn.unwatch(&state.watches);
+        state.watches.clear();
+        resp::null_array(out);
+        return Ok(());
+    }
+
+    resp::array_len(out, multi.commands.len());
+    for args in &multi.commands {
+        let name = args[0].to_vec().to_ascii_uppercase();
+        let mut reply = BytesMut::new();
+        if let Err(error) = execute_txn_command(&name, args, cx, &mut txn, &mut reply) {
+            tally.errors += 1;
+            resp::error(&mut reply, &error);
+        }
+        out.extend_from_slice(&reply);
+    }
+    txn.unwatch(&state.watches);
+    state.watches.clear();
+    drop(txn);
+    Ok(())
+}
+
+fn execute_txn_command(
+    name: &[u8],
+    a: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut BytesMut,
+) -> R {
+    let st = cx.store;
+    let now = cx.now;
+    if cx.repl.is_loading()
+        && matches!(
+            name,
+            b"GET" | b"MGET" | b"EXISTS" | b"TTL" | b"PTTL" | b"DBSIZE" | b"DEBUG"
+        )
+    {
+        return Err("LOADING kvd is loading the dataset from its leader".into());
+    }
+    match name {
+        b"PING" => {
+            arity(a, a.len() <= 2)?;
+            match a.get(1) {
+                Some(message) => resp::bulk(out, message),
+                None => resp::simple(out, "PONG"),
+            }
+        }
+        b"ECHO" => {
+            arity(a, a.len() == 2)?;
+            resp::bulk(out, &a[1]);
+        }
+        b"GET" => match txn.get(&a[1], now) {
+            Some(value) => resp::bulk(out, &value),
+            None => resp::null(out),
+        },
+        b"SET" => {
+            let (opts, get) = parse_set_options(a, now)?;
+            let (ok, old) = txn
+                .set(a[1].clone(), a[2].clone(), opts, now)
+                .map_err(store_err)?;
+            match (get, ok, old) {
+                (true, _, Some(value)) => resp::bulk(out, &value),
+                (true, _, None) | (false, false, _) => resp::null(out),
+                (false, true, _) => resp::simple(out, "OK"),
+            }
+        }
+        b"DEL" | b"UNLINK" => resp::int(out, txn.del(&a[1..], now)),
+        b"EXISTS" => resp::int(out, txn.exists(&a[1..], now)),
+        b"INCR" | b"DECR" => {
+            let delta = if name == b"INCR" { 1 } else { -1 };
+            resp::int(out, txn.incr_by(&a[1], delta, now).map_err(store_err)?);
+        }
+        b"INCRBY" | b"DECRBY" => {
+            let mut delta = int_arg(&a[2])?;
+            if name == b"DECRBY" {
+                delta = delta
+                    .checked_neg()
+                    .ok_or_else(|| store_err(StoreError::Overflow))?;
+            }
+            resp::int(out, txn.incr_by(&a[1], delta, now).map_err(store_err)?);
+        }
+        b"MGET" => {
+            let values = txn.mget(&a[1..], now);
+            resp::array_len(out, values.len());
+            for value in values {
+                match value {
+                    Some(value) => resp::bulk(out, &value),
+                    None => resp::null(out),
+                }
+            }
+        }
+        b"MSET" => {
+            txn.mset(
+                a[1..]
+                    .chunks(2)
+                    .map(|pair| (pair[0].clone(), pair[1].clone()))
+                    .collect(),
+                now,
+            )
+            .map_err(store_err)?;
+            resp::simple(out, "OK");
+        }
+        b"EXPIRE" | b"PEXPIRE" => {
+            let amount = int_arg(&a[2])?;
+            let millis = name == b"PEXPIRE";
+            let duration = Duration::from_millis(if millis {
+                amount.max(0) as u64
+            } else {
+                (amount.max(0) as u64).saturating_mul(1000)
+            });
+            let at = if amount <= 0 {
+                now
+            } else {
+                now.checked_add(duration).ok_or("ERR invalid expire time")?
+            };
+            resp::int(out, txn.expire_at(&a[1], at, now) as i64);
+        }
+        b"TTL" | b"PTTL" => resp::int(
+            out,
+            match txn.ttl(&a[1], now) {
+                Ttl::Missing => -2,
+                Ttl::Persistent => -1,
+                Ttl::Expires(duration) if name == b"PTTL" => duration.as_millis() as i64,
+                Ttl::Expires(duration) => (duration.as_millis() as i64 + 500) / 1000,
+            },
+        ),
+        b"PERSIST" => resp::int(out, txn.persist(&a[1], now) as i64),
+        b"DBSIZE" => resp::int(out, txn.len() as i64),
+        b"FLUSHALL" | b"FLUSHDB" => {
+            txn.flush();
+            resp::simple(out, "OK");
+        }
+        b"SELECT" => resp::simple(out, "OK"),
+        b"INFO" => {
+            let mut info = format!(
+                "# Server\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                env!("CARGO_PKG_VERSION"),
+                st.shard_count(),
+                txn.used_memory(),
+                st.maxmemory(),
+                st.eviction_policy(),
+                st.evicted_total(),
+                txn.len(),
+                st.expired_total()
+            );
+            if let Some(persist) = cx.persist {
+                let config = persist.config();
+                info.push_str(&format!(
+                    "# Persistence\r\naof_enabled:{}\r\nappendfsync:{}\r\ndir:{}\r\n",
+                    u8::from(config.appendonly),
+                    config.fsync.as_str(),
+                    config.dir.display()
+                ));
+            }
+            info.push_str(&cx.repl.info(cx.journal.offset()));
+            info.push_str("# Metrics\r\n");
+            for line in cx
+                .metrics
+                .render_with_keyspace(st, txn.len(), txn.used_memory())
+                .lines()
+                .filter(|line| !line.starts_with('#'))
+            {
+                info.push_str(&line.replacen(' ', ":", 1));
+                info.push_str("\r\n");
+            }
+            resp::bulk(out, info.as_bytes());
+        }
+        b"DEBUG" => {
+            let (keys, digest) = txn.digest();
+            resp::simple(out, &format!("{keys}:{digest:016x}"));
+        }
+        b"LASTSAVE" => resp::int(
+            out,
+            cx.metrics
+                .persist
+                .last_save_unix
+                .load(std::sync::atomic::Ordering::Relaxed) as i64,
+        ),
+        b"COMMAND" | b"CONFIG" => resp::array_len(out, 0),
+        _ => return Err("ERR command is not supported in MULTI".into()),
+    }
+    Ok(())
+}
+
 fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
     let st = cx.store;
     let now = cx.now;
@@ -134,28 +603,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
             }
         }
         b"SET" => {
-            arity(a, a.len() >= 3)?;
-            let mut opts = SetOpts::default();
-            let mut get = false;
-            let mut i = 3;
-            let syntax = || "ERR syntax error".to_string();
-            while i < a.len() {
-                let mut o = a[i].to_vec();
-                o.make_ascii_uppercase();
-                match &o[..] {
-                    b"NX" if opts.cond == Cond::Always => opts.cond = Cond::Nx,
-                    b"XX" if opts.cond == Cond::Always => opts.cond = Cond::Xx,
-                    b"GET" => get = true,
-                    b"KEEPTTL" if opts.expires_at.is_none() => opts.keep_ttl = true,
-                    b"EX" | b"PX" if opts.expires_at.is_none() && !opts.keep_ttl => {
-                        let v = a.get(i + 1).ok_or_else(syntax)?;
-                        opts.expires_at = Some(deadline(now, int_arg(v)?, o[0] == b'P', "set")?);
-                        i += 1;
-                    }
-                    _ => return Err(syntax()),
-                }
-                i += 1;
-            }
+            let (opts, get) = parse_set_options(a, now)?;
             let (ok, old) = st
                 .set(a[1].clone(), a[2].clone(), opts, now)
                 .map_err(store_err)?;
@@ -356,12 +804,13 @@ mod tests {
         };
         let mut out = BytesMut::new();
         let mut t = Tally::default();
+        let mut state = ConnectionState::new(st);
         for c in cmds {
             let args: Vec<Bytes> = c
                 .iter()
                 .map(|s| Bytes::copy_from_slice(s.as_bytes()))
                 .collect();
-            execute(&args, &cx, &mut out, &mut t);
+            execute(&args, &cx, &mut out, &mut t, &mut state);
         }
         let mut v = Vec::new();
         while let Some(r) = parse_reply(&mut out).unwrap() {
@@ -448,5 +897,157 @@ mod tests {
         for (i, (g, w)) in got.iter().zip(&want).enumerate() {
             assert_eq!(g, w, "reply #{i}");
         }
+    }
+
+    #[test]
+    fn multi_queues_executes_and_aborts_on_queue_errors() {
+        let st = Store::new(4);
+        let got = run(
+            &st,
+            &[
+                &["MULTI"],
+                &["SET", "k", "v"],
+                &["GET", "k"],
+                &["EXEC"],
+                &["MULTI"],
+                &["SET", "x", "1"],
+                &["NOPE"],
+                &["EXEC"],
+                &["GET", "k"],
+            ],
+        );
+        assert_eq!(
+            got,
+            vec![
+                Reply::ok(),
+                Reply::Simple("QUEUED".into()),
+                Reply::Simple("QUEUED".into()),
+                Reply::Array(Some(vec![Reply::ok(), Reply::bulk("v")])),
+                Reply::ok(),
+                Reply::Simple("QUEUED".into()),
+                err("ERR unknown command 'NOPE'"),
+                err("EXECABORT Transaction discarded because of previous errors."),
+                Reply::bulk("v"),
+            ]
+        );
+        assert_eq!(st.get(b"x", Instant::now()), None);
+    }
+
+    #[test]
+    fn exec_runtime_errors_do_not_rollback_other_commands() {
+        let st = Store::new(4);
+        let got = run(
+            &st,
+            &[
+                &["SET", "n", "not-an-integer"],
+                &["MULTI"],
+                &["INCR", "n"],
+                &["SET", "ok", "yes"],
+                &["EXEC"],
+            ],
+        );
+        assert_eq!(got[1], Reply::ok());
+        assert_eq!(got[2], Reply::Simple("QUEUED".into()));
+        assert_eq!(got[3], Reply::Simple("QUEUED".into()));
+        assert_eq!(got[4], Reply::Array(Some(vec![err(NOT_INT), Reply::ok(),])));
+        assert_eq!(
+            st.get(b"ok", Instant::now()),
+            Some(Bytes::from_static(b"yes"))
+        );
+    }
+
+    #[test]
+    fn watched_key_aborts_but_same_shard_unrelated_write_does_not() {
+        let st = Store::new(8);
+        let watched = Bytes::from_static(b"watched");
+        st.set(
+            watched.clone(),
+            Bytes::from_static(b"old"),
+            SetOpts::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        let unrelated = (0..1000)
+            .map(|i| Bytes::from(format!("other-{i}")))
+            .find(|key| st.shard_of(key) == st.shard_of(&watched))
+            .unwrap();
+        let metrics = Metrics::default();
+        let repl = Replication::new(Default::default(), &st, metrics.repl.clone());
+        let cx = Ctx {
+            store: &st,
+            metrics: &metrics,
+            now: Instant::now(),
+            persist: None,
+            repl: &repl,
+            journal: &Journal::new(),
+        };
+        let mut state = ConnectionState::new(&st);
+        let mut out = BytesMut::new();
+        let mut tally = Tally::default();
+        for command in [["WATCH", "watched"], ["MULTI", ""], ["GET", "watched"]] {
+            let args: Vec<_> = command
+                .iter()
+                .take_while(|part| !part.is_empty())
+                .map(|part| Bytes::from((*part).to_string()))
+                .collect();
+            execute(&args, &cx, &mut out, &mut tally, &mut state);
+        }
+        st.set(
+            unrelated,
+            Bytes::from_static(b"x"),
+            SetOpts::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        execute(
+            &[Bytes::from_static(b"EXEC")],
+            &cx,
+            &mut out,
+            &mut tally,
+            &mut state,
+        );
+        let mut replies = Vec::new();
+        while let Some(reply) = parse_reply(&mut out).unwrap() {
+            replies.push(reply);
+        }
+        assert_eq!(
+            replies,
+            vec![
+                Reply::ok(),
+                Reply::ok(),
+                Reply::Simple("QUEUED".into()),
+                Reply::Array(Some(vec![Reply::bulk("old")]))
+            ]
+        );
+
+        let mut state = ConnectionState::new(&st);
+        let mut out = BytesMut::new();
+        for command in [["WATCH", "watched"], ["MULTI", ""], ["GET", "watched"]] {
+            let args: Vec<_> = command
+                .iter()
+                .take_while(|part| !part.is_empty())
+                .map(|part| Bytes::from((*part).to_string()))
+                .collect();
+            execute(&args, &cx, &mut out, &mut tally, &mut state);
+        }
+        st.set(
+            watched,
+            Bytes::from_static(b"new"),
+            SetOpts::default(),
+            Instant::now(),
+        )
+        .unwrap();
+        execute(
+            &[Bytes::from_static(b"EXEC")],
+            &cx,
+            &mut out,
+            &mut tally,
+            &mut state,
+        );
+        let mut replies = Vec::new();
+        while let Some(reply) = parse_reply(&mut out).unwrap() {
+            replies.push(reply);
+        }
+        assert_eq!(replies.last(), Some(&Reply::Array(None)));
     }
 }
