@@ -146,7 +146,7 @@ impl Server {
                 warn!(
                     used_memory = used,
                     maxmemory = cfg.maxmemory,
-                    "recovered keyspace exceeds maxmemory; eviction will run on the next write"
+                    "recovered keyspace exceeds maxmemory; the configured policy will apply on the next write"
                 );
             }
         }

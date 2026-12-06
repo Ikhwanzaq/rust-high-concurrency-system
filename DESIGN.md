@@ -85,6 +85,15 @@ MSET locks every involved shard in ascending order, plans each shard's capacity 
 applies the whole batch only if every shard can fit. This preserves atomic visibility and avoids
 partially applying a batch after an OOM.
 
+Eviction is part of the effect journal: under the affected shard lock, SET and INCRBY append one
+`DEL` for their eviction batch before the write effect; MSET appends one `DEL` containing every
+victim before its MSET effect. A failed write records neither eviction nor write effects. AOF and
+replication replay and snapshot loading update the exact memory/index accounting but never enforce
+maxmemory. Replicas therefore do not evict locally and may exceed a configured limit, matching
+Redis `replica-ignore-maxmemory yes`; the leader's DEL effects keep them converged. Recovery warns
+when loaded memory is above maxmemory, and the next memory-requiring write applies the configured
+policy (eviction or OOM under `noeviction`).
+
 The per-shard budget avoids a contended global counter or lock on the write path, but it can leave
 memory unused when hashes are imbalanced: a full shard may evict while another shard has spare
 capacity. SipHash distribution makes that trade-off acceptable for the expected keyspace.

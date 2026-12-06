@@ -33,7 +33,7 @@ Logging: `RUST_LOG=debug` (default `info`).
 | `kv_connections_active` | near max-clients | Same, earlier warning |
 | `kv_protocol_errors_total` | rate spike | Non-RESP traffic or oversized frames; check client versions |
 | `kv_command_errors_total` / `kv_commands_total` | ratio > 1% | Clients sending wrong types/arity |
-| `(kv_maxmemory_bytes > 0) and (kv_used_memory_bytes / kv_maxmemory_bytes > 0.9)` | sustained > 5 min | Near the configured per-shard memory limits; increase memory or reduce key/value sizes |
+| `(kv_maxmemory_bytes > 0) and (kv_used_memory_bytes / kv_maxmemory_bytes > 0.9)` | sustained > 5 min | A leader is near its per-shard limits; increase memory or reduce key/value sizes. Replicas intentionally ignore local maxmemory and may exceed it. |
 | `rate(kv_evicted_keys_total[5m])` | sustained rate > 0 | Eviction is active; investigate write volume, policy, and whether the configured budget is undersized |
 | `kv_keys` | growth without bound | Check for keys without TTLs and review the configured memory policy |
 | `kv_commands_total / kv_batches_total` | — | Average pipeline depth; ~1 means clients do not pipeline |
@@ -58,6 +58,11 @@ Logging: `RUST_LOG=debug` (default `info`).
   `docker run -v kvd-data:/data kvd --dir /data`. The image runs as uid 65532 and ships an empty
   `/data` owned by it, so a named volume works as is; a bind-mounted host directory must be
   writable by that uid.
+- **Memory limit and replicas**: set `--maxmemory` and `--maxmemory-policy` on the leader. Evictions
+  are journaled as `DEL` before their triggering write, so AOF recovery and replicas reproduce
+  them. Replay and snapshots do not evict; after recovery an over-budget warning means the next
+  memory-requiring write applies the configured policy. Replicas do not evict locally, matching Redis
+  `replica-ignore-maxmemory yes`, and can use more memory than their local setting.
 - **Backup**: `redis-cli BGSAVE`, wait for `LASTSAVE` to change, copy `snapshot.*.kvs` and
   `appendonly.*.aof` together. One instance per directory; nothing locks it.
 - **Start refused with "checksum mismatch" / "not a journal record" / "at byte N"**: the files are

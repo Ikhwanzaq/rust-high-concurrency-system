@@ -113,6 +113,12 @@ Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
 
 With `noeviction`, memory-requiring writes that exceed the per-shard budget return an OOM error.
 LRU and random policies evict keys when needed; `volatile-lru` only selects keys with a TTL.
+Evicted keys are journaled as `DEL` effects before the write that triggered them, so AOF recovery
+and replication reproduce the leader's keyspace. Replay and snapshot loading never evict. Replicas
+also do not enforce their local maxmemory setting (like Redis `replica-ignore-maxmemory yes`), so
+their usage can exceed that setting while they follow a leader; the leader's eviction `DEL`s keep
+the keyspaces converged. Recovery warns if loaded usage is over maxmemory, and the next write
+applies the configured policy (eviction, or OOM under `noeviction`).
 
 ## Commands
 

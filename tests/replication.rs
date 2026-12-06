@@ -212,6 +212,33 @@ fn followers_converge_under_load_with_a_late_joiner_and_a_cut_link() {
 }
 
 #[test]
+fn leader_evictions_replicate_without_follower_eviction() {
+    let leader = node(&["--maxmemory", "64kb", "--maxmemory-policy", "allkeys-lru"]);
+    let replicaof = format!("127.0.0.1:{}", leader.port);
+    let follower = node(&["--replicaof", &replicaof]);
+    let (mut lc, mut fc) = (leader.client(), follower.client());
+    until("follower link", || link_up(&mut fc));
+
+    let value = "v".repeat(1024);
+    let commands: Vec<_> = (0..1024)
+        .map(|i| vec!["SET".to_string(), format!("k{i}"), value.clone()])
+        .collect();
+    let refs: Vec<Vec<&str>> = commands
+        .iter()
+        .map(|command| command.iter().map(String::as_str).collect())
+        .collect();
+    let refs: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+    lc.send(&refs).unwrap();
+    for _ in 0..commands.len() {
+        assert_eq!(lc.read(), Some(Reply::ok()));
+    }
+    assert!(lc.info("evicted_keys").parse::<u64>().unwrap() > 0);
+    let converged = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(digest(&mut fc), converged);
+    assert_eq!(fc.info("evicted_keys"), "0");
+}
+
+#[test]
 fn falling_out_of_the_backlog_forces_a_full_resync() {
     let leader = node(&["--repl-backlog-size", "4096"]);
     let proxy = Proxy::to(leader.port);

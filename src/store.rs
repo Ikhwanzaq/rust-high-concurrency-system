@@ -623,12 +623,10 @@ impl Store {
         let mut m = self.lock_many(keys);
         (0..keys.len())
             .map(|i| {
-                m.shard(i)
-                    .live(keys[i].as_ref(), now, self)
-                    .map(|e| {
-                        e.last_access = now;
-                        e.val.clone()
-                    })
+                m.shard(i).live(keys[i].as_ref(), now, self).map(|e| {
+                    e.last_access = now;
+                    e.val.clone()
+                })
             })
             .collect()
     }
@@ -640,6 +638,7 @@ impl Store {
         }
         let keys: Vec<&[u8]> = pairs.iter().map(|(k, _)| &k[..]).collect();
         let mut m = self.lock_many(&keys);
+        drop(keys);
 
         let Some(budget) = self.budget else {
             for (i, (key, _)) in pairs.iter().enumerate() {
@@ -795,10 +794,8 @@ impl Store {
         removed
     }
 
-    /// Applies a journal record (AOF replay, replication). Unlike the command
-    /// methods this never consults the clock: a key whose deadline has passed
-    /// is still a key until a `DEL` record or local expiry removes it, so a
-    /// replay reaches the same state whenever it runs.
+    /// Applies a journal record (AOF replay, replication) without consulting
+    /// expiry time or enforcing the local memory limit.
     pub fn apply(&self, e: Effect) {
         match e {
             Effect::Set { key, val, exp } => {
@@ -839,6 +836,7 @@ impl Store {
         let now = Instant::now();
         let keys: Vec<&[u8]> = pairs.iter().map(|(key, _)| &key[..]).collect();
         let mut m = self.lock_many(&keys);
+        drop(keys);
         self.log(|j| j.mset(&pairs));
         for (i, (key, val)) in pairs.into_iter().enumerate() {
             m.shard(i).insert(key, val, None, now);
@@ -964,6 +962,7 @@ pub fn parse_i64(b: &[u8]) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resp::{parse_command, Limits};
     use proptest::prelude::*;
     use std::sync::Arc;
 
@@ -1002,7 +1001,7 @@ mod tests {
             expires_at: Some(t + S),
             ..Default::default()
         };
-        st.set(b("k"), b("v"), ttl, t);
+        st.set(b("k"), b("v"), ttl, t).unwrap();
         st.set_replica(true);
         let late = t + 2 * S;
         assert_eq!(st.get(b"k", late), None);
@@ -1012,7 +1011,7 @@ mod tests {
         st.apply(Effect::Persist(b("k")));
         assert_eq!(st.get(b"k", late), Some(b("v")));
 
-        st.set(b("k"), b("v"), ttl, t);
+        st.set(b("k"), b("v"), ttl, t).unwrap();
         let before = st.digest();
         assert_eq!(st.get(b"k", late), None);
         assert_eq!(st.digest(), before);
@@ -1020,7 +1019,7 @@ mod tests {
         assert_eq!(st.digest(), (0, 0));
 
         // A leader again: expiry is local.
-        st.set(b("k"), b("v"), ttl, t);
+        st.set(b("k"), b("v"), ttl, t).unwrap();
         st.set_replica(false);
         assert_eq!(st.get(b"k", late), None);
         assert_eq!(st.digest(), (0, 0));
@@ -1229,7 +1228,7 @@ mod tests {
     proptest! {
         #[test]
         fn accounting_invariants_hold_after_random_operations(
-            ops in prop::collection::vec((0u8..9, 0u8..8, 0u8..32), 0..250)
+            ops in prop::collection::vec((0u8..11, 0u8..8, 0u8..32), 0..250)
         ) {
             let st = Store::new(4);
             let base = Instant::now();
@@ -1273,12 +1272,63 @@ mod tests {
                     7 => {
                         st.flush();
                     }
-                    _ => {
+                    8 => {
                         st.persist(&key, now);
                     }
+                    9 => {
+                        let other = b(&format!("k{}", (key_id + 1) % 8));
+                        match value_id % 6 {
+                            0 => st.apply(Effect::Set {
+                                key,
+                                val: value,
+                                exp: None,
+                            }),
+                            1 => st.apply(Effect::MSet(vec![
+                                (key, value),
+                                (other, b("applied")),
+                            ])),
+                            2 => st.apply(Effect::Del(vec![key, other])),
+                            3 => st.apply(Effect::ExpireAt(
+                                key,
+                                clock().unix_ms(now + Duration::from_millis(10)),
+                            )),
+                            4 => st.apply(Effect::Persist(key)),
+                            _ => st.apply(Effect::Flush),
+                        }
+                    }
+                    _ => st.load(key, value, None),
                 }
                 st.check_invariants();
             }
+        }
+
+        #[test]
+        fn replay_and_snapshot_load_ignore_the_memory_limit(
+            ops in prop::collection::vec((0u8..4, 0u8..16, 0u8..64), 1..100)
+        ) {
+            let st = Store::with_limits(1, 1, Eviction::NoEviction);
+            st.apply(Effect::Set {
+                key: b("initial"),
+                val: b("over-budget"),
+                exp: None,
+            });
+            for (op, key_id, value_id) in ops {
+                let key = b(&format!("recovered-{key_id}"));
+                let value = b(&"v".repeat(value_id as usize + 1));
+                match op {
+                    0 => st.apply(Effect::Set {
+                        key,
+                        val: value,
+                        exp: None,
+                    }),
+                    1 => st.apply(Effect::MSet(vec![(key, value)])),
+                    2 => st.load(key, value, None),
+                    _ => st.apply(Effect::Del(vec![key])),
+                }
+                st.check_invariants();
+            }
+            prop_assert_eq!(st.evicted_total(), 0);
+            prop_assert!(st.used_memory() > st.maxmemory());
         }
     }
 
@@ -1341,6 +1391,7 @@ mod tests {
             cold_survivors as f64 / 5.0
         );
         st.check_invariants();
+        st.check_budget();
     }
 
     #[test]
@@ -1379,6 +1430,7 @@ mod tests {
         assert_eq!(st.len(), 2);
         assert_eq!(st.evicted_total(), 9);
         st.check_invariants();
+        st.check_budget();
     }
 
     #[test]
@@ -1398,6 +1450,7 @@ mod tests {
             Ok((true, None))
         );
         st.check_invariants();
+        st.check_budget();
     }
 
     #[test]
@@ -1432,6 +1485,7 @@ mod tests {
         assert_eq!(with_volatile.get(b"k", now), None);
         assert_eq!(with_volatile.evicted_total(), 1);
         with_volatile.check_invariants();
+        with_volatile.check_budget();
     }
 
     #[test]
@@ -1482,7 +1536,56 @@ mod tests {
             if i % 10 == 0 {
                 let _ = st.incr_by(&key, 1, now);
                 st.check_invariants();
+                st.check_budget();
             }
         }
+    }
+
+    #[test]
+    fn eviction_del_precedes_write_and_oom_appends_nothing() {
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let budget = Shard::entry_size(b"k1", b"v");
+        let st = Store::with_journal_and_limits(1, journal.clone(), budget, Eviction::AllKeysLru);
+        let now = Instant::now();
+        st.set(b("k1"), b("v"), SetOpts::default(), now).unwrap();
+        st.set(b("k2"), b("v"), SetOpts::default(), now).unwrap();
+
+        let (mut encoded, _) = journal.take_aof(Duration::ZERO);
+        let mut effects = Vec::new();
+        while !encoded.is_empty() {
+            let command = parse_command(&mut encoded, &Limits::default())
+                .unwrap()
+                .unwrap();
+            effects.push(Effect::parse(&command).unwrap());
+        }
+        assert_eq!(
+            effects,
+            vec![
+                Effect::Set {
+                    key: b("k1"),
+                    val: b("v"),
+                    exp: None,
+                },
+                Effect::Del(vec![b("k1")]),
+                Effect::Set {
+                    key: b("k2"),
+                    val: b("v"),
+                    exp: None,
+                },
+            ]
+        );
+
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let st = Store::with_journal_and_limits(1, journal.clone(), budget, Eviction::NoEviction);
+        st.set(b("k1"), b("v"), SetOpts::default(), now).unwrap();
+        let offset = journal.offset();
+        assert_eq!(
+            st.set(b("k2"), b("v"), SetOpts::default(), now),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(journal.offset(), offset);
+        st.check_invariants();
     }
 }

@@ -333,3 +333,55 @@ fn memory_only_server_rejects_bgsave() {
     assert_eq!(srv.client().cmd(&["LASTSAVE"]), Reply::Int(0));
     srv.stop();
 }
+
+#[test]
+fn eviction_effects_survive_aof_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = [
+        "--maxmemory",
+        "64kb",
+        "--maxmemory-policy",
+        "allkeys-lru",
+        "--appendonly",
+        "yes",
+        "--appendfsync",
+        "always",
+    ];
+    let srv = Kvd::start(dir.path(), &flags);
+    let mut c = srv.client();
+    let value = "v".repeat(1024);
+    let commands: Vec<_> = (0..1024)
+        .map(|i| vec!["SET".to_string(), format!("k{i}"), value.clone()])
+        .collect();
+    let refs: Vec<Vec<&str>> = commands
+        .iter()
+        .map(|command| command.iter().map(String::as_str).collect())
+        .collect();
+    let refs: Vec<&[&str]> = refs.iter().map(Vec::as_slice).collect();
+    c.send(&refs).unwrap();
+    for _ in 0..commands.len() {
+        assert_eq!(c.read(), Some(Reply::ok()));
+    }
+    let digest = match c.cmd(&["DEBUG", "DIGEST"]) {
+        Reply::Simple(digest) => digest,
+        reply => panic!("DEBUG DIGEST: {reply:?}"),
+    };
+    assert!(c.info("evicted_keys").parse::<u64>().unwrap() > 0);
+    let used_before = c.info("used_memory").parse::<usize>().unwrap();
+    let maxmemory = c.info("maxmemory").parse::<usize>().unwrap();
+    assert!(used_before <= maxmemory + 1024 + 64);
+    drop(c);
+    srv.kill9();
+
+    let srv = Kvd::start(dir.path(), &flags);
+    let mut c = srv.client();
+    assert_eq!(
+        c.cmd(&["DEBUG", "DIGEST"]),
+        Reply::Simple(digest),
+        "recovered keyspace differs after eviction DEL replay"
+    );
+    let used_after = c.info("used_memory").parse::<usize>().unwrap();
+    assert_eq!(used_after, used_before);
+    assert!(used_after <= maxmemory + 1024 + 64);
+    srv.stop();
+}

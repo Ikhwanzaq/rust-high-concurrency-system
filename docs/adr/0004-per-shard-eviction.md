@@ -20,6 +20,11 @@ If sampling finds no candidate while eligible keys remain, scan the shard to avo
 OOM. `noeviction` is the default. Multi-shard MSET holds all involved locks, preflights capacity
 and victims, then applies only if all shards can fit.
 
+Eviction removals are journal effects: while holding the affected shard lock(s), write a `DEL`
+for all victims before the triggering SET, INCRBY, or MSET effect. OOM emits no eviction or write
+effect. AOF/replication apply and snapshot load update accounting and the key index but bypass
+eviction; followers ignore local maxmemory and rely on the leader's DEL effects.
+
 ## Consequences
 
 - Writes do not contend on global memory accounting, and key sampling is O(1).
@@ -30,3 +35,5 @@ and victims, then applies only if all shards can fit.
 - The small sampled LRU pool improves candidate quality without maintaining a read-updated global
   order; it remains an approximation of global LRU.
 - MSET remains atomic and can return OOM without applying any key from the batch.
+- Recovery may load more than the configured maxmemory and warns; the next write evicts. Followers
+  may exceed their local setting, matching Redis `replica-ignore-maxmemory yes`.
