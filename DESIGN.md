@@ -37,8 +37,9 @@ lingering_close()                            // FIN, then drain input, bounded t
 ## Store ([store.rs](src/store.rs))
 
 `2^k` shards (default 16 × cores), each `#[repr(align(128))]` around a
-`parking_lot::Mutex<{ HashMap<Bytes, Entry>, BinaryHeap<(deadline, key)> }>`. The shard index
-comes from the high bits of a SipHash (`RandomState`, so keys cannot be crafted to collide).
+`parking_lot::Mutex<{ HashMap<Bytes, Entry>, Vec<Bytes>, BinaryHeap<(deadline, key)> }>`. The
+shard index comes from the high bits of a SipHash (`RandomState`, so keys cannot be crafted to
+collide).
 
 - Single-key commands lock one shard for a few hundred ns. With 128 shards on 8 cores the chance
   that two random keys contend is under 1%.
@@ -55,6 +56,28 @@ comes from the high bits of a SipHash (`RandomState`, so keys cannot be crafted 
   still matches the entry's deadline. When stale entries exceed `2 × keys + 1024`, the heap is
   rebuilt from the map, so it cannot grow without bound (tested with 100k overwrites).
 - `now` is a parameter of every store method, so TTL semantics are unit-tested without sleeping.
+
+## Memory limit and eviction
+
+`--maxmemory` is split evenly across shards: each shard enforces
+`maxmemory / shard_count` while holding only its own lock. Zero maxmemory disables the limit.
+Accounting sums key bytes, value bytes and a fixed 64-byte entry allowance; this is a stable
+logical budget, not a measure of allocator-resident memory. Each shard maintains an O(1) random
+key index, exact accounting, and its own sampled RNG state.
+
+When a write exceeds its shard budget, `allkeys-lru` samples five entries and evicts the least
+recently accessed sample; `volatile-lru` samples only entries with an expiry, and
+`allkeys-random` evicts the first sample. GET, MGET, INCR and SET update recency. With
+`noeviction`, or when a policy cannot find enough eligible victims, a memory-requiring write
+returns OOM. Reads, deletion, expiry operations and FLUSHALL remain available.
+
+MSET locks every involved shard in ascending order, plans each shard's capacity and victims, then
+applies the whole batch only if every shard can fit. This preserves atomic visibility and avoids
+partially applying a batch after an OOM.
+
+The per-shard budget avoids a contended global counter or lock on the write path, but it can leave
+memory unused when hashes are imbalanced: a full shard may evict while another shard has spare
+capacity. SipHash distribution makes that trade-off acceptable for the expected keyspace.
 
 ## Limits
 
@@ -80,5 +103,4 @@ connection; this is asserted while a client is mid-way through a 200k-command pi
 ## Next steps
 
 - Shard-per-core with message passing for `MSET` across cores (see [ADR-0001](docs/adr/0001-lock-striping.md)).
-- Memory limit + eviction (`maxmemory` / sampled LRU).
 - Snapshot persistence.

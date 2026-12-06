@@ -31,13 +31,15 @@ use tracing::{debug, info, warn};
 use crate::cmd::{execute, Ctx, Outcome, Tally};
 use crate::metrics::Metrics;
 use crate::resp::{self, Limits};
-use crate::store::Store;
+use crate::store::{Eviction, Store};
 
 #[derive(Debug, Clone)]
 pub struct Config {
     pub addr: SocketAddr,
     pub metrics_addr: Option<SocketAddr>,
     pub shards: usize,
+    pub maxmemory: usize,
+    pub eviction: Eviction,
     pub max_clients: usize,
     pub limits: Limits,
     /// Unparsed input allowed per connection before it is closed.
@@ -60,6 +62,8 @@ impl Default for Config {
             addr: ([127, 0, 0, 1], 6379).into(),
             metrics_addr: None,
             shards: (cores * 16).next_power_of_two(),
+            maxmemory: 0,
+            eviction: Eviction::NoEviction,
             max_clients: 10_000,
             limits: Limits::default(),
             max_query_buffer: 64 << 20,
@@ -93,7 +97,7 @@ impl Server {
             None => None,
         };
         let shared = Arc::new(Shared {
-            store: Store::new(cfg.shards),
+            store: Store::with_limits(cfg.shards, cfg.maxmemory, cfg.eviction),
             metrics: Metrics::default(),
         });
         Ok(Server {

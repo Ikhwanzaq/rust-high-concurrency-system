@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::BytesMut;
 use rhcs::resp::{encode_command, parse_reply, Limits, Reply};
 use rhcs::server::{Config, Server, Shared};
+use rhcs::store::Eviction;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -432,8 +433,60 @@ async fn metrics_endpoint() {
         "kv_commands_total 1",
         "kv_keys 1",
         "kv_connections_active 1",
+        "kv_used_memory_bytes ",
+        "kv_maxmemory_bytes 0",
+        "kv_evicted_keys_total 0",
     ] {
         assert!(body.contains(m), "missing {m} in\n{body}");
     }
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn maxmemory_allkeys_lru_evicts_during_pipelined_sets() {
+    let srv = start(Config {
+        shards: 1,
+        maxmemory: 1 << 20,
+        eviction: Eviction::AllKeysLru,
+        ..cfg()
+    })
+    .await;
+    let mut cl = Client::connect(srv.addr).await;
+    let value = "x".repeat(1024);
+    let cmds: Vec<_> = (0..10_000)
+        .map(|i| c(&["SET", &format!("key{i}"), &value]))
+        .collect();
+    cl.send(&cmds).await;
+    for _ in 0..cmds.len() {
+        assert_eq!(cl.read().await, Some(Reply::ok()));
+    }
+    assert!(srv.shared.store.used_memory() <= 1 << 20);
+    assert!(srv.shared.store.evicted_total() > 0);
+    let Reply::Bulk(Some(info)) = cl.cmd(&["INFO"]).await else {
+        panic!("INFO did not return a bulk reply");
+    };
+    assert!(
+        String::from_utf8_lossy(&info).contains("evicted_keys:"),
+        "INFO omitted evicted_keys"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn noeviction_oom_keeps_tcp_connection_open() {
+    let srv = start(Config {
+        shards: 1,
+        maxmemory: 66,
+        eviction: Eviction::NoEviction,
+        ..cfg()
+    })
+    .await;
+    let mut cl = Client::connect(srv.addr).await;
+    assert_eq!(cl.cmd(&["SET", "k", "v"]).await, Reply::ok());
+    assert_eq!(
+        cl.cmd(&["SET", "x", "v"]).await,
+        Reply::Error("OOM command not allowed when used memory > 'maxmemory'.".into())
+    );
+    assert_eq!(cl.cmd(&["PING"]).await, Reply::Simple("PONG".into()));
     srv.stop().await;
 }

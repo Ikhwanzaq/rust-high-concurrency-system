@@ -4,6 +4,7 @@ use std::time::Duration;
 use clap::Parser;
 use rhcs::resp::Limits;
 use rhcs::server::{Config, Server};
+use rhcs::store::Eviction;
 use tracing_subscriber::EnvFilter;
 
 /// Sharded, Redis-compatible in-memory KV server.
@@ -18,6 +19,12 @@ struct Args {
     /// Keyspace shards (rounded up to a power of two); default 16 x cores.
     #[arg(long)]
     shards: Option<usize>,
+    /// Maximum keyspace memory: bytes or a kb/mb/gb suffix (0 = unlimited).
+    #[arg(long, default_value = "0", value_parser = parse_maxmemory)]
+    maxmemory: usize,
+    /// Eviction policy used when the per-shard memory budget is reached.
+    #[arg(long = "maxmemory-policy", value_enum, default_value_t = Eviction::NoEviction)]
+    maxmemory_policy: Eviction,
     /// Runtime worker threads; default one per core.
     #[arg(long)]
     threads: Option<usize>,
@@ -49,6 +56,8 @@ fn main() -> std::io::Result<()> {
         let mut cfg = Config {
             addr: a.bind,
             max_clients: a.max_clients,
+            maxmemory: a.maxmemory,
+            eviction: a.maxmemory_policy,
             limits: Limits {
                 max_bulk: a.max_bulk,
                 ..Limits::default()
@@ -67,6 +76,28 @@ fn main() -> std::io::Result<()> {
     })
 }
 
+fn parse_maxmemory(value: &str) -> Result<usize, String> {
+    let value = value.trim();
+    let lower = value.to_ascii_lowercase();
+    for (suffix, multiplier) in [
+        ("gb", 1usize << 30),
+        ("mb", 1usize << 20),
+        ("kb", 1usize << 10),
+    ] {
+        if let Some(number) = lower.strip_suffix(suffix) {
+            let number = number
+                .parse::<usize>()
+                .map_err(|_| format!("invalid maxmemory value: {value}"))?;
+            return number
+                .checked_mul(multiplier)
+                .ok_or_else(|| format!("maxmemory value overflows usize: {value}"));
+        }
+    }
+    value
+        .parse::<usize>()
+        .map_err(|_| format!("invalid maxmemory value: {value}"))
+}
+
 async fn shutdown_signal() {
     #[cfg(unix)]
     {
@@ -79,4 +110,34 @@ async fn shutdown_signal() {
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_maxmemory_sizes() {
+        assert_eq!(parse_maxmemory("0"), Ok(0));
+        assert_eq!(parse_maxmemory("123"), Ok(123));
+        assert_eq!(parse_maxmemory("2KB"), Ok(2 << 10));
+        assert_eq!(parse_maxmemory("3mB"), Ok(3 << 20));
+        assert_eq!(parse_maxmemory("4Gb"), Ok(4 << 30));
+        assert!(parse_maxmemory("18446744073709551615gb").is_err());
+        assert!(parse_maxmemory("5tb").is_err());
+    }
+
+    #[test]
+    fn parses_maxmemory_policy_cli_name() {
+        let args = Args::try_parse_from([
+            "kvd",
+            "--maxmemory",
+            "2MB",
+            "--maxmemory-policy",
+            "volatile-lru",
+        ])
+        .unwrap();
+        assert_eq!(args.maxmemory, 2 << 20);
+        assert_eq!(args.maxmemory_policy, Eviction::VolatileLru);
+    }
 }

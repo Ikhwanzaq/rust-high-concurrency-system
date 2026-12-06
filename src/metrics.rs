@@ -93,6 +93,24 @@ impl Metrics {
             store.len() as u64,
         );
         put(
+            "used_memory_bytes",
+            "gauge",
+            "Bytes used by stored key/value entries.",
+            store.used_memory() as u64,
+        );
+        put(
+            "maxmemory_bytes",
+            "gauge",
+            "Configured maximum store memory in bytes; zero means unlimited.",
+            store.maxmemory() as u64,
+        );
+        put(
+            "evicted_keys_total",
+            "counter",
+            "Keys removed by maxmemory eviction.",
+            store.evicted_total(),
+        );
+        put(
             "expired_keys_total",
             "counter",
             "Keys removed by expiry.",
