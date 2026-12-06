@@ -22,6 +22,11 @@ txn_reply=$(printf 'MULTI\nINCR rhcs:txn-smoke\nEXEC\n' | docker run --rm -i --n
 txn_reply=${txn_reply//$'\r'/}
 printf '%s\n' "$txn_reply"
 [[ "$txn_reply" == $'OK\nQUEUED\n1' ]]
+step "redis-cli HSET/HGETALL smoke"
+hash_reply=$(printf 'HSET rhcs:hash-smoke field value\nHGETALL rhcs:hash-smoke\n' | docker run --rm -i --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379)
+hash_reply=${hash_reply//$'\r'/}
+printf '%s\n' "$hash_reply"
+[[ "$hash_reply" == $'1\nfield\nvalue' ]]
 ./target/release/kvbench --addr 127.0.0.1:16379 --conns 8 --requests 20000
 docker stop -t 10 rhcs-ci >/dev/null
 docker logs rhcs-ci 2>&1 | grep -q "shutdown complete"

@@ -91,6 +91,29 @@ fn concurrent_watch_incr_clients_reach_exact_total() {
 }
 
 #[test]
+fn deleting_last_hash_field_aborts_watched_exec() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = Kvd::start(dir.path(), &[]);
+    let mut watched = server.client();
+    let mut writer = server.client();
+    assert_eq!(
+        writer.cmd(&["HSET", "hash", "field", "value"]),
+        Reply::Int(1)
+    );
+    assert_eq!(watched.cmd(&["WATCH", "hash"]), Reply::ok());
+    assert_eq!(watched.cmd(&["MULTI"]), Reply::ok());
+    assert_eq!(
+        watched.cmd(&["INCR", "counter"]),
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(writer.cmd(&["HDEL", "hash", "field"]), Reply::Int(1));
+    assert_eq!(watched.cmd(&["EXEC"]), Reply::Array(None));
+    assert_eq!(watched.cmd(&["TYPE", "hash"]), Reply::Simple("none".into()));
+    assert_eq!(watched.cmd(&["GET", "counter"]), Reply::Bulk(None));
+    server.stop();
+}
+
+#[test]
 fn aof_always_restart_preserves_transaction_sum() {
     let dir = tempfile::tempdir().unwrap();
     let server = Kvd::start(dir.path(), &["--appendfsync", "always"]);
@@ -98,10 +121,24 @@ fn aof_always_restart_preserves_transaction_sum() {
     assert_eq!(client.cmd(&["SET", "source", "9"]), Reply::ok());
     assert_eq!(client.cmd(&["SET", "dest", "1"]), Reply::ok());
     transfer(&mut client, "source", "dest", "3");
+    assert_eq!(client.cmd(&["MULTI"]), Reply::ok());
+    assert_eq!(
+        client.cmd(&["HSET", "account", "balance", "2"]),
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        client.cmd(&["HINCRBY", "account", "balance", "3"]),
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        client.cmd(&["EXEC"]),
+        Reply::Array(Some(vec![Reply::Int(1), Reply::Int(5)]))
+    );
     assert_eq!(
         value(&mut client, "source") + value(&mut client, "dest"),
         10
     );
+    let expected_digest = digest(&mut client);
     drop(client);
     server.kill9();
 
@@ -113,6 +150,11 @@ fn aof_always_restart_preserves_transaction_sum() {
         value(&mut client, "source") + value(&mut client, "dest"),
         10
     );
+    assert_eq!(
+        client.cmd(&["HGET", "account", "balance"]),
+        Reply::bulk("5")
+    );
+    assert_eq!(digest(&mut client), expected_digest);
 }
 
 #[test]

@@ -385,3 +385,34 @@ fn eviction_effects_survive_aof_restart() {
     assert!(used_after <= maxmemory + 1024 + 64);
     srv.stop();
 }
+
+#[test]
+fn hash_aof_restart_preserves_digest() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut client = server.client();
+    assert_eq!(
+        client.cmd(&["HSET", "hash", "count", "1", "float", "10.5"]),
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["HINCRBY", "hash", "count", "4"]),
+        Reply::Int(5)
+    );
+    assert_eq!(
+        client.cmd(&["HINCRBYFLOAT", "hash", "float", "0.1"]),
+        Reply::bulk("10.6")
+    );
+    assert_eq!(client.cmd(&["PEXPIRE", "hash", "600000"]), Reply::Int(1));
+    let expected = client.cmd(&["DEBUG", "DIGEST"]);
+    drop(client);
+    server.kill9();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected);
+    assert_eq!(client.cmd(&["HGET", "hash", "count"]), Reply::bulk("5"));
+    assert_eq!(client.cmd(&["HLEN", "hash"]), Reply::Int(2));
+    restarted.stop();
+}

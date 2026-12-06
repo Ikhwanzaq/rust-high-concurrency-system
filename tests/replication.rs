@@ -544,3 +544,27 @@ fn wait_counts_only_followers_that_acknowledged_the_write() {
     drop(f);
     until("deregistered", || lc.info("connected_slaves") == "0");
 }
+
+#[test]
+fn full_resync_transfers_large_ttl_hash_in_hset_chunks() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    let mut args = vec!["HSET".to_string(), "large-hash".to_string()];
+    for i in 0..1100 {
+        args.push(format!("field-{i}"));
+        args.push(format!("value-{i}"));
+    }
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    assert_eq!(lc.cmd(&args), Reply::Int(1100));
+    assert_eq!(lc.cmd(&["PEXPIRE", "large-hash", "600000"]), Reply::Int(1));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("large hash full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(fc.cmd(&["HLEN", "large-hash"]), Reply::Int(1100));
+    assert!(matches!(fc.cmd(&["PTTL", "large-hash"]), Reply::Int(ms) if ms > 0));
+    assert_eq!(digest(&mut fc), leader_digest);
+}

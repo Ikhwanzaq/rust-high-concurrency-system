@@ -52,6 +52,13 @@ Logging: `RUST_LOG=debug` (default `info`).
 
 ## Operations
 
+- **Hashes**: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HLEN`, `HEXISTS`, `HGETALL`,
+  `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`, and `HINCRBYFLOAT` operate on one hash key. A hash is
+  one eviction victim; field storage is included in the shard budget. String and hash commands
+  against the wrong value type return `WRONGTYPE`. `HGETALL` is O(n) and holds the shard lock
+  while it copies the fields, so use it with care for very large hashes.
+- **Snapshot compatibility**: new snapshots use `KVDSNAP2` type tags for strings and hashes.
+  Recovery still accepts `KVDSNAP1` snapshots as string-only data.
 - **Transactions**: `MULTI`/`EXEC` makes the queued commands atomic to readers and commits their
   effects as one AOF/replication record. Queue-time errors dirty the transaction; runtime errors
   are returned per command and do not roll back successful effects. `WATCH` aborts `EXEC` with a

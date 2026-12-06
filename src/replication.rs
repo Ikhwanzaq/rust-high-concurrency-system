@@ -10,8 +10,9 @@
 //! * `+CONTINUE`: the id matches and the offset is still in the leader's
 //!   backlog; journal records follow from that offset.
 //! * `+FULLRESYNC <id> <offset>`: the leader notes its journal offset, then
-//!   sends `FLUSHALL`, a `SET` per key copied one shard at a time while writes
-//!   continue, and `SYNCEND`; journal records follow from the noted offset.
+//!   sends `FLUSHALL`, string `SET`s and hash `HSET` chunks copied one shard at
+//!   a time while writes continue, and `SYNCEND`; journal records follow from
+//!   the noted offset. TTL hashes receive `PEXPIREAT` after their fields.
 //!   The copy is not a consistent cut and need not be: every write it may
 //!   have missed is at or after the noted offset, and re-applying records it
 //!   already contains is harmless (the journal's replay rule).
@@ -46,7 +47,7 @@ use tracing::{info, warn};
 use crate::journal::{self, Effect, Lagged};
 use crate::resp::{self, Limits};
 use crate::server::Shared;
-use crate::store::Store;
+use crate::store::{Store, Value};
 
 #[derive(Debug, Clone)]
 pub struct ReplConfig {
@@ -280,13 +281,36 @@ pub async fn serve_replica(
             resp::simple(&mut out, &format!("FULLRESYNC {} {from}", repl.id));
             resp::encode_command(&mut out, &["FLUSHALL"]);
             for i in 0..sh.store.shard_count() {
-                for (k, v, exp) in sh.store.dump_shard(i) {
-                    match exp {
-                        None => resp::encode_command(&mut out, &[&b"SET"[..], &k, &v]),
-                        Some(ms) => {
-                            let mut b = itoa::Buffer::new();
-                            let ms = b.format(ms).as_bytes();
-                            resp::encode_command(&mut out, &[&b"SET"[..], &k, &v, b"PXAT", ms]);
+                for (k, value, exp) in sh.store.dump_shard(i) {
+                    match value {
+                        Value::Str(v) => match exp {
+                            None => resp::encode_command(&mut out, &[&b"SET"[..], &k, &v]),
+                            Some(ms) => {
+                                let mut b = itoa::Buffer::new();
+                                let ms = b.format(ms).as_bytes();
+                                resp::encode_command(&mut out, &[&b"SET"[..], &k, &v, b"PXAT", ms]);
+                            }
+                        },
+                        Value::Hash(fields) => {
+                            let mut fields: Vec<_> = fields.iter().collect();
+                            fields.sort_unstable_by(|left, right| left.0.cmp(right.0));
+                            for chunk in fields.chunks(1024) {
+                                let mut args = Vec::with_capacity(2 + chunk.len() * 2);
+                                args.push(&b"HSET"[..]);
+                                args.push(&k);
+                                for (field, val) in chunk {
+                                    args.push(field);
+                                    args.push(val);
+                                }
+                                resp::encode_command(&mut out, &args);
+                            }
+                            if let Some(ms) = exp {
+                                let mut b = itoa::Buffer::new();
+                                resp::encode_command(
+                                    &mut out,
+                                    &[&b"PEXPIREAT"[..], &k, b.format(ms).as_bytes()],
+                                );
+                            }
                         }
                     }
                 }
