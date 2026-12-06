@@ -1332,7 +1332,7 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
                 .await
                 {
                     cx.repl
-                        .discard_migrate_connection(host, port, &pooled_stream);
+                        .discard_migrate_connection(host, port, auth, &pooled_stream);
                     return Err(error);
                 }
                 let _ = fence.delete(cx.now);
