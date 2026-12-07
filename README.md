@@ -1,7 +1,8 @@
 # rust-high-concurrency-system
 
-`kvd`: a sharded, Redis-compatible (RESP2) in-memory key-value server on tokio. Works with
-`redis-cli`, `redis-benchmark` and any Redis client for the supported commands, uses every core,
+`kvd`: a sharded, Redis-compatible in-memory key-value server on tokio. RESP2 is the connection
+default; `HELLO 3` negotiates RESP3. It works with `redis-cli`, `redis-benchmark` and any Redis
+client for the supported commands, uses every core,
 and stays well-behaved under hostile load: bounded memory per connection, backpressure on slow
 consumers and Pub/Sub subscribers, connection limits, and a graceful shutdown that answers every
 command it executed.
@@ -133,12 +134,28 @@ cargo run --release -- --dir ./data               # + AOF and snapshots, recover
 cargo run --release -- --bind 127.0.0.1:6380 --metrics "" --replicaof 127.0.0.1:6379   # follower
 redis-cli SET k v EX 10 && redis-cli TTL k
 cargo run --release -- --maxmemory 256mb --maxmemory-policy allkeys-lru
+cargo run --release -- --tracking-table-max-keys 1000000
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
 cargo run --release -- --dir ./node-a --cluster-enabled --bind 127.0.0.1:6379
 cargo run --release --bin kvd-cluster -- create 127.0.0.1:6379 127.0.0.1:6380 127.0.0.1:6381
 ./ci/local.sh            # merge gate: fmt, clippy, tests, docker build + SIGTERM smoke, links
 ./ci/local.sh --bench    # also the kvd vs Redis comparison
 ```
+
+## RESP3 and client-side caching
+
+Connections start in RESP2. Use `HELLO 3` to select RESP3; its maps, sets, doubles, booleans,
+nulls, and pushes are encoded natively, while RESP2 commands retain their existing reply shapes.
+RESP3 changes supported shape-sensitive replies such as `HGETALL`, `CONFIG GET`, sorted-set scores,
+`XREAD`, and `XINFO`.
+
+`CLIENT TRACKING ON` registers keys read by the connection. Writes, expiry, eviction, flushes,
+transactions, scripts, and follower-applied changes send RESP3 `invalidate` pushes. `BCAST` can
+limit invalidations to `PREFIX` values; `OPTIN`/`OPTOUT` and `CLIENT CACHING YES|NO` control the
+next command, and `NOLOOP` suppresses the writer's own notification. Tracking is bounded by
+`--tracking-table-max-keys` (default 1,000,000); evicted tracking entries are invalidated so
+clients do not retain stale cache values. `REDIRECT` is explicitly unsupported until Pub/Sub
+routes invalidations through the target client's `__redis__:invalidate` subscription.
 
 Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
 For an isolated three-node static cluster, use `docker compose --profile cluster up`; the
@@ -174,6 +191,7 @@ REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE
 PUBLISH PUBSUB QUIT RESET`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
 cluster-only `CLUSTER` subcommands `KEYSLOT`, `MYID`, `SLOTS`, `NODES`, `INFO`,
 `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `SETCONFIG`, and `SETSLOT` (including KVD's `BATCH` admin form).
+Scripting commands include `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, and `SCRIPT LOAD|EXISTS|FLUSH|KILL`.
 String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
 commands remain available after OOM. Each collection is one eviction victim, and wrong-type
 accesses return Redis' `WRONGTYPE` error. Blocking list, zset, and stream reads use FIFO waiters
@@ -197,13 +215,35 @@ Automatic failover and cluster gossip are not implemented.
 `MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
 per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
 commands. A nonempty transaction is one internal journal record, so AOF recovery and replication
-apply its effects atomically.
+apply its effects atomically. Lua scripts use the same transaction lock ordering: they hold the
+shards containing declared `KEYS` for the whole script, and their buffered effects are journaled as
+one `__TXN` record rather than replaying the script. In non-cluster mode, scripts may also access
+undeclared keys on already-locked shards; cluster mode requires every accessed key to be declared
+and routed to the local node.
+
+Lua uses one lazily-created VM per blocking-pool worker thread with a 64 MiB default per-VM limit
+and a 5000 ms time limit (`--lua-maxmemory` and `--lua-time-limit`). EVAL runs in a bounded blocking
+pool and awaits its result asynchronously. Only the base, table, string, and math libraries are
+exposed; `cjson`, `cmsgpack`, and `bit` are not supported. `SCRIPT KILL` can stop a long-running
+script only before it has issued a write; after a write it returns `UNKILLABLE`. Scripts block only
+the shards they lock.
+
+## Security and ACLs
+
+Without ACL configuration, the enabled `default` user remains passwordless with access to all
+commands and keys. Set `--requirepass` to require authentication, or use `--aclfile` with Redis
+`user` lines and `ACL SAVE`/`ACL LOAD` for persistent user management. ACLs support command
+categories, read/write key patterns, Pub/Sub channel patterns, password hashes, and authorization
+logs; users are node-local and are not replicated. Provision matching users on every cluster node.
+Followers can authenticate to a leader with `--masteruser`/`--masterauth`; key migration supports
+`MIGRATE ... AUTH2 user pass`. `kvd-cluster` accepts `--user` and `--pass`.
 
 ## Pub/Sub
 
 `SUBSCRIBE`, `UNSUBSCRIBE`, `PSUBSCRIBE`, `PUNSUBSCRIBE`, `PUBLISH` and `PUBSUB CHANNELS|NUMSUB|NUMPAT`
-use RESP2 replies. Subscribed clients may also use `PING`, `QUIT` and `RESET`; other commands are
-rejected until they unsubscribe or reset. Each subscribed connection has a bounded queue
+use RESP2 arrays or RESP3 push frames according to the connection protocol. RESP2 subscribed
+clients may also use `PING`, `QUIT` and `RESET`; RESP3 clients can mix Pub/Sub with normal commands.
+Lua scripts can publish with `redis.call('publish', ...)`. Each subscribed connection has a bounded queue
 (`--pubsub-buffer`, default 1024 messages). A full queue disconnects that subscriber instead of
 blocking publishers.
 
@@ -217,7 +257,10 @@ are no subscribers, and `PUBLISH` takes an atomic fast path in that case.
 - [ADR-0012](docs/adr/0012-cluster-mode.md) — static cluster metadata, routing, resharding, and limits
 - [ADR-0013](docs/adr/0013-streams.md) — stream entries, consumer groups, blocking reads, and durability
 - [ADR-0007](docs/adr/0007-pubsub.md) — Pub/Sub delivery queues
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists, Pub/Sub
+- [ADR-0014](docs/adr/0014-acl.md) — node-local users, authorization caching, persistence, and replication authentication
+- [ADR-0015](docs/adr/0015-lua-scripting.md) — Lua VM isolation, atomic key locking, and effect replication
+- [ADR-0016](docs/adr/0016-resp3-client-tracking.md) — RESP3 negotiation and client-side caching
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists, Pub/Sub, ACLs, scripting, and tracking
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
 ## CI

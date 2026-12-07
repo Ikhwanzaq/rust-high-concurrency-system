@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
@@ -33,6 +33,7 @@ struct Endpoint {
     tx: mpsc::Sender<Bytes>,
     disconnect: watch::Sender<bool>,
     closed: AtomicBool,
+    protocol: AtomicU8,
 }
 
 pub struct Session {
@@ -43,6 +44,7 @@ pub struct Session {
     disconnect: Option<watch::Receiver<bool>>,
     channels: Vec<Bytes>,
     patterns: Vec<Bytes>,
+    protocol: resp::Protocol,
 }
 
 impl PubSub {
@@ -64,15 +66,46 @@ impl PubSub {
     }
 
     pub fn session(&self) -> Session {
+        self.session_with_id(self.inner.next_id.fetch_add(1, Relaxed))
+    }
+
+    pub fn session_with_id(&self, id: u64) -> Session {
         Session {
             inner: self.inner.clone(),
-            id: self.inner.next_id.fetch_add(1, Relaxed),
+            id,
             endpoint: None,
             rx: None,
             disconnect: None,
             channels: Vec::new(),
             patterns: Vec::new(),
+            protocol: resp::Protocol::Resp2,
         }
+    }
+
+    pub fn publish_invalidation_to(&self, client_id: u64, keys: &[Bytes], all: bool) {
+        let endpoint = self
+            .inner
+            .channels
+            .read()
+            .get(b"__redis__:invalidate".as_slice())
+            .and_then(|subscribers| subscribers.get(&client_id))
+            .cloned();
+        let Some(endpoint) = endpoint else {
+            return;
+        };
+        let mut frame = BytesMut::new();
+        resp::array_len(&mut frame, 3);
+        resp::bulk(&mut frame, b"message");
+        resp::bulk(&mut frame, b"__redis__:invalidate");
+        if all {
+            resp::null_array(&mut frame);
+        } else {
+            resp::array_len(&mut frame, keys.len());
+            for key in keys {
+                resp::bulk(&mut frame, key);
+            }
+        }
+        self.deliver(&endpoint, frame.freeze());
     }
 
     pub fn publish(&self, channel: &Bytes, message: &Bytes) -> usize {
@@ -183,6 +216,13 @@ impl PubSub {
         if endpoint.closed.load(Relaxed) {
             return false;
         }
+        let message = if endpoint.protocol.load(Relaxed) == 3 && !message.is_empty() {
+            let mut frame = message.to_vec();
+            frame[0] = b'>';
+            Bytes::from(frame)
+        } else {
+            message
+        };
         match endpoint.tx.try_send(message) {
             Ok(()) => true,
             Err(mpsc::error::TrySendError::Full(_)) => {
@@ -198,11 +238,31 @@ impl PubSub {
 }
 
 impl Session {
+    pub fn protocol(&self) -> resp::Protocol {
+        self.protocol
+    }
+
+    pub fn set_protocol(&mut self, protocol: resp::Protocol) {
+        self.protocol = protocol;
+        if let Some(endpoint) = &self.endpoint {
+            endpoint
+                .protocol
+                .store(u8::from(protocol == resp::Protocol::Resp3) * 3, Relaxed);
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<Bytes> {
+        match &mut self.rx {
+            Some(receiver) => receiver.recv().await,
+            None => std::future::pending().await,
+        }
+    }
+
     pub fn is_subscribed(&self) -> bool {
         !self.channels.is_empty() || !self.patterns.is_empty()
     }
 
-    pub fn subscribe_channels(&mut self, values: &[Bytes], out: &mut BytesMut) {
+    pub fn subscribe_channels(&mut self, values: &[Bytes], out: &mut dyn resp::ReplyOutput) {
         for channel in values {
             if !self.channels.contains(channel) {
                 let endpoint = self.ensure_endpoint();
@@ -218,11 +278,17 @@ impl Session {
                 self.inner.active_subscriptions.fetch_add(1, Relaxed);
                 self.channels.push(channel.clone());
             }
-            subscription_reply(out, b"subscribe", Some(channel), self.count());
+            subscription_reply(
+                out,
+                b"subscribe",
+                Some(channel),
+                self.count(),
+                self.protocol,
+            );
         }
     }
 
-    pub fn subscribe_patterns(&mut self, values: &[Bytes], out: &mut BytesMut) {
+    pub fn subscribe_patterns(&mut self, values: &[Bytes], out: &mut dyn resp::ReplyOutput) {
         for pattern in values {
             if !self.patterns.contains(pattern) {
                 let endpoint = self.ensure_endpoint();
@@ -234,38 +300,56 @@ impl Session {
                 self.inner.active_subscriptions.fetch_add(1, Relaxed);
                 self.patterns.push(pattern.clone());
             }
-            subscription_reply(out, b"psubscribe", Some(pattern), self.count());
+            subscription_reply(
+                out,
+                b"psubscribe",
+                Some(pattern),
+                self.count(),
+                self.protocol,
+            );
         }
     }
 
-    pub fn unsubscribe_channels(&mut self, values: &[Bytes], out: &mut BytesMut) {
+    pub fn unsubscribe_channels(&mut self, values: &[Bytes], out: &mut dyn resp::ReplyOutput) {
         let names = if values.is_empty() {
             self.channels.clone()
         } else {
             values.to_vec()
         };
         if names.is_empty() {
-            subscription_reply(out, b"unsubscribe", None, self.count());
+            subscription_reply(out, b"unsubscribe", None, self.count(), self.protocol);
         } else {
             for channel in names {
                 self.remove_channel(&channel);
-                subscription_reply(out, b"unsubscribe", Some(&channel), self.count());
+                subscription_reply(
+                    out,
+                    b"unsubscribe",
+                    Some(&channel),
+                    self.count(),
+                    self.protocol,
+                );
             }
         }
     }
 
-    pub fn unsubscribe_patterns(&mut self, values: &[Bytes], out: &mut BytesMut) {
+    pub fn unsubscribe_patterns(&mut self, values: &[Bytes], out: &mut dyn resp::ReplyOutput) {
         let names = if values.is_empty() {
             self.patterns.clone()
         } else {
             values.to_vec()
         };
         if names.is_empty() {
-            subscription_reply(out, b"punsubscribe", None, self.count());
+            subscription_reply(out, b"punsubscribe", None, self.count(), self.protocol);
         } else {
             for pattern in names {
                 self.remove_pattern(&pattern);
-                subscription_reply(out, b"punsubscribe", Some(&pattern), self.count());
+                subscription_reply(
+                    out,
+                    b"punsubscribe",
+                    Some(&pattern),
+                    self.count(),
+                    self.protocol,
+                );
             }
         }
     }
@@ -315,6 +399,7 @@ impl Session {
             tx,
             disconnect,
             closed: AtomicBool::new(false),
+            protocol: AtomicU8::new(u8::from(self.protocol == resp::Protocol::Resp3) * 3),
         });
         self.rx = Some(rx);
         self.disconnect = Some(disconnect_rx);
@@ -409,7 +494,14 @@ impl Inner {
     }
 }
 
-fn subscription_reply(out: &mut BytesMut, kind: &[u8], name: Option<&Bytes>, count: usize) {
+fn subscription_reply(
+    out: &mut dyn resp::ReplyOutput,
+    kind: &[u8],
+    name: Option<&Bytes>,
+    count: usize,
+    protocol: resp::Protocol,
+) {
+    let start = out.buffer().len();
     resp::array_len(out, 3);
     resp::bulk(out, kind);
     match name {
@@ -417,6 +509,9 @@ fn subscription_reply(out: &mut BytesMut, kind: &[u8], name: Option<&Bytes>, cou
         None => resp::null(out),
     }
     resp::int(out, count as i64);
+    if protocol == resp::Protocol::Resp3 {
+        out.buffer()[start] = b'>';
+    }
 }
 
 fn event(kind: &[u8], values: &[&[u8]]) -> Bytes {

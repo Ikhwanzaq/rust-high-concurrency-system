@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+use rhcs::acl::AclConfig;
 use rhcs::cluster::{key_slot, ClusterNode, ConfigPayload, SlotRange, SLOT_COUNT};
 use rhcs::persist::{Fsync, PersistConfig};
 use rhcs::resp::{encode_command, parse_command, parse_reply, Limits, Reply};
@@ -394,6 +395,32 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
         clients[0].cmd(&["MGET", &key_a, &key_b]).await,
         Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
     );
+    let slot_b = key_slot(key_b.as_bytes());
+    assert_eq!(
+        clients[0]
+            .cmd(&["EVAL", "return 1", "2", &key_a, &key_b])
+            .await,
+        Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["EVAL", "return redis.call('get',KEYS[1])", "1", &key_b,])
+            .await,
+        Reply::Error(format!(
+            "MOVED {slot_b} 127.0.0.1:{}",
+            servers[1].addr.port()
+        ))
+    );
+    assert!(matches!(
+        clients[0]
+            .cmd(&[
+                "EVAL",
+                "return redis.call('get','cluster-undeclared')",
+                "0",
+            ])
+            .await,
+        Reply::Error(error) if error.contains("Script attempted to access a non local key")
+    ));
 
     let missing_slot = 7000u16;
     let missing_key = (0..100_000)
@@ -2191,4 +2218,80 @@ async fn list_command_edges_and_blocking_moves() {
         Reply::Int(3)
     );
     srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acl_revokes_blocked_clients_and_migrate_auth2_authenticates_target() {
+    let source = start(cfg()).await;
+    let mut target_config = cfg();
+    target_config.acl = AclConfig {
+        requirepass: Some("target-secret".into()),
+        aclfile: None,
+    };
+    let target = start(target_config).await;
+
+    let mut admin = Client::connect(source.addr).await;
+    assert_eq!(
+        admin
+            .cmd(&[
+                "ACL",
+                "SETUSER",
+                "reader",
+                "on",
+                ">reader-secret",
+                "~blocked:*",
+                "+blpop",
+            ])
+            .await,
+        Reply::ok()
+    );
+    let mut reader = Client::connect(source.addr).await;
+    assert_eq!(
+        reader.cmd(&["AUTH", "reader", "reader-secret"]).await,
+        Reply::ok()
+    );
+    reader.send(&[c(&["BLPOP", "blocked:key", "0"])]).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        admin.cmd(&["ACL", "SETUSER", "reader", "-blpop"]).await,
+        Reply::ok()
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), reader.read())
+            .await
+            .expect("revoked blocking client was not woken")
+            .unwrap(),
+        Reply::Error("NOPERM User reader has no permissions to run the 'blpop' command".into())
+    );
+
+    let key = "acl:migrate:auth2";
+    assert_eq!(admin.cmd(&["SET", key, "value"]).await, Reply::ok());
+    assert_eq!(
+        admin
+            .cmd(&[
+                "MIGRATE",
+                "127.0.0.1",
+                &target.addr.port().to_string(),
+                key,
+                "0",
+                "1000",
+                "AUTH2",
+                "default",
+                "target-secret",
+            ])
+            .await,
+        Reply::ok()
+    );
+    assert_eq!(admin.cmd(&["GET", key]).await, Reply::Bulk(None));
+    let mut target_client = Client::connect(target.addr).await;
+    assert_eq!(
+        target_client
+            .cmd(&["AUTH", "default", "target-secret"])
+            .await,
+        Reply::ok()
+    );
+    assert_eq!(target_client.cmd(&["GET", key]).await, Reply::bulk("value"));
+
+    source.stop().await;
+    target.stop().await;
 }

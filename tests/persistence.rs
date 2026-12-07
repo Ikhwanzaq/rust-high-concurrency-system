@@ -231,6 +231,40 @@ fn graceful_restart_keeps_everything_under_everysec() {
 }
 
 #[test]
+fn lua_effects_are_one_journal_transaction_and_survive_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = Kvd::start(dir.path(), &["--appendfsync", "always"]);
+    let mut c = srv.client();
+    assert_eq!(
+        c.cmd(&[
+            "EVAL",
+            "redis.call('set',KEYS[1],ARGV[1]); return redis.call('incr',KEYS[2])",
+            "2",
+            "lua:aof:value",
+            "lua:aof:count",
+            "value",
+        ]),
+        Reply::Int(1)
+    );
+    srv.stop();
+
+    let aof = std::fs::read(dir.path().join("appendonly.1.aof")).unwrap();
+    assert_eq!(
+        aof.windows(b"__TXN".len())
+            .filter(|window| *window == b"__TXN")
+            .count(),
+        1
+    );
+    assert!(!aof.windows(b"EVAL".len()).any(|window| window == b"EVAL"));
+
+    let srv = Kvd::start(dir.path(), &[]);
+    let mut c = srv.client();
+    assert_eq!(c.cmd(&["GET", "lua:aof:value"]), Reply::bulk("value"));
+    assert_eq!(c.cmd(&["GET", "lua:aof:count"]), Reply::bulk("1"));
+    srv.stop();
+}
+
+#[test]
 fn bgsave_compacts_the_log_and_restart_reads_the_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let srv = Kvd::start(dir.path(), &[]);

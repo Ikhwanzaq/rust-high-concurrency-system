@@ -28,7 +28,8 @@ pub struct Metrics {
 
 impl Metrics {
     pub fn render(&self, store: &Store) -> String {
-        self.render_with_keyspace(store, store.len(), store.used_memory())
+        let (keys, used_memory) = store.try_keyspace_stats();
+        self.render_with_keyspace(store, keys, used_memory)
     }
 
     pub fn render_with_keyspace(&self, store: &Store, keys: usize, used_memory: usize) -> String {
@@ -123,6 +124,24 @@ impl Metrics {
             "counter",
             "Keys removed by expiry.",
             store.expired_total(),
+        );
+        put(
+            "client_tracking_disconnects_total",
+            "counter",
+            "Tracked clients disconnected after overflowing their push queue.",
+            store.tracking_disconnects_total(),
+        );
+        put(
+            "client_tracking_tracked_keys",
+            "gauge",
+            "Distinct keys retained by client-side tracking.",
+            store.tracking_table_entries() as u64,
+        );
+        put(
+            "client_tracking_table_bytes",
+            "gauge",
+            "Estimated bytes used by client-side tracking tables.",
+            store.tracking_table_memory_bytes() as u64,
         );
         put(
             "blocked_clients",

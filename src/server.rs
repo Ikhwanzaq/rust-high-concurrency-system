@@ -32,9 +32,11 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
 
+use crate::acl::{Acl, AclConfig};
 use crate::cluster::ClusterState;
 use crate::cmd::{
-    execute, execute_blocking, is_blocking_command, ConnectionState, Ctx, Outcome, Tally,
+    execute, execute_blocking, execute_script_offloaded, is_blocking_command, ConnectionState, Ctx,
+    Outcome, Tally,
 };
 use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
@@ -51,6 +53,7 @@ pub struct Config {
     pub shards: usize,
     pub maxmemory: usize,
     pub eviction: Eviction,
+    pub tracking_table_max_keys: usize,
     pub max_clients: usize,
     pub limits: Limits,
     /// Unparsed input allowed per connection before it is closed.
@@ -70,17 +73,25 @@ pub struct Config {
     pub persist: Option<PersistConfig>,
     pub repl: ReplConfig,
     pub cluster_enabled: bool,
+    pub acl: AclConfig,
+    pub lua_time_limit: Duration,
+    pub lua_maxmemory: usize,
+    pub lua_threads: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let runtime_workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .max(2);
         Config {
             addr: ([127, 0, 0, 1], 6379).into(),
             metrics_addr: None,
             shards: (cores * 16).next_power_of_two(),
             maxmemory: 0,
             eviction: Eviction::NoEviction,
+            tracking_table_max_keys: 1_000_000,
             max_clients: 10_000,
             limits: Limits::default(),
             max_query_buffer: 64 << 20,
@@ -94,6 +105,10 @@ impl Default for Config {
             persist: None,
             repl: ReplConfig::default(),
             cluster_enabled: false,
+            acl: AclConfig::default(),
+            lua_time_limit: Duration::from_millis(5000),
+            lua_maxmemory: 64 << 20,
+            lua_threads: runtime_workers.saturating_mul(2),
         }
     }
 }
@@ -106,6 +121,8 @@ pub struct Shared {
     pub repl: Replication,
     pub cluster: Option<Arc<ClusterState>>,
     pub pubsub: PubSub,
+    pub acl: Acl,
+    pub lua_threads: usize,
 }
 
 pub struct Server {
@@ -153,11 +170,12 @@ impl Server {
             None
         };
         let journal = Arc::new(Journal::new());
-        let mut store = Store::with_journal_and_limits(
+        let mut store = Store::with_journal_and_tracking_limit(
             cfg.shards,
             journal.clone(),
             cfg.maxmemory,
             cfg.eviction,
+            cfg.tracking_table_max_keys,
         );
         if cluster.is_some() {
             store.enable_cluster_index();
@@ -188,6 +206,7 @@ impl Server {
         }
         let repl = Replication::new(cfg.repl.clone(), &store, metrics.repl.clone());
         let pubsub = PubSub::new(cfg.pubsub_buffer);
+        let acl = Acl::new(cfg.acl.clone())?;
         let shared = Arc::new(Shared {
             repl,
             store,
@@ -196,6 +215,8 @@ impl Server {
             persist,
             cluster,
             pubsub,
+            acl,
+            lua_threads: cfg.lua_threads,
         });
         Ok(Server {
             listener,
@@ -321,12 +342,16 @@ impl Drop for Gauge<'_> {
     }
 }
 
+const SCRIPT_BUSY_RESPONSE: &str =
+    "BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.";
+
 async fn connection(
     mut sock: TcpStream,
     sh: Arc<Shared>,
     cfg: &Config,
     mut stop: watch::Receiver<bool>,
 ) {
+    let shared = sh.clone();
     let sh = &*sh;
     let _ = sock.set_nodelay(true);
     let m = &sh.metrics;
@@ -336,8 +361,15 @@ async fn connection(
     let mut rbuf = BytesMut::with_capacity(16 << 10);
     let mut wbuf = BytesMut::with_capacity(16 << 10);
     let mut commit = sh.persist.as_ref().map(|p| p.commit());
-    let mut client = ConnectionState::new(&sh.store);
-    let mut pubsub_session = sh.pubsub.session();
+    let mut client = ConnectionState::new(&sh.store, &sh.acl);
+    let mut pubsub_session = sh.pubsub.session_with_id(client.client_id());
+    let (mut tracking_pushes, mut tracking_disconnect) = client.take_tracking_receivers();
+    let client_info = sock
+        .peer_addr()
+        .map(|addr| format!("addr={addr}"))
+        .unwrap_or_else(|_| "addr=unknown".into());
+    client.set_acl_client_info(client_info);
+    let mut acl_changes = sh.acl.subscribe();
 
     loop {
         let mut cx = Ctx {
@@ -350,6 +382,8 @@ async fn connection(
             cluster: sh.cluster.as_deref(),
             pubsub: &sh.pubsub,
             session: &mut pubsub_session,
+            lua_time_limit: cfg.lua_time_limit,
+            lua_maxmemory: cfg.lua_maxmemory,
         };
         // `WAIT` and `PSYNC` end the batch: both need the connection itself.
         let mut wait = None;
@@ -361,6 +395,11 @@ async fn connection(
                 Ok(Some(args)) if args.is_empty() => {}
                 Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") && !client.in_multi() => {
                     tally.commands += 1;
+                    if let Err(error) = crate::cmd::authorize_acl(&args, &mut client, "toplevel") {
+                        tally.errors += 1;
+                        resp::error(&mut wbuf, &error);
+                        continue;
+                    }
                     match wait_args(&args) {
                         Ok(w) => {
                             wait = Some(w);
@@ -375,32 +414,136 @@ async fn connection(
                     break;
                 }
                 Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"PSYNC") && !client.in_multi() => {
+                    tally.commands += 1;
+                    if let Err(error) = crate::cmd::authorize_acl(&args, &mut client, "toplevel") {
+                        tally.errors += 1;
+                        resp::error(&mut wbuf, &error);
+                        continue;
+                    }
                     psync = Some(args);
                     break;
                 }
                 Ok(Some(args)) if is_blocking_command(&args) && !client.in_multi() => {
-                    let stopped = tokio::select! {
-                        _ = stop.changed() => true,
-                        _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally, &mut client) => false,
-                    };
-                    if stopped {
-                        close = true;
-                    } else {
-                        more = true;
+                    let plan = crate::cmd::script_wait_plan(&args, &client);
+                    if sh.store.script_plan_is_busy(&plan) {
+                        match sh
+                            .store
+                            .wait_for_script_plan(plan, || {
+                                crate::cmd::authorize_before_script_wait(
+                                    &args,
+                                    &mut client,
+                                    "toplevel",
+                                )
+                            })
+                            .await
+                        {
+                            Err(crate::store::ScriptWaitError::Busy) => {
+                                tally.commands += 1;
+                                tally.errors += 1;
+                                resp::error(&mut wbuf, SCRIPT_BUSY_RESPONSE);
+                                more = true;
+                                break;
+                            }
+                            Err(crate::store::ScriptWaitError::PreflightFailed) | Ok(()) => {}
+                        }
+                    }
+                    loop {
+                        let event = {
+                            let mut writer =
+                                resp::ProtocolWriter::new(&mut wbuf, client.protocol());
+                            if args[0].eq_ignore_ascii_case(b"MIGRATE") {
+                                tokio::select! {
+                                    _ = stop.changed() => 0,
+                                    _ = execute_blocking(&args, &cx, &mut writer, &mut tally, &mut client) => 2,
+                                }
+                            } else {
+                                tokio::select! {
+                                    _ = stop.changed() => 0,
+                                    _ = acl_changes.changed() => 1,
+                                    _ = execute_blocking(&args, &cx, &mut writer, &mut tally, &mut client) => 2,
+                                }
+                            }
+                        };
+                        match event {
+                            0 => {
+                                close = true;
+                                break;
+                            }
+                            1 => {
+                                acl_changes.borrow_and_update();
+                                if let Err(error) =
+                                    crate::cmd::authorize_acl(&args, &mut client, "toplevel")
+                                {
+                                    tally.errors += 1;
+                                    resp::error(&mut wbuf, &error);
+                                    more = true;
+                                    break;
+                                }
+                            }
+                            _ => {
+                                more = true;
+                                break;
+                            }
+                        }
                     }
                     break;
                 }
                 Ok(Some(args)) => {
-                    match execute(&args, &mut cx, &mut wbuf, &mut tally, &mut client) {
+                    cx.session.set_protocol(client.protocol());
+                    let plan = crate::cmd::script_wait_plan(&args, &client);
+                    if sh.store.script_plan_is_busy(&plan) {
+                        let context = if client.in_multi() {
+                            "multi"
+                        } else {
+                            "toplevel"
+                        };
+                        match sh
+                            .store
+                            .wait_for_script_plan(plan, || {
+                                crate::cmd::authorize_before_script_wait(
+                                    &args,
+                                    &mut client,
+                                    context,
+                                )
+                            })
+                            .await
+                        {
+                            Err(crate::store::ScriptWaitError::Busy) => {
+                                tally.commands += 1;
+                                tally.errors += 1;
+                                resp::error(&mut wbuf, SCRIPT_BUSY_RESPONSE);
+                                continue;
+                            }
+                            Err(crate::store::ScriptWaitError::PreflightFailed) | Ok(()) => {}
+                        }
+                    }
+                    let outcome = if !client.in_multi() && is_eval_command(&args) {
+                        let mut writer = resp::ProtocolWriter::new(&mut wbuf, client.protocol());
+                        execute_script_offloaded(
+                            args,
+                            shared.clone(),
+                            cfg.lua_time_limit,
+                            cfg.lua_maxmemory,
+                            &mut writer,
+                            &mut tally,
+                            &mut client,
+                        )
+                        .await
+                    } else {
+                        let mut writer = resp::ProtocolWriter::new(&mut wbuf, client.protocol());
+                        cx.session.set_protocol(client.protocol());
+                        execute(&args, &mut cx, &mut writer, &mut tally, &mut client)
+                    };
+                    match outcome {
                         Outcome::Close => {
                             close = true;
                             break;
                         }
-                        Outcome::EnterPubSub => {
+                        Outcome::EnterPubSub if client.protocol() == resp::Protocol::Resp2 => {
                             enter_pubsub = true;
                             break;
                         }
-                        Outcome::Continue => {}
+                        Outcome::EnterPubSub | Outcome::Continue => {}
                     }
                     if wbuf.len() >= cfg.output_flush {
                         more = true;
@@ -496,6 +639,46 @@ async fn connection(
         let read = tokio::select! {
             biased;
             _ = stop.changed() => break,
+            changed = tracking_disconnect.changed() => {
+                if changed.is_ok() && *tracking_disconnect.borrow() {
+                    break;
+                }
+                continue;
+            }
+            Some(message) = pubsub_session.recv() => {
+                m.batches_total.fetch_add(1, Relaxed);
+                m.bytes_written_total.fetch_add(message.len() as u64, Relaxed);
+                match timeout(cfg.write_timeout, sock.write_all(&message)).await {
+                    Ok(Ok(())) => {}
+                    _ => break,
+                }
+                continue;
+            }
+            Some(push) = tracking_pushes.recv() => {
+                if let Some(client_id) = push.redirect {
+                    sh.pubsub.publish_invalidation_to(client_id, &push.keys, push.all);
+                    continue;
+                }
+                let mut writer = resp::ProtocolWriter::new(&mut wbuf, client.protocol());
+                resp::push(&mut writer, 2);
+                resp::bulk(&mut writer, b"invalidate");
+                if push.all {
+                    resp::null_array(&mut writer);
+                } else {
+                    resp::array_len(&mut writer, push.keys.len());
+                    for key in &push.keys {
+                        resp::bulk(&mut writer, key);
+                    }
+                }
+                m.batches_total.fetch_add(1, Relaxed);
+                m.bytes_written_total.fetch_add(wbuf.len() as u64, Relaxed);
+                match timeout(cfg.write_timeout, sock.write_all(&wbuf)).await {
+                    Ok(Ok(())) => {}
+                    _ => break,
+                }
+                wbuf.clear();
+                continue;
+            }
             r = with_timeout(cfg.idle_timeout, sock.read_buf(&mut rbuf)) => r,
         };
         match read {
@@ -536,6 +719,8 @@ async fn subscribed_connection(
             cluster: sh.cluster.as_deref(),
             pubsub: &sh.pubsub,
             session,
+            lua_time_limit: cfg.lua_time_limit,
+            lua_maxmemory: cfg.lua_maxmemory,
         };
         let mut tally = Tally::default();
         let mut close = false;
@@ -544,7 +729,7 @@ async fn subscribed_connection(
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
                 Ok(Some(args)) => {
-                    if !allowed_in_pubsub(&args[0]) {
+                    if client.protocol() == resp::Protocol::Resp2 && !allowed_in_pubsub(&args[0]) {
                         tally.commands += 1;
                         tally.errors += 1;
                         let command = String::from_utf8_lossy(&args[0]).to_ascii_lowercase();
@@ -674,6 +859,17 @@ fn allowed_in_pubsub(command: &[u8]) -> bool {
     .any(|allowed| command.eq_ignore_ascii_case(allowed))
 }
 
+fn is_eval_command(args: &[Bytes]) -> bool {
+    args.first().is_some_and(|command| {
+        command.first().is_some_and(|first| {
+            first.eq_ignore_ascii_case(&b'E')
+                && (command.eq_ignore_ascii_case(b"EVAL")
+                    || command.eq_ignore_ascii_case(b"EVALSHA")
+                    || command.eq_ignore_ascii_case(b"EVAL_RO")
+                    || command.eq_ignore_ascii_case(b"EVALSHA_RO"))
+        })
+    })
+}
 /// `WAIT numreplicas timeout-ms`; a timeout of 0 waits without limit.
 fn wait_args(a: &[Bytes]) -> Result<(usize, Option<Duration>), &'static str> {
     let num = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<u64>().ok();

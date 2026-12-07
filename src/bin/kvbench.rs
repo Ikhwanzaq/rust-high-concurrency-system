@@ -22,6 +22,8 @@ struct Args {
     requests: usize,
     #[arg(long, default_value_t = 100_000)]
     keyspace: u64,
+    #[arg(long, default_value = "key:")]
+    key_prefix: String,
     /// Percent of commands that are SET (rest are GET).
     #[arg(long, default_value_t = 20)]
     set_pct: u64,
@@ -29,6 +31,10 @@ struct Args {
     value_size: usize,
     #[arg(long, default_value_t = 1)]
     seed: u64,
+    #[arg(long)]
+    user: Option<String>,
+    #[arg(long)]
+    password: Option<String>,
 }
 
 struct Rng(u64);
@@ -55,12 +61,37 @@ async fn worker(a: Args, id: usize, n: usize) -> std::io::Result<Out> {
     let value = vec![b'x'; a.value_size];
     let mut hist = Histogram::<u64>::new_with_bounds(1, 60_000_000, 3).expect("histogram");
     let (mut wbuf, mut rbuf) = (BytesMut::new(), BytesMut::with_capacity(64 << 10));
+    if let Some(password) = &a.password {
+        if let Some(user) = &a.user {
+            encode_command(&mut wbuf, &[b"AUTH", user.as_bytes(), password.as_bytes()]);
+        } else {
+            encode_command(&mut wbuf, &[b"AUTH", password.as_bytes()]);
+        }
+        s.write_all(&wbuf).await?;
+        wbuf.clear();
+        let reply = loop {
+            if let Some(reply) = parse_reply(&mut rbuf).map_err(std::io::Error::other)? {
+                break reply;
+            }
+            if s.read_buf(&mut rbuf).await? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+        };
+        if !matches!(reply, Reply::Simple(ref value) if value == "OK") {
+            return Err(std::io::Error::other("AUTH failed"));
+        }
+    } else if a.user.is_some() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "--user requires --password",
+        ));
+    }
     let mut errors = 0;
     let mut done = 0;
     while done < n {
         let batch = a.pipeline.min(n - done);
         for _ in 0..batch {
-            let key = format!("key:{:012}", rng.next() % a.keyspace);
+            let key = format!("{}{:012}", a.key_prefix, rng.next() % a.keyspace);
             if rng.next() % 100 < a.set_pct {
                 encode_command(&mut wbuf, &[&b"SET"[..], key.as_bytes(), &value]);
             } else {

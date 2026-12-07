@@ -15,9 +15,18 @@ step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/
 step "release build"; cargo build -q --release --bins --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
 docker_clean() {
-  docker rm -f rhcs-ci rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
+  docker rm -f rhcs-ci rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-acl-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
   docker volume rm -f rhcs-ci-data rhcs-cluster-a-data rhcs-cluster-b-data rhcs-cluster-c-data >/dev/null 2>&1
   true
+}
+wait_for_redis() {
+  local name=$1
+  for _ in $(seq 1 50); do
+    [[ $(docker exec "$name" redis-cli ping 2>/dev/null) == PONG ]] && return 0
+    sleep 0.1
+  done
+  echo "Redis container $name did not become ready" >&2
+  return 1
 }
 docker_clean
 trap docker_clean EXIT
@@ -40,15 +49,27 @@ printf '%s\n' "$list_reply"
 [[ "$list_reply" == $'2\none\ntwo\nrhcs:list-smoke\none\nrhcs:list-smoke\ntwo' ]]
 step "Redis 7.4 sorted-set TCP differential"
 docker run -d --name rhcs-zset-diff-redis -p 127.0.0.1:16380:6379 redis:7.4 >/dev/null
-for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16380) 2>/dev/null && break; sleep 0.1; done
+wait_for_redis rhcs-zset-diff-redis
 python3 scripts/zset_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16380
-./target/release/kvbench --addr 127.0.0.1:16379 --conns 8 --requests 20000
 step "Redis 7.4 streams TCP differential"
 docker run -d --name rhcs-stream-diff-redis -p 127.0.0.1:16381:6379 redis:7.4 >/dev/null
-for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16381) 2>/dev/null && break; sleep 0.1; done
+wait_for_redis rhcs-stream-diff-redis
 python3 scripts/stream_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16381
 step "stream consumer-group at-least-once TCP test"
 python3 scripts/stream_at_least_once.py --addr 127.0.0.1:16379
+step "Redis 7.4 Lua scripting differential"
+docker run -d --name rhcs-lua-diff-redis -p 127.0.0.1:16383:6379 redis:7.4 >/dev/null
+wait_for_redis rhcs-lua-diff-redis
+python3 scripts/lua_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16383
+step "Redis 7.4 ACL category and authorization differential"
+docker run -d --name rhcs-acl-diff-redis -p 127.0.0.1:16382:6379 redis:7.4 >/dev/null
+wait_for_redis rhcs-acl-diff-redis
+python3 scripts/acl_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16382
+step "Redis 7.4 RESP3 and client-tracking differential"
+docker run -d --name rhcs-resp3-diff-redis -p 127.0.0.1:16384:6379 redis:7.4 >/dev/null
+wait_for_redis rhcs-resp3-diff-redis
+python3 scripts/resp3_tracking_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16384
+./target/release/kvbench --addr 127.0.0.1:16379 --conns 8 --requests 20000
 step "three-node cluster routing and Redis CLI smoke"
 docker run -d --entrypoint kvd --network host --name rhcs-cluster-a -v rhcs-cluster-a-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16400 --metrics "" --dir /data --cluster-enabled >/dev/null
 docker run -d --entrypoint kvd --network host --name rhcs-cluster-b -v rhcs-cluster-b-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16401 --metrics "" --dir /data --cluster-enabled >/dev/null

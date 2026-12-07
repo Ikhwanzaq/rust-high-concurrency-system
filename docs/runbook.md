@@ -13,6 +13,9 @@
 | `--max-clients` | 10000 | Also check `ulimit -n` is higher |
 | `--max-bulk` | 16 MiB | Largest value/argument |
 | `--idle-timeout` | 0 (off) | Seconds |
+| `--lua-time-limit` | 5000 | Milliseconds before `SCRIPT KILL` is available for a running script |
+| `--lua-maxmemory` | 64 MiB | Per-worker Lua VM memory limit |
+| `--tracking-table-max-keys` | 1000000 | Maximum retained tracked keys, divided across shards |
 | `--shutdown-grace` | 5 | Seconds to drain on SIGTERM |
 | `--dir` | unset (memory only) | Data directory; enables persistence and recovery at startup |
 | `--appendonly` | `yes` | `no`: snapshots only (`--snapshot-interval`, `BGSAVE`, shutdown) |
@@ -52,6 +55,8 @@ Logging: `RUST_LOG=debug` (default `info`).
 | `kv_repl_link_drops_total` | rate > 0 | Flapping link, or the follower keeps falling out of the backlog |
 | `kv_repl_full_syncs_total` | rising without restarts | Backlog too small for the write rate: raise `--repl-backlog-size` |
 | `kv_repl_connected_replicas` | below the expected count on the leader | A follower is gone |
+| `client_tracking_disconnects_total` | rate > 0 | A tracked client stopped consuming invalidation pushes; investigate its read loop or disconnect behavior |
+| `client_tracking_tracked_keys` / `client_tracking_table_bytes` | sustained growth toward configured capacity | Tracking table size and estimated memory; raise the bound or reduce cache key cardinality if evictions are frequent |
 | leader `master_repl_offset` minus follower `kv_repl_leader_offset` | growing | Follower cannot keep up (`INFO` on the leader shows `lag_bytes` per follower) |
 | `kv_repl_is_replica`, `kv_repl_partial_syncs_total` | — | Informational |
 | `kv_pubsub_channels`, `kv_pubsub_patterns` | — | Active local Pub/Sub channel and pattern counts |
@@ -60,6 +65,22 @@ Logging: `RUST_LOG=debug` (default `info`).
 
 ## Operations
 
+- **ACLs**: use `--requirepass` for a single default-user password or `--aclfile /etc/kvd/users.acl`
+  for Redis ACL `user` lines. `ACL SAVE` persists a complete file via temp-file/fsync/rename;
+  `ACL LOAD` replaces users only after the whole file parses. Treat the file and command channel as
+  secrets: passwords are stored as SHA-256 hashes, while `ACL LOG` records denied actions. ACL state
+  is node-local, so distribute changes to every cluster node. Followers authenticate with
+  `--masteruser`/`--masterauth`; `kvd-cluster --user <user> --pass <pass>` authenticates its admin
+  connections, and `MIGRATE ... AUTH2 <user> <pass>` authenticates migration targets. Pub/Sub
+  channel patterns are stored but not enforced until Pub/Sub is integrated.
+- **RESP3 and tracking**: connections default to RESP2; send `HELLO 3` before enabling
+  `CLIENT TRACKING ON`. `BCAST PREFIX p` invalidates matching writes without retaining per-key
+  registrations. `OPTIN`/`OPTOUT` can be paired with `CLIENT CACHING YES|NO` for one-command
+  control. `NOLOOP` suppresses notifications caused by the same client. `CLIENT GETREDIR` returns
+  `-1`; `REDIRECT` is not supported until Pub/Sub channel `#6` is implemented. Flush-all delivers
+  an `invalidate` push with a null key array. If the tracking table reaches its configured limit,
+  entries are evicted with invalidations; a full push queue disconnects the client and increments
+  `client_tracking_disconnects_total`.
 - **Hashes**: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HLEN`, `HEXISTS`, `HGETALL`,
   `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`, and `HINCRBYFLOAT` operate on one hash key. A hash is
   one eviction victim; field storage is included in the shard budget. String and hash commands
@@ -78,6 +99,19 @@ Logging: `RUST_LOG=debug` (default `info`).
   effects as one AOF/replication record. Queue-time errors dirty the transaction; runtime errors
   are returned per command and do not roll back successful effects. `WATCH` aborts `EXEC` with a
   null array when a watched key changes; retry the whole optimistic operation.
+- **Lua scripts**: `EVAL`/`EVALSHA` hold the shards containing declared `KEYS` for the entire
+  script, using the same lock ordering as `EXEC`; effects are replicated and persisted as one
+  `__TXN` record. In cluster mode, every accessed key must be declared and owned by the receiving
+  node. In non-cluster mode, undeclared keys are permitted only when they hash to a shard already
+  locked by a declared key. `EVAL_RO` and `EVALSHA_RO` reject writes. The sandbox exposes base,
+  table, string, and math only; `cjson`, `cmsgpack`, and `bit` are unsupported. A script exceeding
+  `--lua-time-limit` continues to hold its key shards. Commands touching those shards wait
+  asynchronously and return Redis's `BUSY` error once the script exceeds the limit; commands on
+  unrelated shards continue. The sweeper and metrics renderer skip contended shards. `SCRIPT KILL`
+  can stop a script only before a write, otherwise it returns `UNKILLABLE`. EVAL commands run in a
+  dedicated Lua worker pool and await their result asynchronously. Each worker keeps a warm VM and
+  acquires and releases the script's shard locks. `--lua-threads` sets the pool size and defaults to
+  twice the runtime worker count. Scripts without declared keys do not lock shards.
 - **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s, plus the final
   fsync or snapshot. Without `--dir` data is in memory only and a restart empties the store.
 - **Persistence**: `kvd --dir /var/lib/kvd`. In Docker mount a volume and pass the flag:
@@ -117,6 +151,10 @@ Logging: `RUST_LOG=debug` (default `info`).
 - **Health**: `curl :9121/healthz` or `redis-cli PING`.
 - **Inspect**: `redis-cli INFO`, `redis-cli DBSIZE`.
 - **Load test**: `kvbench --addr host:6379 --conns 50 --pipeline 16`.
+- **Tracking load test**: start metrics, then run
+  `python3 scripts/tracking_bench.py --addr host:6379 --metrics host:9121`; it preloads 100k keys,
+  uses 50 RESP3 tracking clients with pipeline 16, and reports tracked-key count and estimated table
+  bytes.
 - **Static cluster**: start each node with `--cluster-enabled --dir <node-dir>`, then run
   `kvd-cluster create host-a:6379 host-b:6379 host-c:6379`. Use
   `kvd-cluster reshard --seed host-a:6379 --from <node-id> --to <node-id> --slots N` to move slots,
