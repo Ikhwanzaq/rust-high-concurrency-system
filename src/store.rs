@@ -684,7 +684,11 @@ impl MigrationFence<'_> {
     pub fn delete(&self, now: Instant) -> bool {
         let mut shard = self.store.lock(&self.key);
         let mut sink = EffectSink::Journal;
-        shard.del_key(self.store, &self.key, now, &mut sink)
+        let deleted = shard.del_key(self.store, &self.key, now, &mut sink);
+        if deleted {
+            sink.del(self.store, std::slice::from_ref(&self.key));
+        }
+        deleted
     }
 }
 
