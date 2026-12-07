@@ -70,6 +70,11 @@ python3 -c 'import sys; assert set(sys.stdin.read().splitlines()) == {"rhcs:scan
 step "Redis 7.4 Set and collection SCAN differential"
 docker run -d --name rhcs-sets-diff-redis -p 127.0.0.1:16385:6379 redis:7.4 >/dev/null
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16385) 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 50); do
+  [[ $(docker exec rhcs-sets-diff-redis redis-cli ping 2>/dev/null) == PONG ]] && break
+  sleep 0.1
+done
+[[ $(docker exec rhcs-sets-diff-redis redis-cli ping 2>/dev/null) == PONG ]]
 python3 scripts/sets_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16385
 step "Redis 7.4 sorted-set TCP differential"
 docker run -d --name rhcs-zset-diff-redis -p 127.0.0.1:16380:6379 redis:7.4 >/dev/null
