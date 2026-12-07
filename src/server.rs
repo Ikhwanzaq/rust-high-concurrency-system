@@ -52,6 +52,7 @@ pub struct Config {
     pub shards: usize,
     pub maxmemory: usize,
     pub eviction: Eviction,
+    pub tracking_table_max_keys: usize,
     pub max_clients: usize,
     pub limits: Limits,
     /// Unparsed input allowed per connection before it is closed.
@@ -87,6 +88,7 @@ impl Default for Config {
             shards: (cores * 16).next_power_of_two(),
             maxmemory: 0,
             eviction: Eviction::NoEviction,
+            tracking_table_max_keys: 1_000_000,
             max_clients: 10_000,
             limits: Limits::default(),
             max_query_buffer: 64 << 20,
@@ -157,11 +159,12 @@ impl Server {
             None
         };
         let journal = Arc::new(Journal::new());
-        let mut store = Store::with_journal_and_limits(
+        let mut store = Store::with_journal_and_tracking_limit(
             cfg.shards,
             journal.clone(),
             cfg.maxmemory,
             cfg.eviction,
+            cfg.tracking_table_max_keys,
         );
         if cluster.is_some() {
             store.enable_cluster_index();
@@ -346,6 +349,7 @@ async fn connection(
     let mut wbuf = BytesMut::with_capacity(16 << 10);
     let mut commit = sh.persist.as_ref().map(|p| p.commit());
     let mut client = ConnectionState::new(&sh.store, &sh.acl);
+    let (mut tracking_pushes, mut tracking_disconnect) = client.take_tracking_receivers();
     let client_info = sock
         .peer_addr()
         .map(|addr| format!("addr={addr}"))
@@ -428,16 +432,20 @@ async fn connection(
                         }
                     }
                     loop {
-                        let event = if args[0].eq_ignore_ascii_case(b"MIGRATE") {
-                            tokio::select! {
-                                _ = stop.changed() => 0,
-                                _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally, &mut client) => 2,
-                            }
-                        } else {
-                            tokio::select! {
-                                _ = stop.changed() => 0,
-                                _ = acl_changes.changed() => 1,
-                                _ = execute_blocking(&args, &cx, &mut wbuf, &mut tally, &mut client) => 2,
+                        let event = {
+                            let mut writer =
+                                resp::ProtocolWriter::new(&mut wbuf, client.protocol());
+                            if args[0].eq_ignore_ascii_case(b"MIGRATE") {
+                                tokio::select! {
+                                    _ = stop.changed() => 0,
+                                    _ = execute_blocking(&args, &cx, &mut writer, &mut tally, &mut client) => 2,
+                                }
+                            } else {
+                                tokio::select! {
+                                    _ = stop.changed() => 0,
+                                    _ = acl_changes.changed() => 1,
+                                    _ = execute_blocking(&args, &cx, &mut writer, &mut tally, &mut client) => 2,
+                                }
                             }
                         };
                         match event {
@@ -493,18 +501,20 @@ async fn connection(
                         }
                     }
                     let outcome = if !client.in_multi() && is_eval_command(&args) {
+                        let mut writer = resp::ProtocolWriter::new(&mut wbuf, client.protocol());
                         execute_script_offloaded(
                             args,
                             shared.clone(),
                             cfg.lua_time_limit,
                             cfg.lua_maxmemory,
-                            &mut wbuf,
+                            &mut writer,
                             &mut tally,
                             &mut client,
                         )
                         .await
                     } else {
-                        execute(&args, &cx, &mut wbuf, &mut tally, &mut client)
+                        let mut writer = resp::ProtocolWriter::new(&mut wbuf, client.protocol());
+                        execute(&args, &cx, &mut writer, &mut tally, &mut client)
                     };
                     if outcome == Outcome::Close {
                         close = true;
@@ -584,6 +594,33 @@ async fn connection(
         let read = tokio::select! {
             biased;
             _ = stop.changed() => break,
+            changed = tracking_disconnect.changed() => {
+                if changed.is_ok() && *tracking_disconnect.borrow() {
+                    break;
+                }
+                continue;
+            }
+            Some(push) = tracking_pushes.recv() => {
+                let mut writer = resp::ProtocolWriter::new(&mut wbuf, client.protocol());
+                resp::push(&mut writer, 2);
+                resp::bulk(&mut writer, b"invalidate");
+                if push.all {
+                    resp::null_array(&mut writer);
+                } else {
+                    resp::array_len(&mut writer, push.keys.len());
+                    for key in &push.keys {
+                        resp::bulk(&mut writer, key);
+                    }
+                }
+                m.batches_total.fetch_add(1, Relaxed);
+                m.bytes_written_total.fetch_add(wbuf.len() as u64, Relaxed);
+                match timeout(cfg.write_timeout, sock.write_all(&wbuf)).await {
+                    Ok(Ok(())) => {}
+                    _ => break,
+                }
+                wbuf.clear();
+                continue;
+            }
             r = with_timeout(cfg.idle_timeout, sock.read_buf(&mut rbuf)) => r,
         };
         match read {

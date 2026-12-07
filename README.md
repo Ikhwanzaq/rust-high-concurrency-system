@@ -1,7 +1,8 @@
 # rust-high-concurrency-system
 
-`kvd`: a sharded, Redis-compatible (RESP2) in-memory key-value server on tokio. Works with
-`redis-cli`, `redis-benchmark` and any Redis client for the supported commands, uses every core,
+`kvd`: a sharded, Redis-compatible in-memory key-value server on tokio. RESP2 is the connection
+default; `HELLO 3` negotiates RESP3. It works with `redis-cli`, `redis-benchmark` and any Redis
+client for the supported commands, uses every core,
 and stays well-behaved under hostile load: bounded memory per connection, backpressure on slow
 consumers, connection limits, and a graceful shutdown that answers every command it executed.
 
@@ -132,12 +133,28 @@ cargo run --release -- --dir ./data               # + AOF and snapshots, recover
 cargo run --release -- --bind 127.0.0.1:6380 --metrics "" --replicaof 127.0.0.1:6379   # follower
 redis-cli SET k v EX 10 && redis-cli TTL k
 cargo run --release -- --maxmemory 256mb --maxmemory-policy allkeys-lru
+cargo run --release -- --tracking-table-max-keys 1000000
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
 cargo run --release -- --dir ./node-a --cluster-enabled --bind 127.0.0.1:6379
 cargo run --release --bin kvd-cluster -- create 127.0.0.1:6379 127.0.0.1:6380 127.0.0.1:6381
 ./ci/local.sh            # merge gate: fmt, clippy, tests, docker build + SIGTERM smoke, links
 ./ci/local.sh --bench    # also the kvd vs Redis comparison
 ```
+
+## RESP3 and client-side caching
+
+Connections start in RESP2. Use `HELLO 3` to select RESP3; its maps, sets, doubles, booleans,
+nulls, and pushes are encoded natively, while RESP2 commands retain their existing reply shapes.
+RESP3 changes supported shape-sensitive replies such as `HGETALL`, `CONFIG GET`, sorted-set scores,
+`XREAD`, and `XINFO`.
+
+`CLIENT TRACKING ON` registers keys read by the connection. Writes, expiry, eviction, flushes,
+transactions, scripts, and follower-applied changes send RESP3 `invalidate` pushes. `BCAST` can
+limit invalidations to `PREFIX` values; `OPTIN`/`OPTOUT` and `CLIENT CACHING YES|NO` control the
+next command, and `NOLOOP` suppresses the writer's own notification. Tracking is bounded by
+`--tracking-table-max-keys` (default 1,000,000); evicted tracking entries are invalidated so
+clients do not retain stale cache values. `REDIRECT` is explicitly unsupported until Pub/Sub
+channel `#6` exists.
 
 Docker: `docker build -t kvd . && docker run -p 6379:6379 -p 9121:9121 kvd`.
 For an isolated three-node static cluster, use `docker compose --profile cluster up`; the

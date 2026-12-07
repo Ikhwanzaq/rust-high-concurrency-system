@@ -22,8 +22,8 @@ compiled function and invalidates local functions after `SCRIPT FLUSH`.
 `EVAL`, `EVALSHA`, their read-only forms, and `SCRIPT LOAD|EXISTS|FLUSH|KILL` share Redis reply
 conversions. `redis.call` and `redis.pcall` invoke the same transaction command executor used by
 `EXEC`; each nested command is validated and checked against the invoking user's ACL.
-`redis.setresp(3)` is accepted like Redis 7.4, but RESP3-specific wire encodings are not
-implemented; replies remain RESP2.
+`redis.setresp(3)` selects the RESP3 Lua conversion rules described in
+[ADR-0016](0016-resp3-client-tracking.md).
 
 A script holds the sorted, deduplicated shard locks for its declared `KEYS` for the full execution.
 Its effects are buffered in one transaction and journaled as one `__TXN` record; followers apply

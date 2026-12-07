@@ -18,7 +18,8 @@ use std::collections::hash_map::RandomState;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,6 +30,7 @@ use tokio::sync::{oneshot, Notify};
 use crate::cluster::key_slot;
 use crate::journal::{clock, Effect, Journal};
 use crate::stream::{AddError, Consumer, Group, Pending, Stream, StreamId, StreamIdSpec};
+use crate::tracking::{Options as TrackingOptions, PushFrame, TrackingHub};
 use crate::zset::{ZAddOptions, ZAddResult, ZSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -266,10 +268,13 @@ struct Shard {
     migrations: HashMap<Bytes, MigrationKeyState>,
     blocked: HashMap<Bytes, VecDeque<Arc<ListWaiter>>>,
     slot_keys: Option<HashMap<u16, HashSet<Bytes>>>,
+    tracking_active: Arc<AtomicUsize>,
+    pending_invalidations: Vec<Bytes>,
+    pending_tracking_flush: bool,
 }
 
 impl Shard {
-    fn new(rng: u64) -> Shard {
+    fn new(rng: u64, tracking_active: Arc<AtomicUsize>) -> Shard {
         Shard {
             map: HashMap::new(),
             keys: Vec::new(),
@@ -281,12 +286,15 @@ impl Shard {
             migrations: HashMap::new(),
             blocked: HashMap::new(),
             slot_keys: None,
+            tracking_active,
+            pending_invalidations: Vec::new(),
+            pending_tracking_flush: false,
         }
     }
 
     fn bump_watch(&mut self, key: &[u8]) {
-        if self.watches.is_empty() {
-            return;
+        if self.tracking_active.load(Relaxed) != 0 {
+            self.pending_invalidations.push(Bytes::copy_from_slice(key));
         }
         if let Some(slot) = self.watches.get_mut(key) {
             slot.version = slot.version.wrapping_add(1);
@@ -457,6 +465,20 @@ impl Shard {
     }
 
     fn clear(&mut self) {
+        if self.tracking_active.load(Relaxed) != 0 {
+            self.pending_tracking_flush = true;
+        }
+        self.clear_data();
+    }
+
+    fn clear_partial(&mut self) {
+        if self.tracking_active.load(Relaxed) != 0 {
+            self.pending_invalidations.extend(self.map.keys().cloned());
+        }
+        self.clear_data();
+    }
+
+    fn clear_data(&mut self) {
         if let Some(slot_keys) = self.slot_keys.as_mut() {
             slot_keys.clear();
         }
@@ -468,6 +490,13 @@ impl Shard {
         for slot in self.watches.values_mut() {
             slot.version = slot.version.wrapping_add(1);
         }
+    }
+
+    fn take_tracking_changes(&mut self) -> (Vec<Bytes>, bool) {
+        (
+            std::mem::take(&mut self.pending_invalidations),
+            std::mem::take(&mut self.pending_tracking_flush),
+        )
     }
 
     fn eligible_access(
@@ -652,6 +681,7 @@ pub struct Store {
     blocked_served_total: AtomicU64,
     blocked_timeouts_total: AtomicU64,
     cluster_index_enabled: bool,
+    tracking: TrackingHub,
 }
 
 struct MigrationKeyState {
@@ -850,9 +880,13 @@ fn try_stream_read(
                     let last_delivered = entries
                         .last()
                         .map_or(group_state.last_delivered, |(id, _)| *id);
-                    let entries_read = group_state
-                        .entries_read
-                        .map(|current| current.saturating_add(entries.len() as u64));
+                    let entries_read = group_state.entries_read_after_delivery(
+                        entries.len(),
+                        last_delivered,
+                        stream.entries_added,
+                        stream.last_id,
+                        stream.max_deleted_id,
+                    );
                     Ok((entries, last_delivered, entries_read))
                 })??;
                 if read.0.is_empty() {
@@ -3005,11 +3039,11 @@ impl Store {
     }
 
     pub fn with_limits(shards: usize, maxmemory: usize, eviction: Eviction) -> Store {
-        Self::with_components(shards, maxmemory, eviction, None)
+        Self::with_components(shards, maxmemory, eviction, None, 1_000_000)
     }
 
     pub fn with_journal(shards: usize, journal: Arc<Journal>) -> Store {
-        Self::with_components(shards, 0, Eviction::NoEviction, Some(journal))
+        Self::with_components(shards, 0, Eviction::NoEviction, Some(journal), 1_000_000)
     }
 
     pub fn with_journal_and_limits(
@@ -3018,7 +3052,23 @@ impl Store {
         maxmemory: usize,
         eviction: Eviction,
     ) -> Store {
-        Self::with_components(shards, maxmemory, eviction, Some(journal))
+        Self::with_components(shards, maxmemory, eviction, Some(journal), 1_000_000)
+    }
+
+    pub fn with_journal_and_tracking_limit(
+        shards: usize,
+        journal: Arc<Journal>,
+        maxmemory: usize,
+        eviction: Eviction,
+        tracking_table_max_keys: usize,
+    ) -> Store {
+        Self::with_components(
+            shards,
+            maxmemory,
+            eviction,
+            Some(journal),
+            tracking_table_max_keys,
+        )
     }
 
     fn with_components(
@@ -3026,15 +3076,18 @@ impl Store {
         maxmemory: usize,
         eviction: Eviction,
         journal: Option<Arc<Journal>>,
+        tracking_table_max_keys: usize,
     ) -> Store {
         let n = shards.max(1).next_power_of_two();
         let hasher = RandomState::new();
         let budget = (maxmemory > 0).then_some(maxmemory / n);
+        let tracking = TrackingHub::new(n, tracking_table_max_keys);
+        let tracking_active = tracking.active_counter();
         Store {
             shards: (0..n)
                 .map(|i| {
                     Padded(
-                        Mutex::new(Shard::new(hasher.hash_one(i))),
+                        Mutex::new(Shard::new(hasher.hash_one(i), tracking_active.clone())),
                         AtomicU64::new(0),
                         Notify::new(),
                     )
@@ -3052,6 +3105,7 @@ impl Store {
             blocked_served_total: AtomicU64::new(0),
             blocked_timeouts_total: AtomicU64::new(0),
             cluster_index_enabled: false,
+            tracking,
         }
     }
 
@@ -3067,6 +3121,53 @@ impl Store {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    pub fn tracking_register(
+        &self,
+        id: u64,
+        options: TrackingOptions,
+        sender: tokio::sync::mpsc::Sender<PushFrame>,
+        disconnect: tokio::sync::watch::Sender<bool>,
+    ) {
+        self.tracking.register(id, options, sender, disconnect);
+    }
+
+    pub fn tracking_unregister(&self, id: u64) {
+        self.tracking.unregister(id);
+    }
+
+    pub fn track_read(&self, id: u64, key: &[u8]) {
+        self.tracking.track_read(id, self.shard_of(key), key);
+    }
+
+    pub fn tracking_disconnects_total(&self) -> u64 {
+        self.tracking.disconnects_total()
+    }
+
+    pub fn tracking_table_max_keys(&self) -> usize {
+        self.tracking.table_limit()
+    }
+
+    pub fn tracking_table_entries(&self) -> usize {
+        self.tracking.table_entries()
+    }
+
+    pub fn tracking_table_memory_bytes(&self) -> usize {
+        self.tracking.table_memory_bytes()
+    }
+
+    fn finish_tracking_changes(&self, shard: usize, keys: Vec<Bytes>, flush: bool) {
+        if flush {
+            self.tracking.invalidate_all();
+        } else if !keys.is_empty() {
+            let mut unique = HashSet::with_capacity(keys.len());
+            let keys = keys
+                .into_iter()
+                .filter(|key| unique.insert(key.clone()))
+                .collect::<Vec<_>>();
+            self.tracking.invalidate(shard, &keys);
+        }
     }
 
     pub fn script_owner_for_key(&self, key: &[u8]) -> u64 {
@@ -3457,8 +3558,13 @@ impl Store {
         }
     }
 
-    fn lock(&self, key: &[u8]) -> MutexGuard<'_, Shard> {
-        self.shards[self.shard_of(key)].0.lock()
+    fn lock(&self, key: &[u8]) -> ShardGuard<'_> {
+        let index = self.shard_of(key);
+        ShardGuard {
+            store: self,
+            index,
+            guard: Some(self.shards[index].0.lock()),
+        }
     }
 
     pub fn watch(&self, key: &[u8]) -> WatchToken {
@@ -3491,7 +3597,11 @@ impl Store {
             .iter()
             .map(|&i| (i, self.shards[i].0.lock()))
             .collect();
-        Multi { idx, guards }
+        Multi {
+            store: self,
+            idx,
+            guards,
+        }
     }
 
     /// Locks all distinct key shards in ascending order, or every shard when
@@ -3511,7 +3621,11 @@ impl Store {
             .collect();
         Txn {
             store: self,
-            locked: Multi { idx, guards },
+            locked: Multi {
+                store: self,
+                idx,
+                guards,
+            },
             effects: Vec::new(),
         }
     }
@@ -4585,6 +4699,8 @@ impl Store {
         for s in all.iter_mut() {
             s.clear();
         }
+        drop(all);
+        self.tracking.invalidate_all();
     }
 
     pub fn flush_checked(&self) -> Result<(), StoreError> {
@@ -4602,6 +4718,8 @@ impl Store {
         for shard in all.iter_mut() {
             shard.clear();
         }
+        drop(all);
+        self.tracking.invalidate_all();
         Ok(())
     }
 
@@ -4612,7 +4730,7 @@ impl Store {
             return 0;
         }
         let mut removed = 0;
-        for s in self.shards.iter() {
+        for (index, s) in self.shards.iter().enumerate() {
             let Some(mut s) = s.0.try_lock() else {
                 continue;
             };
@@ -4629,6 +4747,9 @@ impl Store {
                     removed += 1;
                 }
             }
+            let (keys, flush) = s.take_tracking_changes();
+            drop(s);
+            self.finish_tracking_changes(index, keys, flush);
         }
         self.expired.fetch_add(removed as u64, Relaxed);
         removed
@@ -4858,8 +4979,7 @@ impl Store {
         key: &[u8],
         now: Instant,
     ) -> Result<Option<(Value, Option<u64>)>, StoreError> {
-        let shard_id = self.shard_of(key);
-        let mut shard = self.shards[shard_id].0.lock();
+        let mut shard = self.lock(key);
         let mut sink = EffectSink::Journal;
         let Some(entry) = shard.live(key, now, self, &mut sink) else {
             return Ok(None);
@@ -5075,7 +5195,37 @@ impl Store {
     }
 }
 
+struct ShardGuard<'a> {
+    store: &'a Store,
+    index: usize,
+    guard: Option<MutexGuard<'a, Shard>>,
+}
+
+impl Deref for ShardGuard<'_> {
+    type Target = Shard;
+
+    fn deref(&self) -> &Self::Target {
+        self.guard.as_deref().expect("shard guard is present")
+    }
+}
+
+impl DerefMut for ShardGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.guard.as_deref_mut().expect("shard guard is present")
+    }
+}
+
+impl Drop for ShardGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.guard.take().expect("shard guard is present");
+        let (keys, flush) = guard.take_tracking_changes();
+        drop(guard);
+        self.store.finish_tracking_changes(self.index, keys, flush);
+    }
+}
+
 struct Multi<'a> {
+    store: &'a Store,
     idx: Vec<usize>,
     guards: Vec<(usize, MutexGuard<'a, Shard>)>,
 }
@@ -5093,6 +5243,31 @@ impl Multi<'_> {
             .binary_search_by_key(&want, |(i, _)| *i)
             .expect("locked");
         &mut self.guards[at].1
+    }
+}
+
+impl Drop for Multi<'_> {
+    fn drop(&mut self) {
+        let changes = self
+            .guards
+            .iter_mut()
+            .map(|(index, shard)| {
+                let (keys, flush) = shard.take_tracking_changes();
+                (*index, keys, flush)
+            })
+            .collect::<Vec<_>>();
+        let guards = std::mem::take(&mut self.guards);
+        drop(guards);
+        if changes.iter().any(|(_, _, flush)| *flush) {
+            self.store.tracking.invalidate_all();
+        } else {
+            self.store.tracking.invalidate_many(
+                changes
+                    .into_iter()
+                    .map(|(index, keys, _)| (index, keys))
+                    .collect(),
+            );
+        }
     }
 }
 
@@ -5317,10 +5492,6 @@ impl Txn<'_> {
         let Value::Stream(stream) = &mut entry.val else {
             unreachable!("stream type changed under its shard lock");
         };
-        let entries_read = entries_read.or_else(|| {
-            (stream.max_deleted_id == StreamId::ZERO)
-                .then(|| stream.entries.range(..=id).count() as u64)
-        });
         stream.groups.insert(
             group_name.clone(),
             Group {
@@ -6833,7 +7004,7 @@ impl Txn<'_> {
                     for (index, shard) in &mut self.locked.guards {
                         if indices.contains(index) {
                             keys.extend(shard.map.keys().cloned());
-                            shard.clear();
+                            shard.clear_partial();
                         }
                     }
                     if !keys.is_empty() {
@@ -7686,7 +7857,10 @@ mod tests {
     #[test]
     fn sampled_lru_falls_back_when_draws_miss_the_only_eligible_key() {
         let now = Instant::now();
-        let mut shard = Shard::new(6);
+        let mut shard = Shard::new(
+            6,
+            std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
         for i in 0..10 {
             shard.insert(b(&format!("k{i:02}")), Value::Str(b("v")), None, now);
         }

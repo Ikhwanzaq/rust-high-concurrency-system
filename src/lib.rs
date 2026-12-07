@@ -18,4 +18,5 @@ pub mod scripting;
 pub mod server;
 pub mod store;
 pub mod stream;
+pub mod tracking;
 pub mod zset;

@@ -74,6 +74,27 @@ pub struct Group {
     pub consumers: BTreeMap<Bytes, Consumer>,
 }
 
+impl Group {
+    pub fn entries_read_after_delivery(
+        &self,
+        count: usize,
+        last_delivered: StreamId,
+        entries_added: u64,
+        stream_last_id: StreamId,
+        max_deleted_id: StreamId,
+    ) -> Option<u64> {
+        if let Some(entries_read) = self.entries_read {
+            Some(entries_read.saturating_add(count as u64))
+        } else if self.last_delivered == StreamId::ZERO {
+            Some(count as u64)
+        } else if last_delivered == stream_last_id && max_deleted_id == StreamId::ZERO {
+            Some(entries_added)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Stream {
     pub entries: BTreeMap<StreamId, Box<[(Bytes, Bytes)]>>,

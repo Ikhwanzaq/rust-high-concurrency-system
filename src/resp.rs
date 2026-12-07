@@ -1,4 +1,4 @@
-//! RESP2 request parsing and reply encoding.
+//! RESP request parsing and reply encoding.
 //!
 //! Requests are parsed in place from the connection's read buffer: a complete
 //! frame is split off and frozen once, and every argument is a `Bytes` slice of
@@ -6,6 +6,55 @@
 //! `Ok(None)` and leaves the buffer untouched.
 
 use bytes::{BufMut, Bytes, BytesMut};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Resp2,
+    Resp3,
+}
+
+pub trait ReplyOutput: Send {
+    fn buffer(&mut self) -> &mut BytesMut;
+    fn protocol(&self) -> Protocol;
+    fn set_protocol(&mut self, protocol: Protocol);
+}
+
+impl ReplyOutput for BytesMut {
+    fn buffer(&mut self) -> &mut BytesMut {
+        self
+    }
+
+    fn protocol(&self) -> Protocol {
+        Protocol::Resp2
+    }
+
+    fn set_protocol(&mut self, _: Protocol) {}
+}
+
+pub struct ProtocolWriter<'a> {
+    buffer: &'a mut BytesMut,
+    protocol: Protocol,
+}
+
+impl<'a> ProtocolWriter<'a> {
+    pub fn new(buffer: &'a mut BytesMut, protocol: Protocol) -> ProtocolWriter<'a> {
+        ProtocolWriter { buffer, protocol }
+    }
+}
+
+impl ReplyOutput for ProtocolWriter<'_> {
+    fn buffer(&mut self) -> &mut BytesMut {
+        self.buffer
+    }
+
+    fn protocol(&self) -> Protocol {
+        self.protocol
+    }
+
+    fn set_protocol(&mut self, protocol: Protocol) {
+        self.protocol = protocol;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
@@ -160,41 +209,110 @@ pub fn encode_command<A: AsRef<[u8]>>(out: &mut BytesMut, args: &[A]) {
     }
 }
 
-pub fn simple(out: &mut BytesMut, s: &str) {
+pub fn simple(out: &mut (impl ReplyOutput + ?Sized), s: &str) {
+    let out = out.buffer();
     out.reserve(s.len() + 3);
     out.put_u8(b'+');
     out.put_slice(s.as_bytes());
     out.put_slice(b"\r\n");
 }
 
-pub fn error(out: &mut BytesMut, s: &str) {
+pub fn error(out: &mut (impl ReplyOutput + ?Sized), s: &str) {
+    let out = out.buffer();
     out.reserve(s.len() + 3);
     out.put_u8(b'-');
     out.put_slice(s.as_bytes());
     out.put_slice(b"\r\n");
 }
 
-pub fn int(out: &mut BytesMut, n: i64) {
-    header(out, b':', n);
+pub fn int(out: &mut (impl ReplyOutput + ?Sized), n: i64) {
+    header(out.buffer(), b':', n);
 }
 
-pub fn bulk(out: &mut BytesMut, b: &[u8]) {
+pub fn bulk(out: &mut (impl ReplyOutput + ?Sized), b: &[u8]) {
+    let out = out.buffer();
     header(out, b'$', b.len() as i64);
     out.reserve(b.len() + 2);
     out.put_slice(b);
     out.put_slice(b"\r\n");
 }
 
-pub fn null(out: &mut BytesMut) {
-    out.put_slice(b"$-1\r\n");
+pub fn null(out: &mut (impl ReplyOutput + ?Sized)) {
+    match out.protocol() {
+        Protocol::Resp2 => out.buffer().put_slice(b"$-1\r\n"),
+        Protocol::Resp3 => out.buffer().put_slice(b"_\r\n"),
+    }
 }
 
-pub fn null_array(out: &mut BytesMut) {
-    out.put_slice(b"*-1\r\n");
+pub fn null_array(out: &mut (impl ReplyOutput + ?Sized)) {
+    match out.protocol() {
+        Protocol::Resp2 => out.buffer().put_slice(b"*-1\r\n"),
+        Protocol::Resp3 => out.buffer().put_slice(b"_\r\n"),
+    }
 }
 
-pub fn array_len(out: &mut BytesMut, n: usize) {
-    header(out, b'*', n as i64);
+pub fn array_len(out: &mut (impl ReplyOutput + ?Sized), n: usize) {
+    header(out.buffer(), b'*', n as i64);
+}
+
+pub fn map_len(out: &mut (impl ReplyOutput + ?Sized), n: usize) {
+    match out.protocol() {
+        Protocol::Resp2 => header(out.buffer(), b'*', n.saturating_mul(2) as i64),
+        Protocol::Resp3 => header(out.buffer(), b'%', n as i64),
+    }
+}
+
+pub fn map_len_with_legacy_pairs(out: &mut (impl ReplyOutput + ?Sized), n: usize) {
+    match out.protocol() {
+        Protocol::Resp2 => array_len(out, n),
+        Protocol::Resp3 => header(out.buffer(), b'%', n as i64),
+    }
+}
+
+pub fn map_key_with_legacy_pair(out: &mut (impl ReplyOutput + ?Sized), key: &[u8]) {
+    if out.protocol() == Protocol::Resp2 {
+        array_len(out, 2);
+    }
+    bulk(out, key);
+}
+
+pub fn set_len(out: &mut (impl ReplyOutput + ?Sized), n: usize) {
+    match out.protocol() {
+        Protocol::Resp2 => header(out.buffer(), b'*', n as i64),
+        Protocol::Resp3 => header(out.buffer(), b'~', n as i64),
+    }
+}
+
+pub fn double(out: &mut (impl ReplyOutput + ?Sized), value: f64) {
+    let text = crate::zset::format_score(value);
+    match out.protocol() {
+        Protocol::Resp2 => bulk(out, text.as_bytes()),
+        Protocol::Resp3 => {
+            let out = out.buffer();
+            out.reserve(text.len() + 3);
+            out.put_u8(b',');
+            out.put_slice(text.as_bytes());
+            out.put_slice(b"\r\n");
+        }
+    }
+}
+
+pub fn boolean(out: &mut (impl ReplyOutput + ?Sized), value: bool) {
+    match out.protocol() {
+        Protocol::Resp2 => int(out, i64::from(value)),
+        Protocol::Resp3 => out
+            .buffer()
+            .put_slice(if value { b"#t\r\n" } else { b"#f\r\n" }),
+    }
+}
+
+pub fn push(out: &mut (impl ReplyOutput + ?Sized), n: usize) {
+    let tag = if out.protocol() == Protocol::Resp3 {
+        b'>'
+    } else {
+        b'*'
+    };
+    header(out.buffer(), tag, n as i64);
 }
 
 fn header(out: &mut BytesMut, tag: u8, n: i64) {
@@ -214,6 +332,13 @@ pub enum Reply {
     Int(i64),
     Bulk(Option<Bytes>),
     Array(Option<Vec<Reply>>),
+    Map(Vec<(Reply, Reply)>),
+    Set(Vec<Reply>),
+    Push(Vec<Reply>),
+    Double(String),
+    Boolean(bool),
+    Null,
+    Verbatim(Bytes),
 }
 
 impl Reply {
@@ -268,6 +393,13 @@ fn reply_at(buf: &[u8], pos: &mut usize) -> Result<Option<Reply>, ParseError> {
         b'+' => Reply::Simple(text()),
         b'-' => Reply::Error(text()),
         b':' => Reply::Int(num()?),
+        b',' => Reply::Double(text()),
+        b'#' => match line {
+            b"t" => Reply::Boolean(true),
+            b"f" => Reply::Boolean(false),
+            _ => return Err(ParseError::Protocol("invalid boolean")),
+        },
+        b'_' if line.is_empty() => Reply::Null,
         b'$' => {
             let n = num()?;
             if n < 0 {
@@ -281,10 +413,14 @@ fn reply_at(buf: &[u8], pos: &mut usize) -> Result<Option<Reply>, ParseError> {
                 Reply::Bulk(Some(Bytes::copy_from_slice(&buf[s..e])))
             }
         }
-        b'*' => {
+        b'*' | b'~' | b'>' => {
             let n = num()?;
             if n < 0 {
-                Reply::Array(None)
+                if tag == b'*' {
+                    Reply::Array(None)
+                } else {
+                    return Err(ParseError::Protocol("invalid aggregate length"));
+                }
             } else {
                 let mut v = Vec::with_capacity((n as usize).min(1024));
                 for _ in 0..n {
@@ -293,8 +429,47 @@ fn reply_at(buf: &[u8], pos: &mut usize) -> Result<Option<Reply>, ParseError> {
                         None => return Ok(None),
                     }
                 }
-                Reply::Array(Some(v))
+                match tag {
+                    b'*' => Reply::Array(Some(v)),
+                    b'~' => Reply::Set(v),
+                    b'>' => Reply::Push(v),
+                    _ => unreachable!(),
+                }
             }
+        }
+        b'%' => {
+            let n = num()?;
+            if n < 0 {
+                return Err(ParseError::Protocol("invalid map length"));
+            }
+            let mut v = Vec::with_capacity((n as usize).min(1024));
+            for _ in 0..n {
+                let Some(key) = reply_at(buf, pos)? else {
+                    return Ok(None);
+                };
+                let Some(value) = reply_at(buf, pos)? else {
+                    return Ok(None);
+                };
+                v.push((key, value));
+            }
+            Reply::Map(v)
+        }
+        b'=' => {
+            let n = num()?;
+            if n < 0 {
+                return Err(ParseError::Protocol("invalid verbatim length"));
+            }
+            let n = n as usize;
+            let end = pos.saturating_add(n);
+            if buf.len() < end + 2 {
+                return Ok(None);
+            }
+            if &buf[end..end + 2] != b"\r\n" {
+                return Err(ParseError::Protocol("expected CRLF after verbatim string"));
+            }
+            let value = Bytes::copy_from_slice(&buf[*pos..end]);
+            *pos = end + 2;
+            Reply::Verbatim(value)
         }
         _ => return Err(ParseError::Protocol("unknown reply type")),
     }))
@@ -405,6 +580,57 @@ mod tests {
             got.push(r);
         }
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn resp3_types_roundtrip_and_resp2_degradation() {
+        let mut output = BytesMut::new();
+        {
+            let mut writer = ProtocolWriter::new(&mut output, Protocol::Resp3);
+            map_len(&mut writer, 1);
+            bulk(&mut writer, b"k");
+            set_len(&mut writer, 2);
+            bulk(&mut writer, b"a");
+            bulk(&mut writer, b"b");
+            null(&mut writer);
+            double(&mut writer, 1.25);
+            boolean(&mut writer, true);
+            push(&mut writer, 2);
+            bulk(&mut writer, b"invalidate");
+            bulk(&mut writer, b"k");
+        }
+        let mut got = Vec::new();
+        while let Some(reply) = parse_reply(&mut output).unwrap() {
+            got.push(reply);
+        }
+        assert_eq!(
+            got,
+            vec![
+                Reply::Map(vec![(
+                    Reply::bulk("k"),
+                    Reply::Set(vec![Reply::bulk("a"), Reply::bulk("b")]),
+                )]),
+                Reply::Null,
+                Reply::Double("1.25".into()),
+                Reply::Boolean(true),
+                Reply::Push(vec![Reply::bulk("invalidate"), Reply::bulk("k")]),
+            ]
+        );
+
+        let mut output = BytesMut::new();
+        {
+            let mut writer = ProtocolWriter::new(&mut output, Protocol::Resp2);
+            map_len(&mut writer, 1);
+            bulk(&mut writer, b"k");
+            double(&mut writer, 1.25);
+        }
+        assert_eq!(
+            parse_reply(&mut output).unwrap(),
+            Some(Reply::Array(Some(vec![
+                Reply::bulk("k"),
+                Reply::bulk("1.25"),
+            ])))
+        );
     }
 
     proptest! {

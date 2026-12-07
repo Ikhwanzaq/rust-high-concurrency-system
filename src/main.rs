@@ -26,6 +26,9 @@ struct Args {
     /// Maximum keyspace memory: bytes or a kb/mb/gb suffix (0 = unlimited).
     #[arg(long, default_value = "0", value_parser = parse_maxmemory)]
     maxmemory: usize,
+    /// Maximum tracked keys retained for client-side caching.
+    #[arg(long, default_value_t = 1_000_000)]
+    tracking_table_max_keys: usize,
     /// Eviction policy used when the per-shard memory budget is reached.
     #[arg(long = "maxmemory-policy", value_enum, default_value_t = Eviction::NoEviction)]
     maxmemory_policy: Eviction,
@@ -138,6 +141,7 @@ fn main() -> std::io::Result<()> {
             max_clients: a.max_clients,
             maxmemory: a.maxmemory,
             eviction: a.maxmemory_policy,
+            tracking_table_max_keys: a.tracking_table_max_keys,
             limits: Limits {
                 max_bulk: a.max_bulk,
                 ..Limits::default()
