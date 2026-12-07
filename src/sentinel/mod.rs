@@ -950,8 +950,9 @@ fn select_replica<'a>(
                 && (replica.reachable || now.duration_since(replica.last_seen) <= tolerance)
         })
         .min_by(|a, b| {
-            a.priority
-                .cmp(&b.priority)
+            b.reachable
+                .cmp(&a.reachable)
+                .then_with(|| a.priority.cmp(&b.priority))
                 .then_with(|| b.offset.cmp(&a.offset))
                 .then_with(|| a.run_id.cmp(&b.run_id))
         })
@@ -1808,6 +1809,30 @@ mod tests {
         let selected =
             select_replica(replicas.iter(), now, Duration::from_secs(1), Duration::ZERO).unwrap();
         assert_eq!(selected.run_id, "a");
+    }
+
+    #[test]
+    fn replica_selection_prefers_reachable_over_recently_unreachable() {
+        let now = Instant::now();
+        let replicas = [
+            replica(
+                "127.0.0.1:7001",
+                "127.0.0.1:7001",
+                100,
+                0,
+                now - Duration::from_millis(263),
+                false,
+            ),
+            replica("127.0.0.1:7002", "b", 100, 0, now, true),
+        ];
+        let selected = select_replica(
+            replicas.iter(),
+            now,
+            Duration::from_millis(500),
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(selected.endpoint, "127.0.0.1:7002".parse().unwrap());
     }
 
     #[test]
