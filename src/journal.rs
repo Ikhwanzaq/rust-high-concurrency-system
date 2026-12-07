@@ -94,6 +94,14 @@ pub enum Effect {
         key: Bytes,
         fields: Vec<Bytes>,
     },
+    SAdd {
+        key: Bytes,
+        members: Vec<Bytes>,
+    },
+    SRem {
+        key: Bytes,
+        members: Vec<Bytes>,
+    },
     ZAdd {
         key: Bytes,
         entries: Vec<(Bytes, Bytes)>,
@@ -214,6 +222,7 @@ impl Effect {
             Effect::MSet(pairs) => 1 + 2 * pairs.len(),
             Effect::HSet { fields, .. } => 2 + 2 * fields.len(),
             Effect::HDel { fields, .. } => 2 + fields.len(),
+            Effect::SAdd { members, .. } | Effect::SRem { members, .. } => 2 + members.len(),
             Effect::ZAdd { entries, .. } => 2 + 2 * entries.len(),
             Effect::ZRem { members, .. } => 2 + members.len(),
             Effect::ListPush { values, .. } => 2 + values.len(),
@@ -272,6 +281,20 @@ impl Effect {
                 resp::bulk(out, key);
                 for field in fields {
                     resp::bulk(out, field);
+                }
+            }
+            Effect::SAdd { key, members } | Effect::SRem { key, members } => {
+                resp::bulk(
+                    out,
+                    if matches!(self, Effect::SAdd { .. }) {
+                        b"SADD"
+                    } else {
+                        b"SREM"
+                    },
+                );
+                resp::bulk(out, key);
+                for member in members {
+                    resp::bulk(out, member);
                 }
             }
             Effect::ZAdd { key, entries } => {
@@ -555,6 +578,14 @@ impl Effect {
             (b"HDEL", n) if n >= 3 => Effect::HDel {
                 key: a[1].clone(),
                 fields: a[2..].to_vec(),
+            },
+            (b"SADD", n) if n >= 3 => Effect::SAdd {
+                key: a[1].clone(),
+                members: a[2..].to_vec(),
+            },
+            (b"SREM", n) if n >= 3 => Effect::SRem {
+                key: a[1].clone(),
+                members: a[2..].to_vec(),
             },
             (b"ZADD", n) if n >= 4 && n % 2 == 0 => {
                 let mut entries = Vec::with_capacity((n - 2) / 2);
@@ -1043,6 +1074,34 @@ impl Journal {
             resp::bulk(out, key);
             for field in fields {
                 resp::bulk(out, field);
+            }
+        });
+    }
+
+    pub fn sadd(&self, key: &[u8], members: &[Bytes]) {
+        if members.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            resp::array_len(out, 2 + members.len());
+            resp::bulk(out, b"SADD");
+            resp::bulk(out, key);
+            for member in members {
+                resp::bulk(out, member);
+            }
+        });
+    }
+
+    pub fn srem(&self, key: &[u8], members: &[Bytes]) {
+        if members.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            resp::array_len(out, 2 + members.len());
+            resp::bulk(out, b"SREM");
+            resp::bulk(out, key);
+            for member in members {
+                resp::bulk(out, member);
             }
         });
     }

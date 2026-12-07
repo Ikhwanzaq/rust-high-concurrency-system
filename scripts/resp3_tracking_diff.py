@@ -209,6 +209,16 @@ def normalized_fields(args):
 
 
 def normalized_reply(args, reply):
+    command = str(args[0]).upper() if args else ""
+    if command in ("SMEMBERS", "SINTER", "SUNION", "SDIFF") and isinstance(reply, list):
+        return sorted(reply)
+    if (
+        command == "SSCAN"
+        and isinstance(reply, list)
+        and len(reply) == 2
+        and isinstance(reply[1], list)
+    ):
+        return [reply[0], sorted(reply[1])]
     if len(args) >= 2 and str(args[0]).upper() == "XINFO":
         subcommand = str(args[1]).upper()
         if subcommand == "STREAM" and isinstance(reply, dict):
@@ -285,6 +295,23 @@ RESP3_SHAPE_CASES = {
     "lpop",
     "mget",
     "rpop",
+    "scard",
+    "sadd",
+    "sdiff",
+    "sdiffstore",
+    "sinter",
+    "sintercard",
+    "sinterstore",
+    "sismember",
+    "smembers",
+    "smismember",
+    "smove",
+    "spop",
+    "srandmember",
+    "srem",
+    "sscan",
+    "sunion",
+    "sunionstore",
     "set",
     "zadd",
     "zincrby",
@@ -311,6 +338,69 @@ def run_shape_case(command, compare):
         if not isinstance(reply, dict):
             raise RuntimeError("ACL GETUSER did not return a RESP3 map")
         compare("ACL", "GETUSER", "resp3-missing-user")
+    elif command in {
+        "scard",
+        "sadd",
+        "sdiff",
+        "sdiffstore",
+        "sinter",
+        "sintercard",
+        "sinterstore",
+        "sismember",
+        "smembers",
+        "smismember",
+        "smove",
+        "spop",
+        "srandmember",
+        "srem",
+        "sscan",
+        "sunion",
+        "sunionstore",
+    }:
+        first = f"resp3:{command}:first"
+        second = f"resp3:{command}:second"
+        destination = f"resp3:{command}:destination"
+        compare("SADD", first, "one", "two")
+        compare("SADD", second, "two", "three")
+        if command == "scard":
+            compare("SCARD", first)
+        elif command == "sadd":
+            compare("SADD", first, "three")
+        elif command == "sdiff":
+            compare("SDIFF", first, second)
+        elif command == "sdiffstore":
+            compare("SDIFFSTORE", destination, first, second)
+        elif command == "sinter":
+            compare("SINTER", first, second)
+        elif command == "sintercard":
+            compare("SINTERCARD", "2", first, second, "LIMIT", "1")
+        elif command == "sinterstore":
+            compare("SINTERSTORE", destination, first, second)
+        elif command == "sismember":
+            compare("SISMEMBER", first, "one")
+        elif command == "smembers":
+            compare("SMEMBERS", first)
+        elif command == "smismember":
+            compare("SMISMEMBER", first, "one", "missing")
+        elif command == "smove":
+            compare("SMOVE", first, destination, "one")
+        elif command == "spop":
+            key = f"resp3:{command}:singleton"
+            compare("SADD", key, "only")
+            compare("SPOP", key, "1")
+        elif command == "srandmember":
+            key = f"resp3:{command}:singleton"
+            compare("SADD", key, "only")
+            compare("SRANDMEMBER", key, "1")
+            compare("SRANDMEMBER", key, "-3")
+        elif command == "srem":
+            compare("SREM", first, "two")
+        elif command == "sscan":
+            compare("SSCAN", first, "0", "COUNT", "10")
+        elif command == "sunion":
+            compare("SUNION", first, second)
+        else:
+            compare("SUNIONSTORE", destination, first, second)
     elif command == "client":
         compare("CLIENT", "GETNAME")
         compare("CLIENT", "TRACKING", "ON")
