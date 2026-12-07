@@ -94,8 +94,9 @@ Logging: `RUST_LOG=debug` (default `info`).
   asynchronously and return Redis's `BUSY` error once the script exceeds the limit; commands on
   unrelated shards continue. The sweeper and metrics renderer skip contended shards. `SCRIPT KILL`
   can stop a script only before a write, otherwise it returns `UNKILLABLE`. EVAL commands run in a
-  bounded Tokio blocking pool and await their result asynchronously. The worker acquires and
-  releases the script's shard locks. Scripts without declared keys do not lock shards.
+  dedicated Lua worker pool and await their result asynchronously. Each worker keeps a warm VM and
+  acquires and releases the script's shard locks. `--lua-threads` sets the pool size and defaults to
+  twice the runtime worker count. Scripts without declared keys do not lock shards.
 - **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s, plus the final
   fsync or snapshot. Without `--dir` data is in memory only and a restart empties the store.
 - **Persistence**: `kvd --dir /var/lib/kvd`. In Docker mount a volume and pass the flag:

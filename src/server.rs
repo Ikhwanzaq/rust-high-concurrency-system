@@ -72,11 +72,15 @@ pub struct Config {
     pub acl: AclConfig,
     pub lua_time_limit: Duration,
     pub lua_maxmemory: usize,
+    pub lua_threads: usize,
 }
 
 impl Default for Config {
     fn default() -> Self {
         let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let runtime_workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .max(2);
         Config {
             addr: ([127, 0, 0, 1], 6379).into(),
             metrics_addr: None,
@@ -98,6 +102,7 @@ impl Default for Config {
             acl: AclConfig::default(),
             lua_time_limit: Duration::from_millis(5000),
             lua_maxmemory: 64 << 20,
+            lua_threads: runtime_workers.saturating_mul(2),
         }
     }
 }
@@ -110,6 +115,7 @@ pub struct Shared {
     pub repl: Replication,
     pub cluster: Option<Arc<ClusterState>>,
     pub acl: Acl,
+    pub lua_threads: usize,
 }
 
 pub struct Server {
@@ -194,6 +200,7 @@ impl Server {
             persist,
             cluster,
             acl,
+            lua_threads: cfg.lua_threads,
         });
         Ok(Server {
             listener,

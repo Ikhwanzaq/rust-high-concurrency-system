@@ -2,7 +2,8 @@
 
 use std::cell::Cell;
 use std::future::Future;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
@@ -67,6 +68,8 @@ pub struct ConnectionState<'a> {
 
 thread_local! {
     static LUA_SCRIPT_OFFLOADED: Cell<bool> = const { Cell::new(false) };
+    static LUA_PROFILE_SAMPLE: Cell<Option<u64>> = const { Cell::new(None) };
+    static LUA_PROFILE_TXN_NS: Cell<u128> = const { Cell::new(0) };
 }
 
 struct LuaScriptOffloadGuard(bool);
@@ -83,15 +86,45 @@ impl Drop for LuaScriptOffloadGuard {
     }
 }
 
-static LUA_SCRIPT_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static LUA_PROFILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+type LuaScriptJob = Box<dyn FnOnce() + Send + 'static>;
 
-fn lua_script_permits() -> Arc<Semaphore> {
-    let count = std::thread::available_parallelism()
-        .map_or(2, |threads| threads.get())
-        .max(2);
-    LUA_SCRIPT_PERMITS
-        .get_or_init(|| Arc::new(Semaphore::new(count)))
-        .clone()
+struct LuaScriptPool {
+    senders: Vec<mpsc::Sender<LuaScriptJob>>,
+    next: AtomicUsize,
+    permits: Arc<Semaphore>,
+}
+static LUA_SCRIPT_WORKERS: OnceLock<LuaScriptPool> = OnceLock::new();
+
+fn lua_script_workers(worker_count: usize) -> &'static LuaScriptPool {
+    LUA_SCRIPT_WORKERS.get_or_init(|| {
+        let worker_count = worker_count.max(1);
+        let mut senders = Vec::with_capacity(worker_count);
+        for index in 0..worker_count {
+            let (sender, receiver) = mpsc::channel::<LuaScriptJob>();
+            std::thread::Builder::new()
+                .name(format!("kvd-lua-{index}"))
+                .spawn(move || {
+                    for job in receiver {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                })
+                .expect("failed to start Lua worker");
+            senders.push(sender);
+        }
+        LuaScriptPool {
+            senders,
+            next: AtomicUsize::new(0),
+            permits: Arc::new(Semaphore::new(worker_count)),
+        }
+    })
+}
+
+impl LuaScriptPool {
+    fn submit(&self, job: LuaScriptJob) -> bool {
+        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.senders.len();
+        self.senders[index].send(job).is_ok()
+    }
 }
 
 impl<'a> ConnectionState<'a> {
@@ -141,6 +174,8 @@ pub fn execute(
     state: &mut ConnectionState<'_>,
 ) -> Outcome {
     tally.commands += 1;
+    let profile_seq = LUA_PROFILE_SAMPLE.with(Cell::get);
+    let execute_started = profile_seq.map(|_| Instant::now());
     if args.is_empty() {
         tally.errors += 1;
         resp::error(out, "ERR Protocol error: empty command");
@@ -155,6 +190,7 @@ pub fn execute(
     } else {
         &b"\0"[..]
     };
+    let acl_started = profile_seq.map(|_| Instant::now());
     if name != b"AUTH" && name != b"RESET" {
         let context = if state.in_multi() {
             "multi"
@@ -170,6 +206,7 @@ pub fn execute(
             return Outcome::Continue;
         }
     }
+    let acl_ns = acl_started.map_or(0, |started| started.elapsed().as_nanos());
     let asking = std::mem::replace(&mut state.asking, false);
     if cx.cluster.is_some() && !matches!(name, b"CLUSTER" | b"ASKING" | b"READONLY" | b"READWRITE")
     {
@@ -197,6 +234,7 @@ pub fn execute(
             }
         }
     }
+    let permit_started = profile_seq.map(|_| Instant::now());
     let _write_permit = if !state.in_multi() && name != b"MIGRATE" && !is_readonly_command(name) {
         let (keys, _) = command_keys(name, args);
         if !keys.is_empty() {
@@ -214,6 +252,8 @@ pub fn execute(
     } else {
         None
     };
+    let permit_ns = permit_started.map_or(0, |started| started.elapsed().as_nanos());
+    let dispatch_started = profile_seq.map(|_| Instant::now());
     let r = (|| -> R {
         match name {
             b"CLUSTER" if cx.cluster.is_some() => cluster_command(args, cx, out),
@@ -359,6 +399,7 @@ pub fn execute(
             },
         }
     })();
+    let dispatch_ns = dispatch_started.map_or(0, |started| started.elapsed().as_nanos());
     if r.is_ok()
         && matches!(
             name,
@@ -372,6 +413,12 @@ pub fn execute(
     if let Err(e) = r {
         tally.errors += 1;
         resp::error(out, &e);
+    }
+    if let (Some(seq), Some(started)) = (profile_seq, execute_started) {
+        eprintln!(
+            "lua_execute_profile seq={seq} acl_ns={acl_ns} write_permit_ns={permit_ns} dispatch_ns={dispatch_ns} total_ns={}",
+            started.elapsed().as_nanos()
+        );
     }
     if name == b"QUIT" && !state.in_multi() {
         Outcome::Close
@@ -389,17 +436,27 @@ pub async fn execute_script_offloaded(
     tally: &mut Tally,
     state: &mut ConnectionState<'_>,
 ) -> Outcome {
-    let permit = lua_script_permits()
+    let pool = lua_script_workers(shared.lua_threads);
+    let permit = pool
+        .permits
+        .clone()
         .acquire_owned()
         .await
         .expect("Lua script semaphore remains open");
     let acl_connection = state.acl_connection.clone();
     let asking = std::mem::replace(&mut state.asking, false);
     let read_only = state.read_only;
+    let profile = crate::scripting::profile_enabled();
+    let profile_seq = profile.then(|| LUA_PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+    let profile_sample = profile_seq.filter(|seq| *seq < 16 || *seq % 10_000 == 0);
+    let submitted = profile_sample.map(|_| Instant::now());
     let (tx, rx) = oneshot::channel();
-    let _task = tokio::task::spawn_blocking(move || {
+    if !pool.submit(Box::new(move || {
         let _permit = permit;
         let _offload_guard = LuaScriptOffloadGuard::enter();
+        let worker_started = submitted.map(|start| start.elapsed().as_nanos());
+        LUA_PROFILE_SAMPLE.with(|sample| sample.set(profile_sample));
+        LUA_PROFILE_TXN_NS.with(|txn| txn.set(0));
         let mut worker_state = ConnectionState::new(&shared.store, &shared.acl);
         worker_state.acl_connection = acl_connection;
         worker_state.asking = asking;
@@ -417,6 +474,7 @@ pub async fn execute_script_offloaded(
         };
         let mut worker_out = BytesMut::new();
         let mut worker_tally = Tally::default();
+        let execute_started = Instant::now();
         let outcome = execute(
             &args,
             &cx,
@@ -424,9 +482,22 @@ pub async fn execute_script_offloaded(
             &mut worker_tally,
             &mut worker_state,
         );
+        if let (Some(seq), Some(queue_ns)) = (profile_sample, worker_started) {
+            let txn_ns = LUA_PROFILE_TXN_NS.with(Cell::get);
+            eprintln!(
+                "lua_offload_profile seq={seq} queue_ns={queue_ns} txn_ns={txn_ns} execute_ns={}",
+                execute_started.elapsed().as_nanos()
+            );
+        }
+        LUA_PROFILE_SAMPLE.with(|sample| sample.set(None));
         let acl_connection = std::mem::take(&mut worker_state.acl_connection);
         let _ = tx.send((outcome, worker_out, worker_tally, acl_connection));
-    });
+    })) {
+        tally.commands += 1;
+        tally.errors += 1;
+        resp::error(out, "ERR Lua script worker failed");
+        return Outcome::Continue;
+    }
     match rx.await {
         Ok((outcome, reply, worker_tally, acl_connection)) => {
             state.acl_connection = acl_connection;
@@ -5060,7 +5131,11 @@ fn eval_command(
         && !args[0].eq_ignore_ascii_case(b"EVAL_RO"))
     .then_some(args[1].as_ref());
     let body = source.is_none().then_some(args[1].as_ref());
+    let txn_started = LUA_PROFILE_SAMPLE.with(Cell::get).map(|_| Instant::now());
     let mut txn = cx.store.txn(keys, false);
+    if let Some(started) = txn_started {
+        LUA_PROFILE_TXN_NS.with(|txn| txn.set(started.elapsed().as_nanos()));
+    }
     let mut run_script = || {
         crate::scripting::eval(
             crate::scripting::EvalOptions {
@@ -5122,7 +5197,16 @@ fn eval_command(
                     control.mark_write()?;
                 }
                 let mut output = BytesMut::new();
+                let command_started = LUA_PROFILE_SAMPLE.with(Cell::get).map(|_| Instant::now());
                 execute_txn_command(name, &call_args, cx, &mut txn, &mut output)?;
+                if let (Some(seq), Some(started)) =
+                    (LUA_PROFILE_SAMPLE.with(Cell::get), command_started)
+                {
+                    eprintln!(
+                        "lua_inner_command_profile seq={seq} execute_txn_command_ns={}",
+                        started.elapsed().as_nanos()
+                    );
+                }
                 crate::scripting::parse_reply(output)
             },
             |owner| cx.store.mark_script_shards(keys, owner),

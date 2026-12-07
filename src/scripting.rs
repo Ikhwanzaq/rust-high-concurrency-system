@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -21,6 +22,17 @@ const SCRIPT_UNKILLABLE: &str = "UNKILLABLE Sorry the script already executed wr
 const SCRIPT_RUNNING: u8 = 0;
 const SCRIPT_KILL_REQUESTED: u8 = 1;
 const SCRIPT_WROTE: u8 = 2;
+const REDIS_FIELDS: [&str; 9] = [
+    "error_reply",
+    "status_reply",
+    "sha1hex",
+    "setresp",
+    "log",
+    "LOG_DEBUG",
+    "LOG_VERBOSE",
+    "LOG_NOTICE",
+    "LOG_WARNING",
+];
 
 #[derive(Default)]
 struct Scripts {
@@ -80,6 +92,29 @@ struct LuaVm {
     lua: Lua,
     generation: u64,
     functions: HashMap<String, Function>,
+    redis_fields: Vec<(&'static str, Value)>,
+    values: Table,
+    environment: Table,
+    global_sha: Rc<RefCell<String>>,
+    hook_control: Rc<RefCell<Option<Arc<ScriptControl>>>>,
+}
+
+struct ScriptHook<'a>(&'a RefCell<Option<Arc<ScriptControl>>>);
+
+impl ScriptHook<'_> {
+    fn enter(
+        hook_control: &RefCell<Option<Arc<ScriptControl>>>,
+        control: Arc<ScriptControl>,
+    ) -> ScriptHook<'_> {
+        *hook_control.borrow_mut() = Some(control);
+        ScriptHook(hook_control)
+    }
+}
+
+impl Drop for ScriptHook<'_> {
+    fn drop(&mut self) {
+        self.0.borrow_mut().take();
+    }
 }
 
 thread_local! {
@@ -89,6 +124,8 @@ thread_local! {
 static SCRIPTS: OnceLock<Mutex<Scripts>> = OnceLock::new();
 static ACTIVE: OnceLock<Mutex<BTreeMap<u64, Arc<ScriptControl>>>> = OnceLock::new();
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static PROFILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static RUN_PROFILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 fn scripts() -> &'static Mutex<Scripts> {
     SCRIPTS.get_or_init(|| Mutex::new(Scripts::default()))
@@ -96,6 +133,11 @@ fn scripts() -> &'static Mutex<Scripts> {
 
 fn active() -> &'static Mutex<BTreeMap<u64, Arc<ScriptControl>>> {
     ACTIVE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub(crate) fn profile_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("RHCS_LUA_PROFILE").is_some())
 }
 
 pub fn script_sha(source: &[u8]) -> String {
@@ -120,6 +162,9 @@ pub fn load(source: &[u8]) -> Result<String, String> {
             .load(source)
             .set_name("user_script")
             .into_function()
+            .map_err(lua_error)?;
+        let _ = function
+            .set_environment(vm.environment.clone())
             .map_err(lua_error)?;
         vm.functions.insert(sha.clone(), function);
         let mut cache = scripts().lock();
@@ -191,6 +236,10 @@ where
     F: FnMut(&[Bytes], bool, &ScriptControl) -> Result<resp::Reply, String>,
     M: FnOnce(u64) -> G,
 {
+    let profile_seq = profile_enabled().then(|| PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+    let profile = profile_seq.filter(|seq| *seq < 16 || *seq % 10_000 == 0);
+    let total_started = profile.map(|_| Instant::now());
+    let source_started = profile.map(|_| Instant::now());
     let (sha, source) = if let Some(source) = options.source {
         let source = std::str::from_utf8(source).map_err(|_| "ERR invalid script encoding")?;
         let sha = script_sha(source.as_bytes());
@@ -209,10 +258,12 @@ where
             .ok_or("NOSCRIPT No matching script. Please use EVAL.")?;
         (sha, source)
     };
+    let source_ns = source_started.map_or(0, |started| started.elapsed().as_nanos());
     if sha.is_empty() {
         return Err("NOSCRIPT No matching script. Please use EVAL.".into());
     }
 
+    let active_started = profile.map(|_| Instant::now());
     let control = Arc::new(ScriptControl {
         id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
         state: AtomicU8::new(SCRIPT_RUNNING),
@@ -220,19 +271,36 @@ where
         time_limit: options.time_limit,
     });
     active().lock().insert(control.id, control.clone());
+    let active_insert_ns = active_started.map_or(0, |started| started.elapsed().as_nanos());
+    let marker_started = profile.map(|_| Instant::now());
     let marker = mark_shards(control.id);
+    let marker_ns = marker_started.map_or(0, |started| started.elapsed().as_nanos());
+    let mut vm_ns = 0;
+    let mut memory_limit_ns = 0;
+    let mut generation_ns = 0;
+    let mut function_ns = 0;
+    let mut cache_hit = false;
+    let mut run_ns = 0;
     let result = VM.with(|cell| {
         let mut slot = cell.borrow_mut();
+        let vm_started = profile.map(|_| Instant::now());
         let vm = vm(&mut slot)?;
+        vm_ns = vm_started.map_or(0, |started| started.elapsed().as_nanos());
+        let memory_started = profile.map(|_| Instant::now());
         vm.lua
             .set_memory_limit(options.memory_limit.max(1))
             .map_err(lua_error)?;
+        memory_limit_ns = memory_started.map_or(0, |started| started.elapsed().as_nanos());
+        let generation_started = profile.map(|_| Instant::now());
         let generation = scripts().lock().generation;
+        generation_ns = generation_started.map_or(0, |started| started.elapsed().as_nanos());
         if vm.generation != generation {
             vm.functions.clear();
             vm.generation = generation;
         }
+        let function_started = profile.map(|_| Instant::now());
         let function = if let Some(function) = vm.functions.get(&sha) {
+            cache_hit = true;
             function.clone()
         } else {
             let function = vm
@@ -241,11 +309,16 @@ where
                 .set_name("user_script")
                 .into_function()
                 .map_err(lua_error)?;
+            let _ = function
+                .set_environment(vm.environment.clone())
+                .map_err(lua_error)?;
             vm.functions.insert(sha.clone(), function.clone());
             function
         };
-        run(
-            &vm.lua,
+        function_ns = function_started.map_or(0, |started| started.elapsed().as_nanos());
+        let run_started = profile.map(|_| Instant::now());
+        let result = run(
+            vm,
             function,
             RunOptions {
                 keys: options.keys,
@@ -255,10 +328,20 @@ where
                 sha: &sha,
             },
             &mut execute,
-        )
+        );
+        run_ns = run_started.map_or(0, |started| started.elapsed().as_nanos());
+        result
     });
     drop(marker);
+    let remove_started = profile.map(|_| Instant::now());
     active().lock().remove(&control.id);
+    let active_remove_ns = remove_started.map_or(0, |started| started.elapsed().as_nanos());
+    if let (Some(seq), Some(started)) = (profile, total_started) {
+        eprintln!(
+            "lua_profile seq={seq} source_ns={source_ns} active_insert_ns={active_insert_ns} marker_ns={marker_ns} vm_ns={vm_ns} set_memory_ns={memory_limit_ns} generation_lock_ns={generation_ns} function_ns={function_ns} cache_hit={cache_hit} run_ns={run_ns} active_remove_ns={active_remove_ns} total_ns={}",
+            started.elapsed().as_nanos()
+        );
+    }
     result
 }
 
@@ -286,17 +369,81 @@ fn vm(slot: &mut Option<LuaVm>) -> Result<&mut LuaVm, String> {
         ] {
             globals.set(name, Value::Nil).map_err(lua_error)?;
         }
+        let redis_base = lua
+            .create_table_with_capacity(0, REDIS_FIELDS.len())
+            .map_err(lua_error)?;
+        install_redis(&lua, &redis_base).map_err(lua_error)?;
+        let redis_fields = REDIS_FIELDS
+            .into_iter()
+            .map(|name| redis_base.raw_get::<Value>(name).map(|value| (name, value)))
+            .collect::<mlua::Result<Vec<_>>>()
+            .map_err(lua_error)?;
+        let values = lua.create_table().map_err(lua_error)?;
+        let values_metatable = lua.create_table().map_err(lua_error)?;
+        values_metatable
+            .set("__index", globals)
+            .map_err(lua_error)?;
+        values.set_metatable(Some(values_metatable));
+        let environment = lua.create_table().map_err(lua_error)?;
+        values
+            .raw_set("_G", environment.clone())
+            .map_err(lua_error)?;
+        let global_sha = Rc::new(RefCell::new(String::new()));
+        let sha_for_error = global_sha.clone();
+        let readonly_write = lua
+            .create_function(move |lua, (_table, _key, _value): (Table, Value, Value)| {
+                let line = lua
+                    .inspect_stack(1)
+                    .map(|frame| frame.curr_line())
+                    .filter(|line| *line > 0)
+                    .unwrap_or(1);
+                let global_sha = sha_for_error.borrow().clone();
+                Err::<(), _>(LuaError::RuntimeError(format!(
+                    "ERR user_script:{line}: Attempt to modify a readonly table script: {global_sha}, on @user_script:{line}."
+                )))
+            })
+            .map_err(lua_error)?;
+        let environment_metatable = lua.create_table().map_err(lua_error)?;
+        environment_metatable
+            .set("__index", values.clone())
+            .map_err(lua_error)?;
+        environment_metatable
+            .set("__newindex", readonly_write.clone())
+            .map_err(lua_error)?;
+        environment_metatable
+            .set("__metatable", false)
+            .map_err(lua_error)?;
+        environment.set_metatable(Some(environment_metatable));
+        let hook_control = Rc::new(RefCell::new(None::<Arc<ScriptControl>>));
+        let control_for_hook = hook_control.clone();
+        lua.set_hook(
+            HookTriggers {
+                every_nth_instruction: Some(1000),
+                ..HookTriggers::default()
+            },
+            move |_, _| {
+                if let Some(control) = control_for_hook.borrow().as_ref() {
+                    control.check_kill().map_err(LuaError::RuntimeError)?;
+                }
+                Ok(VmState::Continue)
+            },
+        );
         *slot = Some(LuaVm {
             lua,
             generation: scripts().lock().generation,
             functions: HashMap::new(),
+            redis_fields,
+            values,
+            environment,
+            global_sha,
+            hook_control,
         });
     }
     Ok(slot.as_mut().expect("initialized Lua VM"))
 }
 
 fn run<F>(
-    lua: &Lua,
+    vm: &LuaVm,
     function: Function,
     options: RunOptions<'_>,
     execute: &mut F,
@@ -304,6 +451,10 @@ fn run<F>(
 where
     F: FnMut(&[Bytes], bool, &ScriptControl) -> Result<resp::Reply, String>,
 {
+    let profile_seq =
+        profile_enabled().then(|| RUN_PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed));
+    let profile = profile_seq.filter(|seq| *seq < 16 || *seq % 10_000 == 0);
+    let total_started = profile.map(|_| Instant::now());
     let RunOptions {
         keys,
         args,
@@ -311,8 +462,12 @@ where
         control,
         sha,
     } = options;
-    let globals = lua.globals();
-    let key_table = lua.create_table().map_err(lua_error)?;
+    let lua = &vm.lua;
+    let setup_started = profile.map(|_| Instant::now());
+    *vm.global_sha.borrow_mut() = sha.to_owned();
+    let key_table = lua
+        .create_table_with_capacity(keys.len(), 0)
+        .map_err(lua_error)?;
     for (index, key) in keys.iter().enumerate() {
         key_table
             .raw_set(
@@ -321,7 +476,9 @@ where
             )
             .map_err(lua_error)?;
     }
-    let arg_table = lua.create_table().map_err(lua_error)?;
+    let arg_table = lua
+        .create_table_with_capacity(args.len(), 0)
+        .map_err(lua_error)?;
     for (index, arg) in args.iter().enumerate() {
         arg_table
             .raw_set(
@@ -330,60 +487,24 @@ where
             )
             .map_err(lua_error)?;
     }
-    let redis = lua.create_table().map_err(lua_error)?;
-    install_redis(lua, &redis).map_err(lua_error)?;
-    let values = lua.create_table().map_err(lua_error)?;
-    values.raw_set("KEYS", key_table).map_err(lua_error)?;
-    values.raw_set("ARGV", arg_table).map_err(lua_error)?;
-    values.raw_set("redis", redis.clone()).map_err(lua_error)?;
-    let environment = lua.create_table().map_err(lua_error)?;
-    values
-        .raw_set("_G", environment.clone())
+    let redis = lua
+        .create_table_with_capacity(0, vm.redis_fields.len() + 2)
         .map_err(lua_error)?;
-    let values_metatable = lua.create_table().map_err(lua_error)?;
-    values_metatable
-        .set("__index", globals)
+    for (name, value) in &vm.redis_fields {
+        redis.raw_set(*name, value.clone()).map_err(lua_error)?;
+    }
+    vm.values.raw_set("KEYS", key_table).map_err(lua_error)?;
+    vm.values.raw_set("ARGV", arg_table).map_err(lua_error)?;
+    vm.values
+        .raw_set("redis", redis.clone())
         .map_err(lua_error)?;
-    values.set_metatable(Some(values_metatable));
-    let environment_metatable = lua.create_table().map_err(lua_error)?;
-    let global_sha = sha.to_owned();
-    environment_metatable
-        .set("__index", values)
-        .map_err(lua_error)?;
-    environment_metatable
-        .set(
-            "__newindex",
-            lua.create_function(move |lua, (_table, _key, _value): (Table, Value, Value)| {
-                let line = lua
-                    .inspect_stack(1)
-                    .map(|frame| frame.curr_line())
-                    .filter(|line| *line > 0)
-                    .unwrap_or(1);
-                Err::<(), _>(LuaError::RuntimeError(format!(
-                    "ERR user_script:{line}: Attempt to modify a readonly table script: {global_sha}, on @user_script:{line}."
-                )))
-            })
-            .map_err(lua_error)?,
-        )
-        .map_err(lua_error)?;
-    environment_metatable
-        .set("__metatable", false)
-        .map_err(lua_error)?;
-    environment.set_metatable(Some(environment_metatable));
-    let _ = function.set_environment(environment).map_err(lua_error)?;
-    let hook_control = control.clone();
-    lua.set_hook(
-        HookTriggers {
-            every_nth_instruction: Some(1000),
-            ..HookTriggers::default()
-        },
-        move |_, _| {
-            hook_control.check_kill().map_err(LuaError::RuntimeError)?;
-            Ok(VmState::Continue)
-        },
-    );
+    let setup_ns = setup_started.map_or(0, |started| started.elapsed().as_nanos());
     let executor = RefCell::new(execute);
+    let scope_started = profile.map(|_| Instant::now());
+    let mut scope_setup_ns = 0;
+    let mut lua_call_ns = 0;
     let result = lua.scope(|scope| {
+        let scope_setup_started = profile.map(|_| Instant::now());
         let call_exec = &executor;
         let call_control = control.clone();
         let call_sha = sha.to_owned();
@@ -424,11 +545,25 @@ where
         })?;
         redis.set("call", call)?;
         redis.set("pcall", pcall)?;
-        function.call::<Value>(())
+        scope_setup_ns = scope_setup_started.map_or(0, |started| started.elapsed().as_nanos());
+        let call_started = profile.map(|_| Instant::now());
+        let _hook = ScriptHook::enter(&vm.hook_control, control.clone());
+        let result = function.call::<Value>(());
+        lua_call_ns = call_started.map_or(0, |started| started.elapsed().as_nanos());
+        result
     });
-    lua.remove_hook();
+    let scope_ns = scope_started.map_or(0, |started| started.elapsed().as_nanos());
+    let convert_started = profile.map(|_| Instant::now());
     let result = result.map_err(lua_error)?;
-    value_to_reply(result, 0)
+    let reply = value_to_reply(result, 0);
+    let convert_ns = convert_started.map_or(0, |started| started.elapsed().as_nanos());
+    if let (Some(seq), Some(started)) = (profile, total_started) {
+        eprintln!(
+            "lua_run_profile seq={seq} setup_ns={setup_ns} scope_setup_ns={scope_setup_ns} lua_call_ns={lua_call_ns} scope_ns={scope_ns} convert_ns={convert_ns} total_ns={}",
+            started.elapsed().as_nanos()
+        );
+    }
+    reply
 }
 
 fn install_redis(lua: &Lua, redis: &Table) -> mlua::Result<()> {

@@ -90,6 +90,9 @@ struct Args {
     /// Memory budget for each worker's Lua VM.
     #[arg(long, default_value = "64mb", value_parser = parse_maxmemory)]
     lua_maxmemory: usize,
+    /// Dedicated Lua execution threads; defaults to twice the runtime workers.
+    #[arg(long)]
+    lua_threads: Option<usize>,
     /// Seconds without a byte from the leader before a replica reconnects.
     #[arg(long, default_value_t = 5)]
     repl_timeout: u64,
@@ -109,6 +112,12 @@ fn yes_no(s: &str) -> Result<bool, String> {
     }
 }
 
+fn lua_thread_count(override_count: Option<usize>, runtime_workers: usize) -> usize {
+    override_count
+        .unwrap_or_else(|| runtime_workers.saturating_mul(2))
+        .max(1)
+}
+
 fn main() -> std::io::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -121,6 +130,7 @@ fn main() -> std::io::Result<()> {
         .threads
         .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
         .max(2);
+    let lua_threads = lua_thread_count(a.lua_threads, threads);
     rt.worker_threads(threads);
     rt.enable_all().build()?.block_on(async move {
         let mut cfg = Config {
@@ -136,6 +146,7 @@ fn main() -> std::io::Result<()> {
             shutdown_grace: Duration::from_secs(a.shutdown_grace),
             lua_time_limit: Duration::from_millis(a.lua_time_limit),
             lua_maxmemory: a.lua_maxmemory.max(1),
+            lua_threads,
             ..Config::default()
         };
         if let Some(dir) = a.dir {
@@ -236,5 +247,18 @@ mod tests {
         .unwrap();
         assert_eq!(args.maxmemory, 2 << 20);
         assert_eq!(args.maxmemory_policy, Eviction::VolatileLru);
+    }
+
+    #[test]
+    fn parses_lua_threads_cli_override() {
+        let args = Args::try_parse_from(["kvd", "--lua-threads", "16"]).unwrap();
+        assert_eq!(args.lua_threads, Some(16));
+    }
+
+    #[test]
+    fn defaults_lua_threads_to_twice_the_runtime_workers() {
+        assert_eq!(lua_thread_count(None, 8), 16);
+        assert_eq!(lua_thread_count(Some(12), 8), 12);
+        assert_eq!(lua_thread_count(Some(0), 8), 1);
     }
 }
