@@ -143,7 +143,7 @@ impl LuaScriptPool {
 
 impl<'a> ConnectionState<'a> {
     pub fn new(store: &'a Store, acl: &'a crate::acl::Acl) -> ConnectionState<'a> {
-        let (tracking_sender, tracking_receiver) = tokio::sync::mpsc::channel(64);
+        let (tracking_sender, tracking_receiver) = tokio::sync::mpsc::channel(1024);
         let (tracking_disconnect, tracking_disconnect_receiver) =
             tokio::sync::watch::channel(false);
         ConnectionState {

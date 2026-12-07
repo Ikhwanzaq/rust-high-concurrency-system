@@ -69,23 +69,27 @@ impl Client {
     }
 
     async fn read_reply(&mut self) -> Reply {
-        read_reply_from(&mut self.stream, &mut self.buffer)
-            .await
-            .expect("server closed the connection")
+        match read_reply_from(&mut self.stream, &mut self.buffer).await {
+            Ok(Some(reply)) => reply,
+            Ok(None) => panic!("server closed the connection"),
+            Err(error) => panic!("failed to read server reply: {error}"),
+        }
     }
 }
 
 async fn read_reply_from(
     stream: &mut (impl AsyncRead + Unpin),
     buffer: &mut BytesMut,
-) -> Option<Reply> {
+) -> std::io::Result<Option<Reply>> {
     loop {
-        if let Some(reply) = parse_reply(buffer).unwrap() {
-            return Some(reply);
+        if let Some(reply) = parse_reply(buffer).map_err(|error| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{error:?}"))
+        })? {
+            return Ok(Some(reply));
         }
-        let count = stream.read_buf(buffer).await.unwrap();
+        let count = stream.read_buf(buffer).await?;
         if count == 0 {
-            return None;
+            return Ok(None);
         }
     }
 }
@@ -122,15 +126,27 @@ async fn read_push(client: &mut Client) -> Vec<Bytes> {
     push_keys(reply)
 }
 
+enum ReaderEvent {
+    Frame(Reply),
+    Disconnected,
+    Error(String),
+}
+
 struct TrackingCache {
+    addr: SocketAddr,
     writer: tokio::net::tcp::OwnedWriteHalf,
-    replies: mpsc::UnboundedReceiver<Reply>,
+    replies: mpsc::UnboundedReceiver<ReaderEvent>,
+    push_delay: Duration,
     values: HashMap<Bytes, Option<Bytes>>,
     invalidation_epoch: u64,
 }
 
 impl TrackingCache {
     async fn connect(addr: SocketAddr) -> TrackingCache {
+        Self::connect_with_push_delay(addr, Duration::ZERO).await
+    }
+
+    async fn connect_with_push_delay(addr: SocketAddr, push_delay: Duration) -> TrackingCache {
         let mut client = Client::connect(addr).await;
         client.command(&[b"HELLO", b"3"]).await;
         assert_eq!(
@@ -141,61 +157,116 @@ impl TrackingCache {
         let (mut reader, writer) = stream.into_split();
         let (reply_sender, replies) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            while let Some(reply) = read_reply_from(&mut reader, &mut buffer).await {
-                if reply_sender.send(reply).is_err() {
-                    break;
+            loop {
+                match read_reply_from(&mut reader, &mut buffer).await {
+                    Ok(Some(reply)) => {
+                        if matches!(reply, Reply::Push(_)) && !push_delay.is_zero() {
+                            tokio::time::sleep(push_delay).await;
+                        }
+                        if reply_sender.send(ReaderEvent::Frame(reply)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {
+                        let _ = reply_sender.send(ReaderEvent::Disconnected);
+                        break;
+                    }
+                    Err(error) => {
+                        let _ = reply_sender.send(ReaderEvent::Error(error.to_string()));
+                        break;
+                    }
                 }
             }
         });
         TrackingCache {
+            addr,
             writer,
             replies,
+            push_delay,
             values: HashMap::new(),
             invalidation_epoch: 0,
         }
     }
 
-    async fn command(&mut self, args: &[&[u8]]) -> Reply {
+    async fn command(&mut self, args: &[&[u8]]) -> Result<Reply, ()> {
         let mut request = BytesMut::new();
         encode_command(&mut request, args);
-        self.writer.write_all(&request).await.unwrap();
+        if self.writer.write_all(&request).await.is_err() {
+            return Err(());
+        }
         loop {
-            let reply = self
-                .replies
-                .recv()
-                .await
-                .expect("tracking reader task stopped");
-            if matches!(&reply, Reply::Push(_)) {
-                self.apply_invalidation(reply);
-            } else {
-                return reply;
+            match self.replies.recv().await {
+                Some(ReaderEvent::Frame(reply)) if matches!(&reply, Reply::Push(_)) => {
+                    self.apply_invalidation(reply);
+                }
+                Some(ReaderEvent::Frame(reply)) => return Ok(reply),
+                Some(ReaderEvent::Disconnected) => return Err(()),
+                Some(ReaderEvent::Error(error)) => {
+                    panic!("tracking reader failed: {error}")
+                }
+                None => panic!("tracking reader task stopped without a disconnect event"),
             }
         }
     }
 
     async fn get(&mut self, key: &Bytes) -> Option<Bytes> {
-        if self.values.contains_key(key) {
-            self.drain_available_pushes();
-            if let Some(value) = self.values.get(key) {
-                return value.clone();
+        loop {
+            if self.replies.is_closed() {
+                self.reconnect().await;
+                continue;
             }
+
+            if self.values.contains_key(key) {
+                if self.drain_available_pushes() {
+                    self.reconnect().await;
+                    continue;
+                }
+                if let Some(value) = self.values.get(key) {
+                    return value.clone();
+                }
+            }
+
+            let epoch = self.invalidation_epoch;
+            let reply = match self.command(&[b"GET", key]).await {
+                Ok(reply) => reply,
+                Err(()) => {
+                    self.reconnect().await;
+                    continue;
+                }
+            };
+            let value = match reply {
+                Reply::Bulk(value) => value,
+                Reply::Null => None,
+                other => panic!("unexpected GET reply {other:?}"),
+            };
+            if epoch == self.invalidation_epoch {
+                self.values.insert(key.clone(), value.clone());
+            }
+            return value;
         }
-        let epoch = self.invalidation_epoch;
-        let value = match self.command(&[b"GET", key]).await {
-            Reply::Bulk(value) => value,
-            Reply::Null => None,
-            other => panic!("unexpected GET reply {other:?}"),
-        };
-        if epoch == self.invalidation_epoch {
-            self.values.insert(key.clone(), value.clone());
-        }
-        value
     }
 
-    fn drain_available_pushes(&mut self) {
-        while let Ok(reply) = self.replies.try_recv() {
-            self.apply_invalidation(reply);
+    async fn reconnect(&mut self) {
+        let replacement = Self::connect_with_push_delay(self.addr, self.push_delay).await;
+        self.writer = replacement.writer;
+        self.replies = replacement.replies;
+        self.values.clear();
+        self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
+    }
+
+    fn drain_available_pushes(&mut self) -> bool {
+        let mut disconnected = false;
+        while let Ok(event) = self.replies.try_recv() {
+            match event {
+                ReaderEvent::Frame(reply) => self.apply_invalidation(reply),
+                ReaderEvent::Disconnected => {
+                    disconnected = true;
+                    break;
+                }
+                ReaderEvent::Error(error) => panic!("tracking reader failed: {error}"),
+            }
         }
+        disconnected || self.replies.is_closed()
     }
 
     fn apply_invalidation(&mut self, reply: Reply) {
@@ -211,11 +282,10 @@ impl TrackingCache {
     }
 
     async fn drain_pushes(&mut self) {
-        loop {
-            match tokio::time::timeout(Duration::from_millis(10), self.replies.recv()).await {
-                Ok(Some(reply)) => self.apply_invalidation(reply),
-                Ok(None) | Err(_) => return,
-            }
+        match self.command(&[b"PING"]).await {
+            Ok(Reply::Simple(reply)) if reply == "PONG" => {}
+            Ok(other) => panic!("unexpected PING reply {other:?}"),
+            Err(()) => self.reconnect().await,
         }
     }
 }
@@ -808,8 +878,8 @@ async fn randomized_local_cache_consistency() {
             tokio::spawn(run_cache_case(cache1, cache_ops1, Arc::clone(&barrier))),
             tokio::spawn(run_cache_case(cache2, cache_ops2, Arc::clone(&barrier))),
             tokio::spawn(run_cache_case(cache3, cache_ops3, Arc::clone(&barrier))),
-            tokio::spawn(run_writer_case(writer0, writer_ops0, Arc::clone(&barrier))),
-            tokio::spawn(run_writer_case(writer1, writer_ops1, Arc::clone(&barrier))),
+            tokio::spawn(run_writer_case(writer0, writer_ops0, Arc::clone(&barrier),)),
+            tokio::spawn(run_writer_case(writer1, writer_ops1, Arc::clone(&barrier),)),
         );
         cache0 = cache0_result.unwrap();
         cache1 = cache1_result.unwrap();
@@ -842,6 +912,24 @@ async fn randomized_local_cache_consistency() {
         }
         assert_eq!(stale_entries, 0, "stale cache entries after case {case}");
     }
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tracking_cache_drain_waits_for_delayed_invalidation() {
+    let server = start().await;
+    let key = Bytes::from_static(b"property:13");
+    let mut writer = Client::connect(server.addr).await;
+    assert_eq!(writer.command(&[b"SET", &key, b"old"]).await, Reply::ok());
+    let mut cache =
+        TrackingCache::connect_with_push_delay(server.addr, Duration::from_millis(100)).await;
+
+    assert_eq!(cache.get(&key).await, Some(Bytes::from_static(b"old")));
+    assert_eq!(writer.command(&[b"SET", &key, b"new"]).await, Reply::ok());
+    cache.drain_pushes().await;
+
+    assert!(!cache.values.contains_key(&key));
+    assert_eq!(cache.get(&key).await, Some(Bytes::from_static(b"new")));
     server.stop().await;
 }
 
