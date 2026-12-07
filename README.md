@@ -14,7 +14,7 @@ clients ─TCP─▶ accept loop ─(semaphore: max-clients)─▶ 1 task per co
                                                        │ MULTI/EXEC locks its shard set once
                                                        │ one write_all per batch
                                                        ▼
-                       Store: 2^k shards × Mutex<HashMap + expiry heap>
+                       Store: 2^k shards × Mutex<1,024-bucket map + expiry heap>
                        multi-key ops lock shards in ascending order (atomic, deadlock-free)
 ```
 
@@ -121,6 +121,7 @@ competes for the same 8 cores, which caps both servers.
 | `appendfsync always` acknowledges only after the fsync | [`always_commits_only_after_fsync`](src/persist.rs) |
 | Leader + 2 followers under mixed write load, one joining midway, one with its link cut: identical keys, values and deadlines | [`followers_converge_under_load_with_a_late_joiner_and_a_cut_link`](tests/replication.rs) |
 | Leader killed with SIGKILL: the promoted follower has every write `WAIT 1` confirmed; old leader and a killed follower rejoin and converge | [`failover_keeps_every_write_a_follower_acknowledged`](tests/replication.rs) |
+| Sentinel monitors replicas, elects a failover leader, and reconfigures an old master on rejoin | [`demo-sentinel.sh`](scripts/demo-sentinel.sh) and [`sentinel`](src/sentinel/mod.rs) |
 | A follower that falls out of the backlog gets a full resync | [`falling_out_of_the_backlog_forces_a_full_resync`](tests/replication.rs) |
 | Full resync transfers a TTL hash larger than 1024 fields; `WAIT` yields a matching digest | [`full_resync_transfers_large_ttl_hash_in_hset_chunks`](tests/replication.rs) |
 | Full resync during concurrent list pushes/pops converges after `WAIT` | [`full_resync_converges_during_concurrent_list_push_pop_traffic`](tests/replication.rs) |
@@ -135,6 +136,7 @@ cargo run --release -- --bind 127.0.0.1:6380 --metrics "" --replicaof 127.0.0.1:
 redis-cli SET k v EX 10 && redis-cli TTL k
 cargo run --release -- --maxmemory 256mb --maxmemory-policy allkeys-lru
 cargo run --release -- --tracking-table-max-keys 1000000
+cargo run --release --bin kvd-sentinel -- --bind 127.0.0.1:26379 --monitor mymaster,127.0.0.1,6379,1
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
 cargo run --release -- --dir ./node-a --cluster-enabled --bind 127.0.0.1:6379
 cargo run --release --bin kvd-cluster -- create 127.0.0.1:6379 127.0.0.1:6380 127.0.0.1:6381
@@ -182,6 +184,8 @@ applies the configured policy (eviction, or OOM under `noeviction`).
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
 HSET HSETNX HGET HMGET HDEL HLEN HEXISTS HGETALL HKEYS HVALS HSTRLEN HINCRBY HINCRBYFLOAT
 LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LTRIM LREM LMOVE BLPOP BRPOP BLMOVE
+SADD SREM SISMEMBER SMISMEMBER SMEMBERS SCARD SPOP SRANDMEMBER SMOVE SINTER SINTERCARD SUNION SDIFF
+SINTERSTORE SUNIONSTORE SDIFFSTORE SCAN SSCAN HSCAN ZSCAN
 ZADD ZINCRBY ZREM ZCARD ZSCORE ZMSCORE ZRANK ZREVRANK ZCOUNT ZLEXCOUNT ZRANGE ZRANGEBYSCORE
 ZREVRANGEBYSCORE ZRANGEBYLEX ZREVRANGEBYLEX ZREVRANGE ZPOPMIN ZPOPMAX BZPOPMIN BZPOPMAX
 ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX XADD XLEN XRANGE XREVRANGE XDEL XTRIM XREAD
@@ -191,14 +195,18 @@ REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE
 PUBLISH PUBSUB QUIT RESET`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
 cluster-only `CLUSTER` subcommands `KEYSLOT`, `MYID`, `SLOTS`, `NODES`, `INFO`,
 `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `SETCONFIG`, and `SETSLOT` (including KVD's `BATCH` admin form).
+
+Set and scan workloads can be measured against Redis 7.4 with
+[`scripts/sets_bench.py`](scripts/sets_bench.py); it covers SADD across many keys and a hot key,
+SINTER over two 10k-member Sets, and a full keyspace SCAN.
 Scripting commands include `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, and `SCRIPT LOAD|EXISTS|FLUSH|KILL`.
-String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
+String, hash, set, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
 commands remain available after OOM. Each collection is one eviction victim, and wrong-type
 accesses return Redis' `WRONGTYPE` error. Blocking list, zset, and stream reads use FIFO waiters
 and are interrupted cleanly by server shutdown; their timeouts are floating-point seconds and `0`
 waits forever. `XREADGROUP` delivery and PEL updates happen atomically when a waiter is served.
-Snapshots use `KVDSNAP5` with shard count, per-shard AOF watermarks, and string, hash, list, zset,
-and stream tags; recovery also loads `KVDSNAP1` through `KVDSNAP4`. Replication full resync remains
+Snapshots use `KVDSNAP6` with shard count, per-shard AOF watermarks, and string, hash, set, list,
+zset, and stream tags; recovery also loads `KVDSNAP1` through `KVDSNAP5`. Replication full resync remains
 a RESP stream, using per-shard `SYNCSHARD` markers, bounded collection chunks, exact stream group
 and PEL state, and `PEXPIREAT` for TTL collections.
 `XINFO STREAM` keeps Redis' reply fields, but `radix-tree-keys` and `radix-tree-nodes` are
@@ -210,7 +218,8 @@ and `check` to maintain static slot maps. It supports `CLUSTER KEYSLOT`, `MYID`,
 versioned/checksummed `DUMP` payload is internal to KVD and is not compatible with Redis RDB files.
 `kvd-cluster reshard` uses KVD's administrative `CLUSTER SETSLOT BATCH` extension to persist each
 phase's slot updates together; the Redis-compatible single-slot `SETSLOT` form remains available.
-Automatic failover and cluster gossip are not implemented.
+Standalone replication supports automatic failover through `kvd-sentinel`; cluster gossip and
+per-partition-group DR/failover are not implemented.
 
 `MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
 per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
@@ -260,7 +269,9 @@ are no subscribers, and `PUBLISH` takes an atomic fast path in that case.
 - [ADR-0014](docs/adr/0014-acl.md) — node-local users, authorization caching, persistence, and replication authentication
 - [ADR-0015](docs/adr/0015-lua-scripting.md) — Lua VM isolation, atomic key locking, and effect replication
 - [ADR-0016](docs/adr/0016-resp3-client-tracking.md) — RESP3 negotiation and client-side caching
-- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists, Pub/Sub, ACLs, scripting, and tracking
+- [ADR-0017](docs/adr/0017-sentinel.md) — Sentinel monitoring, quorum failover, discovery, and write safety
+- [ADR-0018](docs/adr/0018-sets-and-scan.md) — Sets, collection scans, and stable keyspace cursors
+- [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists, Pub/Sub, ACLs, scripting, tracking, Sentinel, Sets, and SCAN
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
 ## CI

@@ -32,7 +32,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
@@ -61,6 +61,10 @@ pub struct ReplConfig {
     pub timeout: Duration,
     pub masteruser: Option<String>,
     pub masterauth: Option<String>,
+    pub replica_priority: u32,
+    pub replica_announce_port: Option<u16>,
+    pub min_replicas_to_write: usize,
+    pub min_replicas_max_lag: Duration,
 }
 
 impl Default for ReplConfig {
@@ -71,6 +75,10 @@ impl Default for ReplConfig {
             timeout: Duration::from_secs(5),
             masteruser: None,
             masterauth: None,
+            replica_priority: 100,
+            replica_announce_port: None,
+            min_replicas_to_write: 0,
+            min_replicas_max_lag: Duration::from_secs(10),
         }
     }
 }
@@ -98,6 +106,7 @@ struct Role {
 struct Replica {
     addr: SocketAddr,
     ack: u64,
+    acked_at: Option<Instant>,
 }
 
 pub struct Replication {
@@ -216,6 +225,26 @@ impl Replication {
         self.stats.is_replica.load(Relaxed) == 1
     }
 
+    pub fn should_reject_writes(&self) -> bool {
+        self.cfg.min_replicas_to_write > 0
+            && !self.is_replica()
+            && self
+                .replicas
+                .lock()
+                .values()
+                .filter(|replica| {
+                    replica
+                        .acked_at
+                        .is_some_and(|at| at.elapsed() <= self.cfg.min_replicas_max_lag)
+                })
+                .count()
+                < self.cfg.min_replicas_to_write
+    }
+
+    pub fn replica_priority(&self) -> u32 {
+        self.cfg.replica_priority
+    }
+
     pub fn master_addr(&self) -> Option<(String, u16)> {
         self.role.lock().leader.clone()
     }
@@ -256,7 +285,9 @@ impl Replication {
 
     fn acked_by(&self, offset: u64) -> usize {
         let r = self.replicas.lock();
-        r.values().filter(|r| r.ack >= offset).count()
+        r.values()
+            .filter(|r| r.acked_at.is_some() && r.ack >= offset)
+            .count()
     }
 
     /// `WAIT`: resolves with the number of followers that acknowledged
@@ -287,10 +318,11 @@ impl Replication {
         match leader {
             None => out.push_str("role:master\r\n"),
             Some((host, port)) => out.push_str(&format!(
-                "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:{}\r\nmaster_sync_in_progress:{}\r\nslave_repl_offset:{}\r\n",
+                "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:{}\r\nmaster_sync_in_progress:{}\r\nslave_repl_offset:{}\r\nslave_priority:{}\r\n",
                 if s.link_up.load(Relaxed) == 1 { "up" } else { "down" },
                 u8::from(self.is_loading()),
                 s.leader_offset.load(Relaxed),
+                self.cfg.replica_priority,
             )),
         }
         let r = self.replicas.lock();
@@ -388,6 +420,24 @@ pub async fn serve_replica(
                                     args.push(field);
                                     args.push(val);
                                 }
+                                resp::encode_command(&mut out, &args);
+                            }
+                            if let Some(ms) = exp {
+                                let mut b = itoa::Buffer::new();
+                                resp::encode_command(
+                                    &mut out,
+                                    &[&b"PEXPIREAT"[..], &k, b.format(ms).as_bytes()],
+                                );
+                            }
+                        }
+                        Value::Set(members) => {
+                            let mut members: Vec<_> = members.into_iter().collect();
+                            members.sort_unstable();
+                            for chunk in members.chunks(1024) {
+                                let mut args = Vec::with_capacity(2 + chunk.len());
+                                args.push(&b"SADD"[..]);
+                                args.push(&k);
+                                args.extend(chunk.iter().map(|member| member.as_ref()));
                                 resp::encode_command(&mut out, &args);
                             }
                             if let Some(ms) = exp {
@@ -574,7 +624,14 @@ pub async fn serve_replica(
 
     let id = repl.next_replica.fetch_add(1, Relaxed);
     let addr = sock.peer_addr()?;
-    repl.replicas.lock().insert(id, Replica { addr, ack: 0 });
+    repl.replicas.lock().insert(
+        id,
+        Replica {
+            addr,
+            ack: 0,
+            acked_at: None,
+        },
+    );
     repl.stats.replicas.fetch_add(1, Relaxed);
     let _registered = Registered(repl, id);
     info!(%addr, from, "replica online");
@@ -606,16 +663,36 @@ pub async fn serve_replica(
                     return Ok(());
                 }
                 let mut ack = None;
+                let mut announce_port = None;
                 while let Some(a) = resp::parse_command(&mut rbuf, &limits).map_err(io::Error::other)? {
                     if a.len() == 3 && a[0].eq_ignore_ascii_case(b"REPLCONF") {
-                        ack = std::str::from_utf8(&a[2]).ok().and_then(|n| n.parse().ok()).or(ack);
+                        if a[1].eq_ignore_ascii_case(b"ACK") {
+                            ack = std::str::from_utf8(&a[2])
+                                .ok()
+                                .and_then(|n| n.parse().ok())
+                                .or(ack);
+                        } else if a[1].eq_ignore_ascii_case(b"LISTENING-PORT") {
+                            announce_port = std::str::from_utf8(&a[2])
+                                .ok()
+                                .and_then(|port| port.parse::<u16>().ok())
+                                .filter(|port| *port != 0)
+                                .or(announce_port);
+                        }
                     }
                 }
-                if let Some(ack) = ack {
+                if ack.is_some() || announce_port.is_some() {
                     if let Some(r) = repl.replicas.lock().get_mut(&id) {
-                        r.ack = ack;
+                        if let Some(port) = announce_port {
+                            r.addr.set_port(port);
+                        }
+                        if let Some(ack) = ack {
+                            r.ack = ack;
+                            r.acked_at = Some(Instant::now());
+                        }
                     }
-                    repl.acked.send_replace(());
+                    if ack.is_some() {
+                        repl.acked.send_replace(());
+                    }
                 }
             }
             _ = tick.changed() => {}
@@ -851,6 +928,7 @@ async fn sync(
     let (_, offset, watermarks) = have.as_mut().expect("set above");
     repl.stats.link_up.store(1, Relaxed);
 
+    let mut announced_port = false;
     loop {
         let mut batch = Vec::new();
         let mut bytes = 0;
@@ -904,6 +982,12 @@ async fn sync(
             }
         }
         out.clear();
+        if !announced_port {
+            if let Some(port) = repl.cfg.replica_announce_port {
+                resp::encode_command(&mut out, &["REPLCONF", "listening-port", &port.to_string()]);
+                announced_port = true;
+            }
+        }
         resp::encode_command(&mut out, &["REPLCONF", "ACK", &offset.to_string()]);
         send(&mut sock, d, &out).await?;
         if timeout(d, sock.read_buf(&mut rbuf))
@@ -913,5 +997,40 @@ async fn sync(
         {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_does_not_count_replica_before_ack_at_zero_offset() {
+        let store = Store::new(1);
+        let repl = Replication::new(
+            ReplConfig {
+                min_replicas_to_write: 1,
+                min_replicas_max_lag: Duration::from_secs(2),
+                ..ReplConfig::default()
+            },
+            &store,
+            Arc::new(ReplStats::default()),
+        );
+        let id = repl.next_replica.fetch_add(1, Relaxed);
+        repl.replicas.lock().insert(
+            id,
+            Replica {
+                addr: "127.0.0.1:1".parse().unwrap(),
+                ack: 0,
+                acked_at: None,
+            },
+        );
+
+        assert!(repl.should_reject_writes());
+        assert_eq!(repl.wait_acks(0, 1, Some(Duration::ZERO)).await, 0);
+
+        repl.replicas.lock().get_mut(&id).unwrap().acked_at = Some(Instant::now());
+        assert_eq!(repl.wait_acks(0, 1, Some(Duration::ZERO)).await, 1);
+        assert!(!repl.should_reject_writes());
     }
 }

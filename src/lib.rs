@@ -16,6 +16,7 @@ pub mod pubsub;
 pub mod replication;
 pub mod resp;
 pub mod scripting;
+pub mod sentinel;
 pub mod server;
 pub mod store;
 pub mod stream;

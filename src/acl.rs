@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
+use bytes::Bytes;
 use parking_lot::{Mutex, RwLock};
 use tokio::sync::watch;
 
@@ -97,6 +98,7 @@ pub const COMMANDS: &[&str] = &[
     "hmget",
     "hset",
     "hsetnx",
+    "hscan",
     "hstrlen",
     "hvals",
     "hincrby",
@@ -138,11 +140,30 @@ pub const COMMANDS: &[&str] = &[
     "rpop",
     "rpush",
     "rpushx",
+    "scan",
+    "scard",
+    "sadd",
     "save",
     "script",
     "select",
     "set",
+    "sdiff",
+    "sdiffstore",
+    "sinter",
+    "sintercard",
+    "sinterstore",
+    "sismember",
+    "smembers",
+    "smismember",
+    "smove",
+    "spop",
+    "srandmember",
+    "srem",
+    "sunion",
+    "sunionstore",
     "subscribe",
+    "sscan",
+    "zscan",
     "ttl",
     "type",
     "unlink",
@@ -187,6 +208,7 @@ pub const COMMANDS: &[&str] = &[
     "zrevrangebyscore",
     "zrevrank",
     "zscore",
+    "zscan",
 ];
 
 #[derive(Clone, Debug)]
@@ -972,6 +994,7 @@ fn command_categories(command: &str) -> u32 {
             | "pexpire"
             | "pttl"
             | "restore"
+            | "scan"
             | "ttl"
             | "type"
             | "unlink"
@@ -982,6 +1005,7 @@ fn command_categories(command: &str) -> u32 {
             | "dump"
             | "exists"
             | "get"
+            | "hscan"
             | "hexists"
             | "hget"
             | "hgetall"
@@ -995,6 +1019,17 @@ fn command_categories(command: &str) -> u32 {
             | "lrange"
             | "mget"
             | "pttl"
+            | "scan"
+            | "scard"
+            | "sdiff"
+            | "sinter"
+            | "sintercard"
+            | "sismember"
+            | "smembers"
+            | "smismember"
+            | "srandmember"
+            | "sunion"
+            | "sscan"
             | "ttl"
             | "type"
             | "xlen"
@@ -1015,6 +1050,7 @@ fn command_categories(command: &str) -> u32 {
             | "zrevrangebyscore"
             | "zrevrank"
             | "zscore"
+            | "zscan"
     );
     let write = matches!(
         command,
@@ -1052,6 +1088,13 @@ fn command_categories(command: &str) -> u32 {
             | "rpush"
             | "rpushx"
             | "set"
+            | "sdiffstore"
+            | "sinterstore"
+            | "sadd"
+            | "srem"
+            | "spop"
+            | "smove"
+            | "sunionstore"
             | "unlink"
             | "xack"
             | "xadd"
@@ -1084,8 +1127,30 @@ fn command_categories(command: &str) -> u32 {
             | "hvals"
             | "hincrby"
             | "hincrbyfloat"
+            | "hscan"
     ) {
         HASH
+    } else if matches!(
+        command,
+        "sadd"
+            | "scard"
+            | "sdiff"
+            | "sdiffstore"
+            | "sinter"
+            | "sintercard"
+            | "sinterstore"
+            | "sismember"
+            | "smembers"
+            | "smismember"
+            | "smove"
+            | "spop"
+            | "srandmember"
+            | "srem"
+            | "sscan"
+            | "sunion"
+            | "sunionstore"
+    ) {
+        SET
     } else if matches!(
         command,
         "blmove"
@@ -1254,11 +1319,22 @@ fn command_categories(command: &str) -> u32 {
             | "replconf"
             | "replicaof"
             | "restore"
+            | "scan"
             | "save"
             | "set"
             | "script"
             | "slaveof"
             | "subscribe"
+            | "sscan"
+            | "sinter"
+            | "sintercard"
+            | "sinterstore"
+            | "smembers"
+            | "srandmember"
+            | "sdiff"
+            | "sdiffstore"
+            | "sunion"
+            | "sunionstore"
             | "unsubscribe"
             | "wait"
             | "xgroup"
@@ -1269,6 +1345,8 @@ fn command_categories(command: &str) -> u32 {
             | "xreadgroup"
             | "xrevrange"
             | "xtrim"
+            | "hscan"
+            | "zscan"
             | "zrange"
             | "zrangebylex"
             | "zrangebyscore"
@@ -1286,15 +1364,24 @@ fn command_categories(command: &str) -> u32 {
     categories
 }
 
-pub fn command_key_access(name: &[u8]) -> u8 {
+pub fn command_key_access(name: &[u8], args: &[Bytes], key: &[u8]) -> u8 {
     if matches!(name, b"EVAL_RO" | b"EVALSHA_RO") {
         return KEY_READ;
     }
     if matches!(name, b"EVAL" | b"EVALSHA") {
         return KEY_READ | KEY_WRITE;
     }
-    if matches!(name, b"LMOVE" | b"BLMOVE") {
+    if matches!(name, b"LMOVE" | b"BLMOVE" | b"SMOVE") {
         return KEY_READ | KEY_WRITE;
+    }
+    if matches!(name, b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE") {
+        let destination = args
+            .get(1)
+            .is_some_and(|destination| destination.as_ref() == key);
+        let source = args
+            .get(2..)
+            .is_some_and(|sources| sources.iter().any(|source| source.as_ref() == key));
+        return (u8::from(destination) * KEY_WRITE) | (u8::from(source) * KEY_READ);
     }
     if matches!(name, b"WATCH" | b"XINFO") {
         return KEY_READ;
@@ -1308,7 +1395,15 @@ pub fn command_key_access(name: &[u8]) -> u8 {
     }
 }
 
-fn glob_match(pattern: &[u8], value: &[u8]) -> bool {
+pub fn is_write_command(name: &[u8]) -> bool {
+    if name.eq_ignore_ascii_case(b"EVAL") || name.eq_ignore_ascii_case(b"EVALSHA") {
+        return true;
+    }
+    let command = String::from_utf8_lossy(name).to_ascii_lowercase();
+    command_categories(&command) & WRITE != 0
+}
+
+pub(crate) fn glob_match(pattern: &[u8], value: &[u8]) -> bool {
     fn class(pattern: &[u8], value: u8) -> Option<(bool, usize)> {
         let mut end = 1;
         while end < pattern.len() {
@@ -1603,6 +1698,24 @@ mod tests {
         assert_eq!(user.channels, vec![b"events:*".to_vec()]);
         assert!(glob_match(b"a[^0-9]*", b"abc"));
         assert!(!glob_match(b"a[^0-9]*", b"a7"));
+    }
+
+    #[test]
+    fn set_multi_key_commands_use_their_read_and_write_key_modes() {
+        let b = Bytes::from_static;
+        let store = [b(b"SINTERSTORE"), b(b"destination"), b(b"source:one")];
+        assert_eq!(command_key_access(&store[0], &store, &store[1]), KEY_WRITE);
+        assert_eq!(command_key_access(&store[0], &store, &store[2]), KEY_READ);
+        let same_key = [b(b"SINTERSTORE"), b(b"same"), b(b"same")];
+        assert_eq!(
+            command_key_access(&same_key[0], &same_key, &same_key[1]),
+            KEY_READ | KEY_WRITE
+        );
+        let move_args = [b(b"SMOVE"), b(b"source"), b(b"destination")];
+        assert_eq!(
+            command_key_access(&move_args[0], &move_args, &move_args[1]),
+            KEY_READ | KEY_WRITE
+        );
     }
 
     #[test]

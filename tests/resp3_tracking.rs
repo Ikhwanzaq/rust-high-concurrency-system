@@ -929,6 +929,31 @@ async fn resp3_shapes_and_tracking_modes() {
     server.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tracking_invalidates_set_reads_after_sadd() {
+    let server = start().await;
+    let mut tracked = Client::connect(server.addr).await;
+    let mut writer = Client::connect(server.addr).await;
+    assert!(matches!(
+        tracked.command(&[b"HELLO", b"3"]).await,
+        Reply::Map(_)
+    ));
+    assert_eq!(
+        tracked.command(&[b"CLIENT", b"TRACKING", b"ON"]).await,
+        Reply::ok()
+    );
+    let _ = tracked.command(&[b"SMEMBERS", b"tracking:set"]).await;
+    assert_eq!(
+        writer.command(&[b"SADD", b"tracking:set", b"member"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        read_push(&mut tracked).await,
+        vec![Bytes::from_static(b"tracking:set")]
+    );
+    server.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn randomized_local_cache_consistency() {
     let server = start().await;

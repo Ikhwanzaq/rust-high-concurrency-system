@@ -452,6 +452,67 @@ fn hash_aof_restart_preserves_digest() {
 }
 
 #[test]
+fn set_aof_restart_replays_random_removal_and_transactional_moves() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut client = server.client();
+    assert_eq!(
+        client.cmd(&["SADD", "set:pop", "one", "two"]),
+        Reply::Int(2)
+    );
+    assert!(matches!(
+        client.cmd(&["SPOP", "set:pop"]),
+        Reply::Bulk(Some(_))
+    ));
+    assert_eq!(client.cmd(&["SADD", "set:source", "member"]), Reply::Int(1));
+    assert_eq!(
+        client.cmd(&["SMOVE", "set:source", "set:destination", "member"]),
+        Reply::Int(1)
+    );
+    assert_eq!(client.cmd(&["SADD", "set:left", "overlap"]), Reply::Int(1));
+    assert_eq!(client.cmd(&["SADD", "set:right", "overlap"]), Reply::Int(1));
+    assert_eq!(
+        client.cmd(&["SINTERSTORE", "set:intersection", "set:left", "set:right"]),
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&["PEXPIRE", "set:intersection", "600000"]),
+        Reply::Int(1)
+    );
+    let expected = client.cmd(&["DEBUG", "DIGEST"]);
+    drop(client);
+    server.kill9();
+
+    let aof = std::fs::read(dir.path().join("appendonly.1.aof")).unwrap();
+    assert!(!aof.windows(b"SPOP".len()).any(|window| window == b"SPOP"));
+    assert!(aof.windows(b"SREM".len()).any(|window| window == b"SREM"));
+    assert!(aof.windows(b"__TXN".len()).any(|window| window == b"__TXN"));
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected);
+    assert_eq!(client.cmd(&["SCARD", "set:pop"]), Reply::Int(1));
+    assert_eq!(
+        client.cmd(&["SMISMEMBER", "set:source", "member"]),
+        Reply::Array(Some(vec![Reply::Int(0)]))
+    );
+    assert_eq!(
+        client.cmd(&["SMISMEMBER", "set:destination", "member"]),
+        Reply::Array(Some(vec![Reply::Int(1)]))
+    );
+    assert_eq!(
+        client.cmd(&["SMEMBERS", "set:intersection"]),
+        Reply::Array(Some(vec![Reply::bulk("overlap")]))
+    );
+    assert!(matches!(
+        client.cmd(&["PTTL", "set:intersection"]),
+        Reply::Int(ms) if ms > 0
+    ));
+    restarted.stop();
+}
+
+#[test]
 fn sorted_set_aof_restart_preserves_digest() {
     let dir = tempfile::tempdir().unwrap();
     let flags = ["--appendfsync", "always"];

@@ -475,6 +475,10 @@ fn follower_acknowledges_exactly_what_it_applied_and_resumes_from_there() {
     until("loading", || fc.info("master_sync_in_progress") == "1");
     assert!(matches!(fc.cmd(&["GET", "full"]), Reply::Error(e) if e.starts_with("LOADING")));
     s.write_all(b"*1\r\n$7\r\nSYNCEND\r\n").unwrap();
+    assert_eq!(
+        next_command(&mut s, &mut buf),
+        ["REPLCONF", "listening-port", &f.port.to_string()]
+    );
     assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
     assert_eq!(fc.cmd(&["GET", "full"]), Reply::bulk("1"));
 
@@ -496,6 +500,10 @@ fn follower_acknowledges_exactly_what_it_applied_and_resumes_from_there() {
         ["PSYNC", "leader-1", "1000"]
     );
     s.write_all(b"+CONTINUE\r\n").unwrap();
+    assert_eq!(
+        next_command(&mut s, &mut buf),
+        ["REPLCONF", "listening-port", &f.port.to_string()]
+    );
     assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
     s.write_all(SET_A).unwrap();
     s.write_all(SET_A).unwrap();
@@ -616,6 +624,47 @@ fn wait_counts_only_followers_that_acknowledged_the_write() {
 }
 
 #[test]
+fn min_replicas_write_gate_tracks_recent_replica_acknowledgements() {
+    let leader = node(&[
+        "--min-replicas-to-write",
+        "1",
+        "--min-replicas-max-lag",
+        "2",
+    ]);
+    let mut lc = leader.client();
+    let no_replicas = "NOREPLICAS Not enough good replicas to write.";
+    assert_eq!(
+        lc.cmd(&["SET", "guarded", "initial"]),
+        Reply::Error(no_replicas.into())
+    );
+    assert_eq!(lc.cmd(&["MULTI"]), Reply::ok());
+    assert_eq!(
+        lc.cmd(&["SET", "guarded", "transaction"]),
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(lc.cmd(&["EXEC"]), Reply::Error(no_replicas.into()));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    until("guarded follower connected", || {
+        lc.info("connected_slaves") == "1"
+    });
+    assert_eq!(lc.cmd(&["WAIT", "1", "5000"]), Reply::Int(1));
+    assert_eq!(lc.cmd(&["SET", "guarded", "replicated"]), Reply::ok());
+    drop(lc);
+    follower.kill9();
+
+    let mut lc = leader.client();
+    until("guarded follower disconnected", || {
+        lc.info("connected_slaves") == "0"
+    });
+    thread::sleep(Duration::from_millis(2_100));
+    assert_eq!(
+        lc.cmd(&["SET", "guarded", "isolated"]),
+        Reply::Error(no_replicas.into())
+    );
+}
+
+#[test]
 fn full_resync_transfers_large_ttl_hash_in_hset_chunks() {
     let leader = node(&[]);
     let mut lc = leader.client();
@@ -690,6 +739,96 @@ fn full_resync_transfers_large_ttl_sorted_set_in_zadd_chunks() {
     let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
     assert_eq!(fc.cmd(&["ZCARD", "large-zset"]), Reply::Int(5_000));
     assert!(matches!(fc.cmd(&["PTTL", "large-zset"]), Reply::Int(ms) if ms > 0));
+    assert_eq!(digest(&mut fc), leader_digest);
+}
+
+#[test]
+fn set_replication_converges_under_concurrent_spop_and_sadd() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    let initial = (0..1_000)
+        .map(|index| format!("initial-{index:04}"))
+        .collect::<Vec<_>>();
+    let mut args = vec!["SADD".to_string(), "replication-set".to_string()];
+    args.extend(initial);
+    let refs: Vec<_> = args.iter().map(String::as_str).collect();
+    assert_eq!(lc.cmd(&refs), Reply::Int(1_000));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("set initial full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+
+    let start = Arc::new(std::sync::Barrier::new(3));
+    let add_start = start.clone();
+    let add_port = leader.port;
+    let add = thread::spawn(move || {
+        let mut client = Client::connect(add_port).unwrap();
+        add_start.wait();
+        for index in 0..2_000 {
+            assert_eq!(
+                client.cmd(&["SADD", "replication-set", &format!("added-{index:04}")]),
+                Reply::Int(1)
+            );
+        }
+    });
+    let pop_start = start.clone();
+    let pop_port = leader.port;
+    let pop = thread::spawn(move || {
+        let mut client = Client::connect(pop_port).unwrap();
+        pop_start.wait();
+        for _ in 0..2_000 {
+            assert!(matches!(
+                client.cmd(&["SPOP", "replication-set"]),
+                Reply::Bulk(Some(_)) | Reply::Bulk(None)
+            ));
+        }
+    });
+    start.wait();
+    add.join().unwrap();
+    pop.join().unwrap();
+
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(
+        fc.cmd(&["SCARD", "replication-set"]),
+        lc.cmd(&["SCARD", "replication-set"])
+    );
+    assert_eq!(digest(&mut fc), leader_digest);
+}
+
+#[test]
+fn full_resync_transfers_one_million_set_members_in_idempotent_chunks() {
+    const MEMBERS: usize = 1_000_000;
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    for start in (0..MEMBERS).step_by(1024) {
+        let end = (start + 1024).min(MEMBERS);
+        let mut args = Vec::with_capacity(2 + end - start);
+        args.push("SADD".to_string());
+        args.push("large-set".to_string());
+        args.extend((start..end).map(|index| format!("member-{index:07}")));
+        let refs: Vec<_> = args.iter().map(String::as_str).collect();
+        assert_eq!(lc.cmd(&refs), Reply::Int((end - start) as i64));
+    }
+    assert_eq!(lc.cmd(&["PEXPIRE", "large-set", "600000"]), Reply::Int(1));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("one million member set full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(fc.cmd(&["SCARD", "large-set"]), Reply::Int(MEMBERS as i64));
+    assert_eq!(
+        fc.cmd(&["SISMEMBER", "large-set", "member-0000000"]),
+        Reply::Int(1)
+    );
+    assert_eq!(
+        fc.cmd(&["SISMEMBER", "large-set", "member-0999999"]),
+        Reply::Int(1)
+    );
+    assert!(matches!(fc.cmd(&["PTTL", "large-set"]), Reply::Int(ms) if ms > 0));
     assert_eq!(digest(&mut fc), leader_digest);
 }
 
