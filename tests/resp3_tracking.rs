@@ -1,14 +1,15 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use rhcs::resp::{encode_command, parse_reply, Reply};
 use rhcs::server::{Config, Server};
 use rhcs::store::Eviction;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::oneshot;
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 struct Running {
@@ -68,12 +69,23 @@ impl Client {
     }
 
     async fn read_reply(&mut self) -> Reply {
-        loop {
-            if let Some(reply) = parse_reply(&mut self.buffer).unwrap() {
-                return reply;
-            }
-            let count = self.stream.read_buf(&mut self.buffer).await.unwrap();
-            assert_ne!(count, 0, "server closed the connection");
+        read_reply_from(&mut self.stream, &mut self.buffer)
+            .await
+            .expect("server closed the connection")
+    }
+}
+
+async fn read_reply_from(
+    stream: &mut (impl AsyncRead + Unpin),
+    buffer: &mut BytesMut,
+) -> Option<Reply> {
+    loop {
+        if let Some(reply) = parse_reply(buffer).unwrap() {
+            return Some(reply);
+        }
+        let count = stream.read_buf(buffer).await.unwrap();
+        if count == 0 {
+            return None;
         }
     }
 }
@@ -110,17 +122,186 @@ async fn read_push(client: &mut Client) -> Vec<Bytes> {
     push_keys(reply)
 }
 
-async fn drain_pushes(client: &mut Client, cache: &mut HashMap<Bytes, Option<Bytes>>) {
-    loop {
-        match tokio::time::timeout(Duration::from_millis(10), client.read_reply()).await {
-            Ok(reply) => {
-                for key in push_keys(reply) {
-                    cache.remove(&key);
+struct TrackingCache {
+    writer: tokio::net::tcp::OwnedWriteHalf,
+    replies: mpsc::UnboundedReceiver<Reply>,
+    values: HashMap<Bytes, Option<Bytes>>,
+    invalidation_epoch: u64,
+}
+
+impl TrackingCache {
+    async fn connect(addr: SocketAddr) -> TrackingCache {
+        let mut client = Client::connect(addr).await;
+        client.command(&[b"HELLO", b"3"]).await;
+        assert_eq!(
+            client.command(&[b"CLIENT", b"TRACKING", b"ON"]).await,
+            Reply::ok()
+        );
+        let Client { stream, mut buffer } = client;
+        let (mut reader, writer) = stream.into_split();
+        let (reply_sender, replies) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(reply) = read_reply_from(&mut reader, &mut buffer).await {
+                if reply_sender.send(reply).is_err() {
+                    break;
                 }
             }
-            Err(_) => return,
+        });
+        TrackingCache {
+            writer,
+            replies,
+            values: HashMap::new(),
+            invalidation_epoch: 0,
         }
     }
+
+    async fn command(&mut self, args: &[&[u8]]) -> Reply {
+        let mut request = BytesMut::new();
+        encode_command(&mut request, args);
+        self.writer.write_all(&request).await.unwrap();
+        loop {
+            let reply = self
+                .replies
+                .recv()
+                .await
+                .expect("tracking reader task stopped");
+            if matches!(&reply, Reply::Push(_)) {
+                self.apply_invalidation(reply);
+            } else {
+                return reply;
+            }
+        }
+    }
+
+    async fn get(&mut self, key: &Bytes) -> Option<Bytes> {
+        if self.values.contains_key(key) {
+            self.drain_available_pushes();
+            if let Some(value) = self.values.get(key) {
+                return value.clone();
+            }
+        }
+        let epoch = self.invalidation_epoch;
+        let value = match self.command(&[b"GET", key]).await {
+            Reply::Bulk(value) => value,
+            Reply::Null => None,
+            other => panic!("unexpected GET reply {other:?}"),
+        };
+        if epoch == self.invalidation_epoch {
+            self.values.insert(key.clone(), value.clone());
+        }
+        value
+    }
+
+    fn drain_available_pushes(&mut self) {
+        while let Ok(reply) = self.replies.try_recv() {
+            self.apply_invalidation(reply);
+        }
+    }
+
+    fn apply_invalidation(&mut self, reply: Reply) {
+        self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
+        let keys = push_keys(reply);
+        if keys.is_empty() {
+            self.values.clear();
+        } else {
+            for key in keys {
+                self.values.remove(&key);
+            }
+        }
+    }
+
+    async fn drain_pushes(&mut self) {
+        loop {
+            match tokio::time::timeout(Duration::from_millis(10), self.replies.recv()).await {
+                Ok(Some(reply)) => self.apply_invalidation(reply),
+                Ok(None) | Err(_) => return,
+            }
+        }
+    }
+}
+
+enum PropertyOp {
+    Get(Bytes),
+    Set(Bytes, Bytes),
+    Del(Bytes),
+    Expire(Bytes),
+    Multi(Bytes, Bytes, Bytes),
+    FlushAll,
+}
+
+async fn run_cache_case(
+    mut cache: TrackingCache,
+    operations: Vec<PropertyOp>,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> TrackingCache {
+    barrier.wait().await;
+    for operation in operations {
+        if let PropertyOp::Get(key) = operation {
+            cache.get(&key).await;
+        } else {
+            panic!("writer operation assigned to a caching client");
+        }
+        tokio::task::yield_now().await;
+    }
+    cache
+}
+
+async fn run_writer_case(
+    mut writer: Client,
+    operations: Vec<PropertyOp>,
+    barrier: Arc<tokio::sync::Barrier>,
+) -> Client {
+    barrier.wait().await;
+    for operation in operations {
+        match operation {
+            PropertyOp::Set(key, value) => {
+                assert_eq!(writer.command(&[b"SET", &key, &value]).await, Reply::ok());
+            }
+            PropertyOp::Del(key) => {
+                assert!(matches!(
+                    writer.command(&[b"DEL", &key]).await,
+                    Reply::Int(_)
+                ));
+            }
+            PropertyOp::Expire(key) => {
+                assert!(matches!(
+                    writer.command(&[b"EXPIRE", &key, b"600"]).await,
+                    Reply::Int(_)
+                ));
+            }
+            PropertyOp::Multi(key, other_key, value) => {
+                assert_eq!(writer.command(&[b"MULTI"]).await, Reply::ok());
+                assert_eq!(
+                    writer.command(&[b"SET", &key, &value]).await,
+                    Reply::Simple("QUEUED".into())
+                );
+                assert_eq!(
+                    writer.command(&[b"DEL", &other_key]).await,
+                    Reply::Simple("QUEUED".into())
+                );
+                assert_eq!(
+                    writer.command(&[b"EXPIRE", &key, b"600"]).await,
+                    Reply::Simple("QUEUED".into())
+                );
+                assert!(matches!(
+                    writer.command(&[b"EXEC"]).await,
+                    Reply::Array(Some(_))
+                ));
+            }
+            PropertyOp::FlushAll => loop {
+                match writer.command(&[b"FLUSHALL"]).await {
+                    Reply::Simple(reply) if reply == "OK" => break,
+                    Reply::Error(error) if error == "TRYAGAIN key is being migrated" => {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    other => panic!("FLUSHALL failed: {other:?}"),
+                }
+            },
+            PropertyOp::Get(_) => panic!("cache operation assigned to a writer"),
+        }
+        tokio::task::yield_now().await;
+    }
+    writer
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -540,54 +721,126 @@ async fn resp3_shapes_and_tracking_modes() {
     server.stop().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn randomized_local_cache_consistency() {
     let server = start().await;
-    let mut tracked = Client::connect(server.addr).await;
-    let mut writer = Client::connect(server.addr).await;
-    tracked.command(&[b"HELLO", b"3"]).await;
-    assert_eq!(
-        tracked.command(&[b"CLIENT", b"TRACKING", b"ON"]).await,
-        Reply::ok()
-    );
+    let mut writer0 = Client::connect(server.addr).await;
+    assert_eq!(writer0.command(&[b"FLUSHALL"]).await, Reply::ok());
+    let keys: Vec<_> = (0..24)
+        .map(|index| Bytes::from(format!("property:{index}")))
+        .collect();
+    for (index, key) in keys.iter().enumerate() {
+        let value = Bytes::from(format!("initial-{index}"));
+        assert_eq!(writer0.command(&[b"SET", key, &value]).await, Reply::ok());
+    }
+    let mut writer1 = Client::connect(server.addr).await;
+    let mut cache0 = TrackingCache::connect(server.addr).await;
+    let mut cache1 = TrackingCache::connect(server.addr).await;
+    let mut cache2 = TrackingCache::connect(server.addr).await;
+    let mut cache3 = TrackingCache::connect(server.addr).await;
+    for key in &keys {
+        cache0.get(key).await;
+        cache1.get(key).await;
+        cache2.get(key).await;
+        cache3.get(key).await;
+    }
 
-    let mut cache = HashMap::<Bytes, Option<Bytes>>::new();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    for step in 0..240 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let key = Bytes::from(format!("property:{}", (seed >> 32) % 12));
-        match (seed >> 24) % 3 {
-            0 => {
-                let reply = tracked.command(&[b"GET", &key]).await;
-                let value = match reply {
+    for case in 0..200 {
+        let mut cache_operations: [Vec<PropertyOp>; 4] = std::array::from_fn(|_| Vec::new());
+        let mut writer_operations: [Vec<PropertyOp>; 2] = std::array::from_fn(|_| Vec::new());
+        for step in 0..500 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let kind = if step < 6 {
+                step
+            } else {
+                ((seed >> 24) % 6) as usize
+            };
+            let key = keys[((seed >> 32) as usize) % keys.len()].clone();
+            let writer = if step < 6 {
+                step % writer_operations.len()
+            } else {
+                ((seed >> 16) as usize) % writer_operations.len()
+            };
+            match kind {
+                0 => {
+                    let cache = ((seed >> 8) as usize) % cache_operations.len();
+                    cache_operations[cache].push(PropertyOp::Get(key));
+                }
+                1 => writer_operations[writer].push(PropertyOp::Set(
+                    key,
+                    Bytes::from(format!("value-{case}-{step}-{seed}")),
+                )),
+                2 => writer_operations[writer].push(PropertyOp::Del(key)),
+                3 => writer_operations[writer].push(PropertyOp::Expire(key)),
+                4 => {
+                    let other_key = keys[((seed >> 40) as usize) % keys.len()].clone();
+                    writer_operations[writer].push(PropertyOp::Multi(
+                        key,
+                        other_key,
+                        Bytes::from(format!("multi-{case}-{step}-{seed}")),
+                    ));
+                }
+                5 => writer_operations[writer].push(PropertyOp::FlushAll),
+                _ => unreachable!(),
+            }
+        }
+        assert_eq!(
+            cache_operations.iter().map(Vec::len).sum::<usize>()
+                + writer_operations.iter().map(Vec::len).sum::<usize>(),
+            500
+        );
+
+        let [cache_ops0, cache_ops1, cache_ops2, cache_ops3] = cache_operations;
+        let [writer_ops0, writer_ops1] = writer_operations;
+        let barrier = Arc::new(tokio::sync::Barrier::new(6));
+        let (
+            cache0_result,
+            cache1_result,
+            cache2_result,
+            cache3_result,
+            writer0_result,
+            writer1_result,
+        ) = tokio::join!(
+            tokio::spawn(run_cache_case(cache0, cache_ops0, Arc::clone(&barrier))),
+            tokio::spawn(run_cache_case(cache1, cache_ops1, Arc::clone(&barrier))),
+            tokio::spawn(run_cache_case(cache2, cache_ops2, Arc::clone(&barrier))),
+            tokio::spawn(run_cache_case(cache3, cache_ops3, Arc::clone(&barrier))),
+            tokio::spawn(run_writer_case(writer0, writer_ops0, Arc::clone(&barrier))),
+            tokio::spawn(run_writer_case(writer1, writer_ops1, Arc::clone(&barrier))),
+        );
+        cache0 = cache0_result.unwrap();
+        cache1 = cache1_result.unwrap();
+        cache2 = cache2_result.unwrap();
+        cache3 = cache3_result.unwrap();
+        writer0 = writer0_result.unwrap();
+        writer1 = writer1_result.unwrap();
+
+        tokio::join!(
+            cache0.drain_pushes(),
+            cache1.drain_pushes(),
+            cache2.drain_pushes(),
+            cache3.drain_pushes(),
+        );
+        let mut stale_entries = 0;
+        for cache in [&cache0, &cache1, &cache2, &cache3] {
+            for (cached_key, cached_value) in &cache.values {
+                let truth = match writer0.command(&[b"GET", cached_key]).await {
                     Reply::Bulk(value) => value,
                     Reply::Null => None,
-                    other => panic!("unexpected GET reply {other:?}"),
+                    other => panic!("unexpected truth GET reply {other:?}"),
                 };
-                cache.insert(key.clone(), value);
-            }
-            1 => {
-                let value = Bytes::from(format!("value-{step}"));
-                writer.command(&[b"SET", &key, &value]).await;
-                drain_pushes(&mut tracked, &mut cache).await;
-            }
-            _ => {
-                writer.command(&[b"DEL", &key]).await;
-                drain_pushes(&mut tracked, &mut cache).await;
+                if cached_value != &truth {
+                    stale_entries += 1;
+                    eprintln!(
+                        "stale cache entry case={case} key={cached_key:?} cached={cached_value:?} truth={truth:?}"
+                    );
+                }
             }
         }
-        for (cached_key, cached_value) in &cache {
-            let truth = writer.command(&[b"GET", cached_key]).await;
-            let truth = match truth {
-                Reply::Bulk(value) => value,
-                Reply::Null => None,
-                other => panic!("unexpected truth GET reply {other:?}"),
-            };
-            assert_eq!(
-                cached_value, &truth,
-                "stale cache value at step {step} for key {cached_key:?}"
-            );
-        }
+        assert_eq!(stale_entries, 0, "stale cache entries after case {case}");
     }
     server.stop().await;
 }

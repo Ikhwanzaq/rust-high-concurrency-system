@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 
 use bytes::Bytes;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
+use smallvec::SmallVec;
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -26,13 +27,13 @@ struct Client {
     options: Options,
     sender: mpsc::Sender<PushFrame>,
     disconnect: watch::Sender<bool>,
-    tracked_keys: HashSet<(usize, Bytes)>,
+    tracked_keys: Mutex<HashSet<(usize, Bytes)>>,
 }
 
 pub struct TrackingHub {
     active: Arc<AtomicUsize>,
-    clients: Mutex<HashMap<u64, Client>>,
-    shards: Vec<Mutex<HashMap<Bytes, HashSet<u64>>>>,
+    clients: RwLock<HashMap<u64, Client>>,
+    shards: Vec<Mutex<HashMap<Bytes, SmallVec<[u64; 4]>>>>,
     max_keys: usize,
     configured_max_keys: usize,
     disconnects: AtomicU64,
@@ -63,7 +64,7 @@ impl TrackingHub {
     pub fn new(shards: usize, max_keys: usize) -> TrackingHub {
         TrackingHub {
             active: Arc::new(AtomicUsize::new(0)),
-            clients: Mutex::new(HashMap::new()),
+            clients: RwLock::new(HashMap::new()),
             shards: (0..shards).map(|_| Mutex::new(HashMap::new())).collect(),
             max_keys: if max_keys == 0 { usize::MAX } else { max_keys },
             configured_max_keys: max_keys,
@@ -100,18 +101,22 @@ impl TrackingHub {
                 shard
                     .iter()
                     .map(|(key, clients)| {
-                        std::mem::size_of::<(Bytes, HashSet<u64>)>()
+                        std::mem::size_of::<(Bytes, SmallVec<[u64; 4]>)>()
                             + key.len()
-                            + clients.len() * std::mem::size_of::<u64>()
+                            + if clients.spilled() {
+                                clients.len() * std::mem::size_of::<u64>()
+                            } else {
+                                0
+                            }
                     })
                     .sum::<usize>()
             })
             .sum::<usize>();
         let client_bytes = self
             .clients
-            .lock()
+            .read()
             .values()
-            .map(|client| client.tracked_keys.len() * std::mem::size_of::<(usize, Bytes)>())
+            .map(|client| client.tracked_keys.lock().len() * std::mem::size_of::<(usize, Bytes)>())
             .sum::<usize>();
         table_bytes + client_bytes
     }
@@ -123,32 +128,37 @@ impl TrackingHub {
         sender: mpsc::Sender<PushFrame>,
         disconnect: watch::Sender<bool>,
     ) {
-        let mut clients = self.clients.lock();
-        let tracked_keys = clients
-            .remove(&id)
-            .map_or_else(HashSet::new, |client| client.tracked_keys);
+        let mut clients = self.clients.write();
+        let previous = clients.remove(&id);
+        let tracked_keys = previous.as_ref().map_or_else(HashSet::new, |client| {
+            std::mem::take(&mut *client.tracked_keys.lock())
+        });
         clients.insert(
             id,
             Client {
                 options,
                 sender,
                 disconnect,
-                tracked_keys,
+                tracked_keys: Mutex::new(tracked_keys),
             },
         );
-        self.active.fetch_add(1, Relaxed);
+        if previous.is_none() {
+            self.active.fetch_add(1, Relaxed);
+        }
     }
 
     pub fn unregister(&self, id: u64) {
-        let client = self.clients.lock().remove(&id);
+        let client = self.clients.write().remove(&id);
         let Some(client) = client else {
             return;
         };
         self.active.fetch_sub(1, Relaxed);
-        for (shard, key) in client.tracked_keys {
+        for (shard, key) in std::mem::take(&mut *client.tracked_keys.lock()) {
             let mut keys = self.shards[shard].lock();
             if let Some(clients) = keys.get_mut(&key) {
-                clients.remove(&id);
+                if let Some(index) = clients.iter().position(|client_id| *client_id == id) {
+                    clients.remove(index);
+                }
                 if clients.is_empty() {
                     keys.remove(&key);
                 }
@@ -156,58 +166,62 @@ impl TrackingHub {
         }
     }
 
-    pub fn track_read(&self, id: u64, shard: usize, key: &[u8]) {
-        if self.active.load(Relaxed) == 0 {
-            return;
-        }
-        let key = Bytes::copy_from_slice(key);
+    pub fn track_read(&self, id: u64, shard: usize, key: &Bytes) {
         let mut notifications: HashMap<u64, Vec<Bytes>> = HashMap::new();
         {
-            let mut clients = self.clients.lock();
+            let mut keys = self.shards[shard].lock();
+            let clients = self.clients.read();
             let Some(client) = clients.get(&id) else {
                 return;
             };
             if client.options.bcast {
                 return;
             }
-            let mut keys = self.shards[shard].lock();
-            if !keys.contains_key(&key) {
-                let per_shard_limit = self.max_keys / self.shards.len()
-                    + usize::from(shard < self.max_keys % self.shards.len());
+            let per_shard_limit = self.max_keys / self.shards.len()
+                + usize::from(shard < self.max_keys % self.shards.len());
+            if !keys.contains_key(key) {
                 if per_shard_limit == 0 {
-                    notifications.entry(id).or_default().push(key);
-                    drop(keys);
-                    drop(clients);
-                    self.enqueue(notifications, false);
-                    return;
-                }
-                if keys.len() >= per_shard_limit {
-                    if let Some(evicted) = keys.keys().next().cloned() {
-                        if let Some(ids) = keys.remove(&evicted) {
-                            for client_id in ids {
-                                if let Some(client) = clients.get_mut(&client_id) {
-                                    client.tracked_keys.remove(&(shard, evicted.clone()));
-                                    notifications
-                                        .entry(client_id)
-                                        .or_default()
-                                        .push(evicted.clone());
+                    notifications.entry(id).or_default().push(key.clone());
+                } else {
+                    if keys.len() >= per_shard_limit {
+                        if let Some(evicted) = keys.keys().next().cloned() {
+                            if let Some(ids) = keys.remove(&evicted) {
+                                for client_id in ids {
+                                    if let Some(client) = clients.get(&client_id) {
+                                        client
+                                            .tracked_keys
+                                            .lock()
+                                            .remove(&(shard, evicted.clone()));
+                                        notifications
+                                            .entry(client_id)
+                                            .or_default()
+                                            .push(evicted.clone());
+                                    }
                                 }
                             }
                         }
                     }
+                    keys.insert(key.clone(), SmallVec::<[u64; 4]>::new());
                 }
-                keys.entry(key.clone()).or_default();
             }
-            keys.get_mut(&key)
-                .expect("inserted tracking key")
-                .insert(id);
-            clients
-                .get_mut(&id)
-                .expect("registered client")
-                .tracked_keys
-                .insert((shard, key));
+            if per_shard_limit != 0 {
+                let is_new_association =
+                    !keys.get(key).expect("tracked key inserted").contains(&id);
+                if is_new_association {
+                    let stored_key = keys
+                        .get_key_value(key)
+                        .expect("tracked key inserted")
+                        .0
+                        .clone();
+                    let client_ids = keys.get_mut(key).expect("tracked key inserted");
+                    client_ids.push(id);
+                    client.tracked_keys.lock().insert((shard, stored_key));
+                }
+            }
         }
-        self.enqueue(notifications, false);
+        if !notifications.is_empty() {
+            self.enqueue(notifications, false);
+        }
     }
 
     pub fn invalidate(&self, shard: usize, keys: &[Bytes]) {
@@ -236,10 +250,10 @@ impl TrackingHub {
         }
         let origin = ORIGIN_CLIENT.with(Cell::get);
         {
-            let mut clients = self.clients.lock();
+            let clients = self.clients.read();
             for (shard, id, key) in removed {
-                if let Some(client) = clients.get_mut(&id) {
-                    client.tracked_keys.remove(&(shard, key.clone()));
+                if let Some(client) = clients.get(&id) {
+                    client.tracked_keys.lock().remove(&(shard, key.clone()));
                     if !(client.options.noloop && origin == Some(id)) {
                         notifications.entry(id).or_default().push(key);
                     }
@@ -278,9 +292,9 @@ impl TrackingHub {
         let mut notifications = HashMap::new();
         let origin = ORIGIN_CLIENT.with(Cell::get);
         {
-            let mut clients = self.clients.lock();
-            for (id, client) in clients.iter_mut() {
-                client.tracked_keys.clear();
+            let clients = self.clients.read();
+            for (id, client) in clients.iter() {
+                client.tracked_keys.lock().clear();
                 if !(client.options.noloop && origin == Some(*id)) {
                     notifications.insert(*id, Vec::new());
                 }
@@ -292,7 +306,7 @@ impl TrackingHub {
     fn enqueue(&self, notifications: HashMap<u64, Vec<Bytes>>, all: bool) {
         let mut disconnected = Vec::new();
         {
-            let clients = self.clients.lock();
+            let clients = self.clients.read();
             for (id, keys) in notifications {
                 let Some(client) = clients.get(&id) else {
                     continue;
@@ -323,14 +337,14 @@ mod tests {
         let (disconnect_tx, disconnect_rx) = watch::channel(false);
         hub.register(7, Options::default(), push_tx, disconnect_tx);
 
-        hub.track_read(7, 0, b"a");
-        hub.track_read(7, 0, b"b");
+        hub.track_read(7, 0, &Bytes::from_static(b"a"));
+        hub.track_read(7, 0, &Bytes::from_static(b"b"));
         assert_eq!(hub.table_entries(), 1);
         let eviction = push_rx.try_recv().unwrap();
         assert_eq!(eviction.keys, vec![Bytes::from_static(b"a")]);
 
         hub.invalidate(0, &[Bytes::from_static(b"b")]);
-        hub.track_read(7, 0, b"c");
+        hub.track_read(7, 0, &Bytes::from_static(b"c"));
         hub.invalidate(0, &[Bytes::from_static(b"c")]);
         assert!(*disconnect_rx.borrow());
         assert_eq!(hub.disconnects_total(), 1);

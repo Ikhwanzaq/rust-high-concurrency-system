@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measure pipelined GET throughput with RESP3 tracking enabled."""
+"""Compare pipelined RESP3 GET throughput with tracking on and off."""
 
 import argparse
 import concurrent.futures
@@ -94,12 +94,16 @@ def preload(address, keys, pipeline):
     sock.close()
 
 
-def run_client(address, worker, requests, keys, pipeline, ready, release):
+def run_client(address, worker, requests, keys, pipeline, tracking, ready, release):
     sock = connect(address)
     reader = Reader(sock)
-    sock.sendall(command("HELLO", "3") + command("CLIENT", "TRACKING", "ON"))
+    handshake = command("HELLO", "3")
+    if tracking:
+        handshake += command("CLIENT", "TRACKING", "ON")
+    sock.sendall(handshake)
     reader.reply()
-    reader.reply()
+    if tracking:
+        reader.reply()
     completed = 0
     while completed < requests:
         count = min(pipeline, requests - completed)
@@ -146,6 +150,7 @@ def main():
     parser.add_argument("--requests", type=int, default=1_000_000)
     parser.add_argument("--keys", type=int, default=100_000)
     parser.add_argument("--pipeline", type=int, default=16)
+    parser.add_argument("--no-tracking", action="store_true")
     args = parser.parse_args()
     preload(args.addr, args.keys, args.pipeline)
     per_client = [args.requests // args.conns] * args.conns
@@ -163,6 +168,7 @@ def main():
                 requests,
                 args.keys,
                 args.pipeline,
+                not args.no_tracking,
                 ready,
                 release,
             )
@@ -175,6 +181,7 @@ def main():
         results = [task.result() for task in tasks]
     print(
         "tracking GET benchmark: "
+        f"tracking={'off' if args.no_tracking else 'on'} "
         f"requests={sum(results)} conns={args.conns} pipeline={args.pipeline} "
         f"keys={args.keys} ops_per_sec={sum(results) / elapsed:.0f} "
         f"tracked_keys={metrics.get('client_tracking_tracked_keys', -1)} "

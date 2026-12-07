@@ -3137,8 +3137,9 @@ impl Store {
         self.tracking.unregister(id);
     }
 
-    pub fn track_read(&self, id: u64, key: &[u8]) {
-        self.tracking.track_read(id, self.shard_of(key), key);
+    pub fn track_read(&self, id: u64, key: &Bytes) {
+        self.tracking
+            .track_read(id, self.shard_of(key.as_ref()), key);
     }
 
     pub fn tracking_disconnects_total(&self) -> u64 {
