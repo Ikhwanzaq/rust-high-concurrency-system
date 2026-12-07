@@ -41,6 +41,73 @@ pub(crate) fn signed_value(value: u64, width: u8) -> i64 {
     }
 }
 
+pub(crate) fn count_bytes(data: &[u8]) -> u64 {
+    let mut chunks = data.chunks_exact(8);
+    let words = chunks
+        .by_ref()
+        .map(|chunk| {
+            let mut bytes = [0; 8];
+            bytes.copy_from_slice(chunk);
+            u64::from_ne_bytes(bytes).count_ones() as u64
+        })
+        .sum::<u64>();
+    words
+        + chunks
+            .remainder()
+            .iter()
+            .map(|byte| u64::from(byte.count_ones()))
+            .sum::<u64>()
+}
+
+pub(crate) fn find_bit(data: &[u8], bit: u8) -> Option<usize> {
+    let mut chunks = data.chunks_exact(8);
+    let mut offset = 0;
+    for chunk in &mut chunks {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(chunk);
+        let word = u64::from_ne_bytes(bytes);
+        if (bit == 1 && word != 0) || (bit == 0 && word != u64::MAX) {
+            for (index, byte) in chunk.iter().copied().enumerate() {
+                let matches = if bit == 1 { byte } else { !byte };
+                if matches != 0 {
+                    return Some(offset + index * 8 + matches.leading_zeros() as usize);
+                }
+            }
+        }
+        offset += 64;
+    }
+    for (index, byte) in chunks.remainder().iter().copied().enumerate() {
+        let matches = if bit == 1 { byte } else { !byte };
+        if matches != 0 {
+            return Some(offset + index * 8 + matches.leading_zeros() as usize);
+        }
+    }
+    None
+}
+
+pub(crate) fn find_bit_in_range(data: &[u8], start: u64, end: u64, bit: u8) -> Option<u64> {
+    if start > end {
+        return None;
+    }
+    let first_byte = (start / 8) as usize;
+    let last_byte = (end / 8) as usize;
+    if first_byte == last_byte {
+        return (start..=end).find(|offset| get_bit(data, *offset) == bit);
+    }
+    let first_end = (first_byte as u64 + 1) * 8;
+    if let Some(offset) = (start..first_end).find(|offset| get_bit(data, *offset) == bit) {
+        return Some(offset);
+    }
+    let middle_start = first_byte + 1;
+    if middle_start < last_byte {
+        if let Some(offset) = find_bit(&data[middle_start..last_byte], bit) {
+            return Some(middle_start as u64 * 8 + offset as u64);
+        }
+    }
+    let last_start = last_byte as u64 * 8;
+    (last_start..=end).find(|offset| get_bit(data, *offset) == bit)
+}
+
 pub(crate) fn count_bits(data: &[u8], start: u64, end: u64) -> u64 {
     if start > end {
         return 0;
@@ -58,16 +125,17 @@ pub(crate) fn count_bits(data: &[u8], start: u64, end: u64) -> u64 {
     let mut count = 0;
     let first_mask = 0xff >> first_bit;
     count += u64::from((data[first_byte] & first_mask).count_ones());
-    for byte in &data[first_byte + 1..last_byte] {
-        count += u64::from(byte.count_ones());
-    }
+    count += count_bytes(&data[first_byte + 1..last_byte]);
     let last_mask = 0xff << (7 - last_bit);
     count + u64::from((data[last_byte] & last_mask).count_ones())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{count_bits, get_bit, read_bits, set_bit, signed_value, write_bits};
+    use super::{
+        count_bits, count_bytes, find_bit, find_bit_in_range, get_bit, read_bits, set_bit,
+        signed_value, write_bits,
+    };
 
     #[test]
     fn bit_fields_use_network_order_and_sign_extend() {
@@ -86,5 +154,17 @@ mod tests {
     fn bit_count_handles_unaligned_ranges() {
         assert_eq!(count_bits(&[0xff, 0x81], 1, 9), 8);
         assert_eq!(count_bits(&[0xff, 0x81], 0, 15), 10);
+    }
+
+    #[test]
+    fn word_scans_count_and_find_network_order_bits() {
+        let data = [0xff, 0x00, 0x80, 0x01, 0, 0, 0, 0, 0x04, 0x00];
+        assert_eq!(count_bytes(&data), 11);
+        assert_eq!(find_bit(&data, 1), Some(0));
+        assert_eq!(find_bit(&data[1..], 1), Some(8));
+        assert_eq!(find_bit(&data, 0), Some(8));
+        assert_eq!(find_bit(&[0xff; 8], 0), None);
+        assert_eq!(find_bit_in_range(&data, 3, 66, 1), Some(3));
+        assert_eq!(find_bit_in_range(&data, 8, 15, 1), None);
     }
 }

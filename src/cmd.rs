@@ -315,7 +315,11 @@ pub fn execute(
         }
     }
     let permit_started = profile_seq.map(|_| Instant::now());
-    let _write_permit = if !state.in_multi() && name != b"MIGRATE" && !is_readonly_command(name) {
+    let _write_permit = if !state.in_multi()
+        && name != b"MIGRATE"
+        && name != b"PFADD"
+        && !is_readonly_command(name)
+    {
         let (keys, _) = command_keys(name, args);
         if !keys.is_empty() {
             match cx.store.try_write_permit(&keys) {
@@ -3730,9 +3734,7 @@ fn execute_bitmap_command(
                 .map_err(store_err)?
                 .unwrap_or_default();
             let count = if args.len() == 2 {
-                data.iter()
-                    .map(|byte| u64::from(byte.count_ones()))
-                    .sum::<u64>()
+                crate::bitmap::count_bytes(&data)
             } else {
                 let bit_mode = args.len() == 5 && args[4].eq_ignore_ascii_case(b"BIT");
                 let total = if bit_mode {
@@ -3746,10 +3748,7 @@ fn execute_bitmap_command(
                         if bit_mode {
                             crate::bitmap::count_bits(&data, start as u64, end as u64)
                         } else {
-                            data[start..=end]
-                                .iter()
-                                .map(|byte| u64::from(byte.count_ones()))
-                                .sum()
+                            crate::bitmap::count_bytes(&data[start..=end])
                         }
                     },
                 )
@@ -3787,8 +3786,7 @@ fn execute_bitmap_command(
                 } else {
                     (start as u64 * 8, end as u64 * 8 + 7)
                 };
-                (start_bit..=end_bit)
-                    .find(|offset| crate::bitmap::get_bit(&data, *offset) == bit)
+                crate::bitmap::find_bit_in_range(&data, start_bit, end_bit, bit)
                     .map(|offset| offset as i64)
             });
             let result = found.unwrap_or_else(|| {
@@ -3988,21 +3986,10 @@ fn execute_hll_command(
 ) -> R {
     match name {
         b"PFADD" => {
-            let old = txn.get_checked(&args[1], now).map_err(store_err)?;
-            let (value, changed, created) =
-                crate::hll::add(old.as_deref(), &args[2..]).map_err(hll_error)?;
-            if changed {
-                txn.set(
-                    args[1].clone(),
-                    value,
-                    SetOpts {
-                        keep_ttl: !created,
-                        ..SetOpts::default()
-                    },
-                    now,
-                )
-                .map_err(store_err)?;
-            }
+            let changed = txn
+                .pfadd(&args[1], &args[2..], now)
+                .map_err(store_err)?
+                .map_err(hll_error)?;
             resp::int(out, i64::from(changed));
         }
         b"PFCOUNT" => {

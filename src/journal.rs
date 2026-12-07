@@ -3,10 +3,12 @@
 //! The store appends one record per applied change while it still holds the
 //! shard lock(s) of the keys involved, so the journal order is the order in
 //! which the changes became visible, and a multi-key command is one record.
-//! Records are *effects*, not the client's command: `INCR` is journalled as the
-//! resulting `SET`, a relative TTL as an absolute `PXAT`/`PEXPIREAT` in Unix
-//! milliseconds, a conditional `SET` only if it wrote, an expiry as a `DEL`.
-//! Replaying them never depends on the clock or on evaluating a condition.
+//! Records are *effects*, not usually the client's command: `INCR` is
+//! journalled as the resulting `SET`, a relative TTL as an absolute
+//! `PXAT`/`PEXPIREAT` in Unix milliseconds, and an expiry as a `DEL`.
+//! `PFADD` retains its original command because max-register updates are
+//! idempotent. Replaying records never depends on the clock or on evaluating a
+//! condition.
 //!
 //! Effects are encoded as RESP commands that real Redis also understands
 //! (`SET k v [PXAT ms]`, `MSET`, `DEL`, `PEXPIREAT`, `PERSIST`, `FLUSHALL`).
@@ -77,6 +79,36 @@ impl Clock {
     }
 }
 
+/// Stores PFADD's common single-element argument without a heap allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PfAddElements {
+    Empty,
+    One(Bytes),
+    Many(Vec<Bytes>),
+}
+
+impl PfAddElements {
+    pub fn from_slice(elements: &[Bytes]) -> Self {
+        match elements {
+            [] => Self::Empty,
+            [element] => Self::One(element.clone()),
+            _ => Self::Many(elements.to_vec()),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Bytes] {
+        match self {
+            Self::Empty => &[],
+            Self::One(element) => std::slice::from_ref(element),
+            Self::Many(elements) => elements,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 /// One decoded journal record. Deadlines are Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -93,6 +125,10 @@ pub enum Effect {
         key: Bytes,
         offset: usize,
         data: Bytes,
+    },
+    PfAdd {
+        key: Bytes,
+        elements: PfAddElements,
     },
     MSet(Vec<(Bytes, Bytes)>),
     HSet {
@@ -230,6 +266,7 @@ impl Effect {
             Effect::Set { exp: Some(_), .. } => 5,
             Effect::SetKeepTtl { .. } => 4,
             Effect::SetRange { .. } => 4,
+            Effect::PfAdd { elements, .. } => 2 + elements.len(),
             Effect::MSet(pairs) => 1 + 2 * pairs.len(),
             Effect::HSet { fields, .. } => 2 + 2 * fields.len(),
             Effect::HDel { fields, .. } => 2 + fields.len(),
@@ -284,6 +321,13 @@ impl Effect {
                 let mut b = itoa::Buffer::new();
                 resp::bulk(out, b.format(*offset).as_bytes());
                 resp::bulk(out, data);
+            }
+            Effect::PfAdd { key, elements } => {
+                resp::bulk(out, b"PFADD");
+                resp::bulk(out, key);
+                for element in elements.as_slice() {
+                    resp::bulk(out, element);
+                }
             }
             Effect::MSet(pairs) => {
                 resp::bulk(out, b"MSET");
@@ -605,6 +649,10 @@ impl Effect {
                     data: a[3].clone(),
                 }
             }
+            (b"PFADD", n) if n >= 2 => Effect::PfAdd {
+                key: a[1].clone(),
+                elements: PfAddElements::from_slice(&a[2..]),
+            },
             (b"MSET", n) if n >= 3 && n % 2 == 1 => Effect::MSet(
                 a[1..]
                     .chunks(2)
@@ -1280,6 +1328,10 @@ mod tests {
             offset: 1,
             data: Bytes::from_static(b"x"),
         });
+        j.effect(Effect::PfAdd {
+            key: Bytes::from_static(b"hll"),
+            elements: PfAddElements::from_slice(&[Bytes::from_static(b"member")]),
+        });
         j.mset(&[
             (Bytes::from("a"), Bytes::from("1")),
             (Bytes::from("b"), Bytes::from("2")),
@@ -1334,6 +1386,10 @@ mod tests {
                     key: b(b"k"),
                     offset: 1,
                     data: b(b"x"),
+                },
+                Effect::PfAdd {
+                    key: b(b"hll"),
+                    elements: PfAddElements::from_slice(&[b(b"member")]),
                 },
                 Effect::MSet(vec![(b(b"a"), b(b"1")), (b(b"b"), b(b"2"))]),
                 Effect::HSet {

@@ -293,6 +293,11 @@ fn seeded_string_bitmap_hll_operations_survive_restart_and_double_aof_replay() {
         "second-half AOF tail must be non-empty"
     );
     let tail = full[prefix_len..].to_vec();
+    assert!(
+        tail.windows(b"PFADD".len())
+            .any(|window| window == b"PFADD"),
+        "duplicated AOF tail must include command-form PFADD records"
+    );
     OpenOptions::new()
         .append(true)
         .open(&aof)

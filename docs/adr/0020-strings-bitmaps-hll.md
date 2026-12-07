@@ -19,7 +19,9 @@ inside ordinary string values; no snapshot-format change is required. Strings re
 Journal replay records deterministic effects: APPEND as SETRANGE at the prior length, INCRBYFLOAT
 as SET with KEEPTTL, BITFIELD as SETRANGE over the resulting byte span, BITOP as SET or DEL, and
 GETDEL as DEL. GETEX records an absolute expiry or PERSIST. MSETNX is one transaction record.
-PFADD and PFMERGE journal the resulting HLL bytes with KEEPTTL only when registers change.
+PFADD journals its original command only when a register changes. Register updates use max, so
+replaying a PFADD is idempotent and preserves the same sparse or dense representation, including
+the cache-invalid bit. PFMERGE journals the resulting HLL bytes with KEEPTTL.
 
 HyperLogLog values use Redis 7.4's `HYLL` header, sparse and dense layouts, 14-bit register
 indexing, MurmurHash64A seed `0xadc83b19`, sparse promotion threshold of 3000 bytes, invalid-cache

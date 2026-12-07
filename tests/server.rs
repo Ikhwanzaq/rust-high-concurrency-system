@@ -1180,6 +1180,36 @@ async fn migration_fence_timeout_releases_source_key_for_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_fence_rejects_pfadd_while_key_is_fenced() {
+    let server = start(cfg()).await;
+    let mut client = Client::connect(server.addr).await;
+    assert_eq!(
+        client.cmd(&["PFADD", "migrate-pfadd", "before"]).await,
+        Reply::Int(1)
+    );
+    let key = Bytes::from_static(b"migrate-pfadd");
+    let fence = server
+        .shared
+        .store
+        .begin_migration(&key, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        client.cmd(&["PFADD", "migrate-pfadd", "during"]).await,
+        Reply::Error(error) if error.starts_with("TRYAGAIN ")
+    ));
+
+    drop(fence);
+    assert_eq!(
+        client.cmd(&["PFADD", "migrate-pfadd", "after"]).await,
+        Reply::Int(1)
+    );
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sorted_set_commands_match_redis_order_and_errors() {
     let srv = start(cfg()).await;
     let mut client = Client::connect(srv.addr).await;

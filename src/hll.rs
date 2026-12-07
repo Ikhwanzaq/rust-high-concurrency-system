@@ -1,4 +1,4 @@
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 
 const HEADER_LEN: usize = 16;
 const REGISTER_COUNT: usize = 1 << 14;
@@ -38,7 +38,7 @@ pub(crate) fn encoding(data: &[u8]) -> Result<Encoding, Error> {
         if data.len() > SPARSE_LIMIT {
             return Err(Error::InvalidObject);
         }
-        decode_sparse(&data[HEADER_LEN..])?;
+        decode_sparse_runs(&data[HEADER_LEN..])?;
     }
     Ok(encoding)
 }
@@ -62,13 +62,26 @@ pub(crate) fn empty() -> Bytes {
     Bytes::from(data)
 }
 
-fn decode_sparse(data: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut registers = vec![0; REGISTER_COUNT];
+fn push_sparse_run(runs: &mut Vec<(u8, usize)>, value: u8, length: usize) {
+    if length == 0 {
+        return;
+    }
+    if let Some((last_value, last_length)) = runs.last_mut() {
+        if *last_value == value {
+            *last_length += length;
+            return;
+        }
+    }
+    runs.push((value, length));
+}
+
+fn decode_sparse_runs(data: &[u8]) -> Result<Vec<(u8, usize)>, Error> {
+    let mut runs = Vec::new();
     let mut position = 0usize;
-    let mut index = 0usize;
+    let mut total = 0usize;
     while position < data.len() {
         let opcode = data[position];
-        let (run, value, width) = match opcode & 0xc0 {
+        let (length, value, width) = match opcode & 0xc0 {
             0 => (usize::from(opcode & 0x3f) + 1, 0, 1),
             0x40 => {
                 let Some(second) = data.get(position + 1) else {
@@ -80,31 +93,69 @@ fn decode_sparse(data: &[u8]) -> Result<Vec<u8>, Error> {
                     2,
                 )
             }
-            0x80 => (
+            _ => (
                 usize::from(opcode & 0x03) + 1,
                 ((opcode >> 2) & 0x1f) + 1,
                 1,
             ),
-            _ => return Err(Error::InvalidObject),
         };
-        let end = index.checked_add(run).ok_or(Error::InvalidObject)?;
-        if end > REGISTER_COUNT {
+        total = total.checked_add(length).ok_or(Error::InvalidObject)?;
+        if total > REGISTER_COUNT {
             return Err(Error::InvalidObject);
         }
-        if value != 0 {
-            registers[index..end].fill(value);
-        }
-        index = end;
+        push_sparse_run(&mut runs, value, length);
         position += width;
     }
-    if index != REGISTER_COUNT {
+    if total != REGISTER_COUNT {
         return Err(Error::InvalidObject);
     }
-    Ok(registers)
+    Ok(runs)
+}
+
+fn registers_from_runs(runs: &[(u8, usize)]) -> Vec<u8> {
+    let mut registers = vec![0; REGISTER_COUNT];
+    let mut index = 0;
+    for (value, length) in runs {
+        if *value != 0 {
+            registers[index..index + *length].fill(*value);
+        }
+        index += *length;
+    }
+    registers
+}
+
+fn decode_sparse(data: &[u8]) -> Result<Vec<u8>, Error> {
+    Ok(registers_from_runs(&decode_sparse_runs(data)?))
+}
+
+fn encode_sparse_runs(runs: &[(u8, usize)]) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    for (value, length) in runs {
+        let mut run = *length;
+        if *value == 0 {
+            while run > 64 {
+                let length = run.min(16_384);
+                let encoded_length = length - 1;
+                encoded.push(0x40 | ((encoded_length >> 8) as u8));
+                encoded.push(encoded_length as u8);
+                run -= length;
+            }
+            if run > 0 {
+                encoded.push((run - 1) as u8);
+            }
+        } else {
+            while run > 0 {
+                let length = run.min(4);
+                encoded.push(0x80 | ((*value - 1) << 2) | (length as u8 - 1));
+                run -= length;
+            }
+        }
+    }
+    encoded
 }
 
 fn encode_sparse(registers: &[u8]) -> Vec<u8> {
-    let mut encoded = Vec::new();
+    let mut runs = Vec::new();
     let mut index = 0;
     while index < registers.len() {
         let value = registers[index];
@@ -112,30 +163,141 @@ fn encode_sparse(registers: &[u8]) -> Vec<u8> {
         while end < registers.len() && registers[end] == value {
             end += 1;
         }
-        let mut run = end - index;
-        if value == 0 {
-            while run > 64 {
-                let length = run.min(16_384);
-                let encoded_length = length - 1;
-                encoded.push(0x40 | ((encoded_length >> 8) as u8));
-                encoded.push(encoded_length as u8);
-                run -= length;
-                index += length;
+        push_sparse_run(&mut runs, value, end - index);
+        index = end;
+    }
+    encode_sparse_runs(&runs)
+}
+
+fn apply_sparse_updates(runs: &[(u8, usize)], updates: &[(usize, u8)]) -> (Vec<(u8, usize)>, bool) {
+    let mut updated = Vec::with_capacity(runs.len() + updates.len() * 2);
+    let mut run_start = 0;
+    let mut update_index = 0;
+    let mut changed = false;
+    for &(value, length) in runs {
+        let run_end = run_start + length;
+        let mut cursor = run_start;
+        while let Some(&(index, next_value)) = updates.get(update_index) {
+            if index >= run_end {
+                break;
             }
-            if run > 0 {
-                encoded.push((run - 1) as u8);
-                index += run;
-            }
-        } else {
-            while run > 0 {
-                let length = run.min(4);
-                encoded.push(0x80 | ((value - 1) << 2) | (length as u8 - 1));
-                run -= length;
-                index += length;
+            push_sparse_run(&mut updated, value, index.saturating_sub(cursor));
+            let next_value = value.max(next_value);
+            changed |= next_value > value;
+            push_sparse_run(&mut updated, next_value, 1);
+            cursor = index + 1;
+            update_index += 1;
+        }
+        push_sparse_run(&mut updated, value, run_end - cursor);
+        run_start = run_end;
+    }
+    (updated, changed)
+}
+
+fn register_updates(elements: &[Bytes]) -> Vec<(usize, u8)> {
+    let mut updates = elements
+        .iter()
+        .map(|element| hash_register(element))
+        .collect::<Vec<_>>();
+    updates.sort_unstable_by_key(|(index, _)| *index);
+    let mut unique: Vec<(usize, u8)> = Vec::with_capacity(updates.len());
+    for (index, value) in updates {
+        if let Some((last_index, last_value)) = unique.last_mut() {
+            if *last_index == index {
+                *last_value = (*last_value).max(value);
+                continue;
             }
         }
+        unique.push((index, value));
     }
-    encoded
+    unique
+}
+
+fn into_mut(value: Bytes) -> BytesMut {
+    value
+        .try_into_mut()
+        .unwrap_or_else(|value| BytesMut::from(&value[..]))
+}
+
+pub(crate) fn add_dense_owned(value: Bytes, elements: &[Bytes]) -> (Bytes, bool) {
+    if elements.len() == 1 {
+        let (index, next) = hash_register(&elements[0]);
+        if next <= dense_register(&value, index) {
+            return (value, false);
+        }
+        let mut value = into_mut(value);
+        set_dense_register(&mut value, index, next);
+        invalidate(&mut value);
+        return (value.freeze(), true);
+    }
+
+    let updates = register_updates(elements);
+    if !updates
+        .iter()
+        .any(|(index, next)| *next > dense_register(&value, *index))
+    {
+        return (value, false);
+    }
+    let mut value = into_mut(value);
+    for (index, next) in updates {
+        if next > dense_register(&value, index) {
+            set_dense_register(&mut value, index, next);
+        }
+    }
+    invalidate(&mut value);
+    (value.freeze(), true)
+}
+
+pub(crate) fn add_sparse(
+    data: Option<&[u8]>,
+    elements: &[Bytes],
+) -> Result<(Option<Bytes>, bool, bool), Error> {
+    let created = data.is_none();
+    let (mut header, runs) = if let Some(data) = data {
+        if header(data)? != Encoding::Sparse {
+            return Err(Error::WrongType);
+        }
+        if data.len() > SPARSE_LIMIT {
+            return Err(Error::InvalidObject);
+        }
+        (
+            data[..HEADER_LEN].to_vec(),
+            decode_sparse_runs(&data[HEADER_LEN..])?,
+        )
+    } else {
+        (
+            new_header(Encoding::Sparse).to_vec(),
+            vec![(0, REGISTER_COUNT)],
+        )
+    };
+    let updates = register_updates(elements);
+    let (runs, changed) = apply_sparse_updates(&runs, &updates);
+    if !changed && !created {
+        return Ok((None, false, false));
+    }
+    update_cache_invalid(&mut header);
+    if updates.iter().any(|(_, value)| *value > 32) {
+        header[4] = 0;
+        return Ok((
+            Some(encode_dense(&registers_from_runs(&runs), &header)),
+            true,
+            created,
+        ));
+    }
+    let sparse = encode_sparse_runs(&runs);
+    if HEADER_LEN + sparse.len() > SPARSE_LIMIT {
+        header[4] = 0;
+        return Ok((
+            Some(encode_dense(&registers_from_runs(&runs), &header)),
+            true,
+            created,
+        ));
+    }
+    header[4] = 1;
+    let mut value = Vec::with_capacity(HEADER_LEN + sparse.len());
+    value.extend_from_slice(&header);
+    value.extend_from_slice(&sparse);
+    Ok((Some(Bytes::from(value)), true, created))
 }
 
 fn dense_register(data: &[u8], index: usize) -> u8 {
@@ -226,6 +388,7 @@ fn invalidate(data: &mut [u8]) {
     data[15] |= 0x80;
 }
 
+#[cfg(test)]
 pub(crate) fn add(data: Option<&[u8]>, elements: &[Bytes]) -> Result<(Bytes, bool, bool), Error> {
     let created = data.is_none();
     let (mut header, initial_encoding, mut registers) = if let Some(data) = data {
@@ -381,8 +544,9 @@ fn estimate(registers: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        add, cardinality, empty, encoding, merge, new_header, registers, set_dense_register,
-        to_dense, Encoding, DENSE_LEN, HEADER_LEN, SPARSE_LIMIT,
+        add, add_dense_owned, add_sparse, cardinality, decode_sparse, empty, encoding, merge,
+        new_header, registers, set_dense_register, to_dense, Encoding, DENSE_LEN, HEADER_LEN,
+        REGISTER_COUNT, SPARSE_LIMIT,
     };
     use bytes::Bytes;
 
@@ -412,6 +576,71 @@ mod tests {
         assert!(converted);
         assert_eq!(registers(&hll).unwrap(), registers(&dense).unwrap());
         assert_eq!(encoding(&dense), Ok(Encoding::Dense));
+    }
+
+    #[test]
+    fn in_place_add_matches_reference_through_sparse_promotion() {
+        let mut reference: Option<Bytes> = None;
+        let mut updated: Option<Bytes> = None;
+        for index in 0..2_000 {
+            let element = Bytes::from(format!("in-place:{index}"));
+            let elements = [element];
+            let (expected, expected_changed, expected_created) =
+                add(reference.as_deref(), &elements).unwrap();
+            let (actual, actual_changed, actual_created) = match updated.take() {
+                None => {
+                    let (value, changed, created) = add_sparse(None, &elements).unwrap();
+                    (value.unwrap(), changed, created)
+                }
+                Some(value) => match encoding(&value).unwrap() {
+                    Encoding::Sparse => {
+                        let (next, changed, created) = add_sparse(Some(&value), &elements).unwrap();
+                        (next.unwrap_or(value), changed, created)
+                    }
+                    Encoding::Dense => {
+                        let (next, changed) = add_dense_owned(value, &elements);
+                        (next, changed, false)
+                    }
+                },
+            };
+            assert_eq!(actual_changed, expected_changed);
+            assert_eq!(actual_created, expected_created);
+            assert_eq!(actual, expected);
+            reference = Some(expected);
+            updated = Some(actual);
+        }
+        assert_eq!(encoding(updated.as_deref().unwrap()), Ok(Encoding::Dense));
+    }
+
+    #[test]
+    fn dense_add_mutates_unique_bytes_without_changing_a_noop() {
+        let mut dense = vec![0; DENSE_LEN];
+        dense[..4].copy_from_slice(b"HYLL");
+        dense[4] = 0;
+        dense[15] = 0x80;
+        let value = Bytes::from(dense);
+        let pointer = value.as_ptr();
+        let element = Bytes::from_static(b"dense-in-place");
+        let (updated, changed) = add_dense_owned(value, std::slice::from_ref(&element));
+        assert!(changed);
+        assert_eq!(updated.as_ptr(), pointer);
+        let pointer = updated.as_ptr();
+        let (again, changed) = add_dense_owned(updated.clone(), std::slice::from_ref(&element));
+        assert!(!changed);
+        assert_eq!(again.as_ptr(), pointer);
+    }
+
+    #[test]
+    fn sparse_decoder_accepts_high_register_values() {
+        for (opcode, expected) in [(0xc0, 17), (0xfc, 32)] {
+            let mut value = new_header(Encoding::Sparse).to_vec();
+            value.extend_from_slice(&[opcode, 0x7f, 0xfe]);
+            assert_eq!(encoding(&value), Ok(Encoding::Sparse));
+            let decoded = decode_sparse(&value[HEADER_LEN..]).unwrap();
+            assert_eq!(decoded.len(), REGISTER_COUNT);
+            assert_eq!(decoded[0], expected);
+            assert!(decoded[1..].iter().all(|register| *register == 0));
+        }
     }
 
     #[test]

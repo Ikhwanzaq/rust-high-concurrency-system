@@ -28,7 +28,7 @@ use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::{oneshot, Notify};
 
 use crate::cluster::key_slot;
-use crate::journal::{clock, Effect, Journal};
+use crate::journal::{clock, Effect, Journal, PfAddElements};
 use crate::stream::{AddError, Consumer, Group, Pending, Stream, StreamId, StreamIdSpec};
 use crate::tracking::{Options as TrackingOptions, PushFrame, TrackingHub};
 use crate::zset::{ZAddOptions, ZAddResult, ZSet};
@@ -1317,6 +1317,16 @@ impl EffectSink<'_> {
         );
     }
 
+    fn pfadd(&mut self, store: &Store, key: &Bytes, elements: &[Bytes]) {
+        self.stream(
+            store,
+            Effect::PfAdd {
+                key: key.clone(),
+                elements: PfAddElements::from_slice(elements),
+            },
+        );
+    }
+
     fn del<K: AsRef<[u8]>>(&mut self, store: &Store, keys: &[K]) {
         if keys.is_empty() {
             return;
@@ -1835,6 +1845,102 @@ impl Shard {
         Ok(new_len)
     }
 
+    fn pfadd(
+        &mut self,
+        st: &Store,
+        key: &Bytes,
+        elements: &[Bytes],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Result<bool, crate::hll::Error>, StoreError> {
+        let (dense, updated, changed, exp) = match self.live(key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                let exp = entry.exp;
+                match &mut entry.val {
+                    Value::Str(value) => {
+                        let encoding = match crate::hll::encoding(value) {
+                            Ok(encoding) => encoding,
+                            Err(error) => return Ok(Err(error)),
+                        };
+                        match encoding {
+                            crate::hll::Encoding::Dense => {
+                                let current = std::mem::take(value);
+                                let (updated, changed) =
+                                    crate::hll::add_dense_owned(current, elements);
+                                *value = updated;
+                                (true, None, changed, exp)
+                            }
+                            crate::hll::Encoding::Sparse => {
+                                let (updated, changed, _) =
+                                    match crate::hll::add_sparse(Some(value), elements) {
+                                        Ok(result) => result,
+                                        Err(error) => return Ok(Err(error)),
+                                    };
+                                (false, updated, changed, exp)
+                            }
+                        }
+                    }
+                    Value::Hash(_)
+                    | Value::Set(_)
+                    | Value::List(_)
+                    | Value::ZSet(_)
+                    | Value::Stream(_) => return Err(StoreError::WrongType),
+                }
+            }
+            None => {
+                let (updated, changed, _) = match crate::hll::add_sparse(None, elements) {
+                    Ok(result) => result,
+                    Err(error) => return Ok(Err(error)),
+                };
+                (false, updated, changed, None)
+            }
+        };
+
+        if !changed {
+            return Ok(Ok(false));
+        }
+        if dense {
+            sink.pfadd(st, key, elements);
+            self.bump_watch(key);
+            return Ok(Ok(true));
+        }
+        let Some(updated) = updated else {
+            return Ok(Err(crate::hll::Error::InvalidObject));
+        };
+        let old_size = self
+            .map
+            .get(key)
+            .map_or(0, |entry| self.accounted_entry_size(key, &entry.val));
+        let new_size = self.accounted_entry_size(key, &Value::Str(updated.clone()));
+        let target_used = self
+            .used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+            .ok_or(StoreError::Oom)?;
+        let victims = match st.budget {
+            Some(budget) => self
+                .eviction_plan(
+                    target_used,
+                    &[Bytes::copy_from_slice(key)],
+                    budget,
+                    st.eviction,
+                )
+                .ok_or(StoreError::Oom)?,
+            None => Vec::new(),
+        };
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.pfadd(st, key, elements);
+        self.insert(Bytes::copy_from_slice(key), Value::Str(updated), exp, now);
+        Ok(Ok(true))
+    }
+
     fn cache_string(&mut self, key: &[u8], value: Bytes, now: Instant) -> Result<(), StoreError> {
         let entry = self.map.get(key).ok_or(StoreError::NoSuchKey)?;
         let exp = entry.exp;
@@ -1884,6 +1990,43 @@ impl Shard {
     fn apply_set_keep_ttl(&mut self, key: Bytes, val: Bytes, now: Instant) {
         let exp = self.map.get(&key).and_then(|entry| entry.exp);
         self.insert(key, Value::Str(val), exp, now);
+    }
+
+    fn apply_pfadd(&mut self, key: &[u8], elements: &[Bytes], now: Instant) {
+        let Some(entry) = self.map.get_mut(key) else {
+            let Ok((Some(value), true, _)) = crate::hll::add_sparse(None, elements) else {
+                return;
+            };
+            self.insert(Bytes::copy_from_slice(key), Value::Str(value), None, now);
+            return;
+        };
+        entry.last_access = now;
+        let changed = match &mut entry.val {
+            Value::Str(value) => match crate::hll::encoding(value) {
+                Ok(crate::hll::Encoding::Dense) => {
+                    let current = std::mem::take(value);
+                    let (updated, changed) = crate::hll::add_dense_owned(current, elements);
+                    *value = updated;
+                    changed
+                }
+                Ok(crate::hll::Encoding::Sparse) => {
+                    let Ok((Some(updated), true, _)) =
+                        crate::hll::add_sparse(Some(value), elements)
+                    else {
+                        return;
+                    };
+                    *value = updated;
+                    true
+                }
+                Err(_) => return,
+            },
+            Value::Hash(_) | Value::Set(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                return
+            }
+        };
+        if changed {
+            self.bump_watch(key);
+        }
     }
 
     fn incr_by(
@@ -4352,6 +4495,9 @@ impl Store {
             Effect::SetRange { key, offset, data } => {
                 keep(&key).then_some(Effect::SetRange { key, offset, data })
             }
+            Effect::PfAdd { key, elements } => {
+                keep(&key).then_some(Effect::PfAdd { key, elements })
+            }
             Effect::HSet { key, fields } => keep(&key).then_some(Effect::HSet { key, fields }),
             Effect::HDel { key, fields } => keep(&key).then_some(Effect::HDel { key, fields }),
             Effect::SAdd { key, members } => keep(&key).then_some(Effect::SAdd { key, members }),
@@ -5922,6 +6068,16 @@ impl Store {
                 });
                 s.apply_set_range(key, offset, &data, Instant::now());
             }
+            Effect::PfAdd { key, elements } => {
+                let mut s = self.lock(&key);
+                self.log(|j| {
+                    j.effect(Effect::PfAdd {
+                        key: key.clone(),
+                        elements: elements.clone(),
+                    })
+                });
+                s.apply_pfadd(&key, elements.as_slice(), Instant::now());
+            }
             Effect::MSet(pairs) => self.apply_mset(pairs),
             Effect::HSet { key, fields } => {
                 let mut s = self.lock(&key);
@@ -6040,6 +6196,7 @@ impl Store {
                 Effect::Set { key, .. }
                 | Effect::SetKeepTtl { key, .. }
                 | Effect::SetRange { key, .. }
+                | Effect::PfAdd { key, .. }
                 | Effect::HSet { key, .. }
                 | Effect::HDel { key, .. }
                 | Effect::SAdd { key, .. }
@@ -8142,6 +8299,25 @@ impl Txn<'_> {
             .set_ranges(store, key, ranges, now, &mut sink)
     }
 
+    pub(crate) fn pfadd(
+        &mut self,
+        key: &Bytes,
+        elements: &[Bytes],
+        now: Instant,
+    ) -> Result<Result<bool, crate::hll::Error>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        if shard
+            .migrations
+            .get(key)
+            .is_some_and(|migration| migration.migrating)
+        {
+            return Err(StoreError::Migrating);
+        }
+        shard.pfadd(store, key, elements, now, &mut sink)
+    }
+
     pub fn cache_string(
         &mut self,
         key: &[u8],
@@ -8358,6 +8534,10 @@ impl Txn<'_> {
                     .locked
                     .shard_id(self.store.shard_of(key))
                     .apply_set_range(key.clone(), *offset, data, now),
+                Effect::PfAdd { key, elements } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_pfadd(key, elements.as_slice(), now),
                 Effect::MSet(pairs) => {
                     for (key, val) in pairs {
                         self.locked.shard_id(self.store.shard_of(key)).insert(
