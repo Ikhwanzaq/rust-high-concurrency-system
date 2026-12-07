@@ -331,6 +331,11 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
             Reply::Bulk(Some(payload)) => payload,
             reply => panic!("unexpected DUMP reply: {reply:?}"),
         };
+        let ttl = match clients[0].cmd(&["PTTL", &dump_keys[index]]).await {
+            Reply::Int(ttl) if ttl >= 0 => ttl.to_string(),
+            Reply::Int(_) => "0".into(),
+            reply => panic!("unexpected PTTL reply: {reply:?}"),
+        };
         if index == 0 {
             let foreign_key = Bytes::from(format!("foreign-payload{{{dump_tag}}}"));
             assert_eq!(
@@ -361,7 +366,7 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
                 .cmd_bytes(&[
                     Bytes::from_static(b"RESTORE"),
                     Bytes::from(restore_keys[index].clone()),
-                    Bytes::from_static(b"0"),
+                    Bytes::from(ttl),
                     payload,
                 ])
                 .await,
@@ -459,6 +464,30 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
             .await,
         Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
     );
+    let crossslot = Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into());
+    assert_eq!(
+        clients[0]
+            .cmd(&["BITOP", "OR", "bitmap:destination", &key_a, &key_b])
+            .await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["PFMERGE", "hll:destination", &key_a, &key_b])
+            .await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0].cmd(&["PFCOUNT", &key_a, &key_b]).await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["MSETNX", &key_a, "one", &key_b, "two"])
+            .await,
+        crossslot
+    );
+    assert_eq!(clients[0].cmd(&["LCS", &key_a, &key_b]).await, crossslot);
 
     let migrating_tag = (0..100_000)
         .map(|index| format!("sets-migrate-{index}"))
@@ -1540,9 +1569,11 @@ async fn hash_commands_and_wrongtype_semantics() {
     assert_eq!(cl.cmd(&["GET", "h"]).await, Reply::Error(wrongtype.into()));
     assert_eq!(cl.cmd(&["MGET", "h"]).await, Reply::Error(wrongtype.into()));
     assert_eq!(
-        cl.cmd(&["SET", "h", "x"]).await,
-        Reply::Error(wrongtype.into())
+        cl.cmd(&["HSET", "set-overwrite", "field", "value"]).await,
+        Reply::Int(1)
     );
+    assert_eq!(cl.cmd(&["SET", "set-overwrite", "x"]).await, Reply::ok());
+    assert_eq!(cl.cmd(&["GET", "set-overwrite"]).await, Reply::bulk("x"));
     assert_eq!(
         cl.cmd(&["MSET", "h", "x"]).await,
         Reply::Error(wrongtype.into())

@@ -59,8 +59,14 @@ pub const COMMANDS: &[&str] = &[
     "acl",
     "asking",
     "auth",
+    "append",
     "bgrewriteaof",
     "bgsave",
+    "bitcount",
+    "bitfield",
+    "bitfield_ro",
+    "bitop",
+    "bitpos",
     "blmove",
     "blpop",
     "brpop",
@@ -88,6 +94,11 @@ pub const COMMANDS: &[&str] = &[
     "flushall",
     "flushdb",
     "get",
+    "getbit",
+    "getdel",
+    "getex",
+    "getrange",
+    "getset",
     "hello",
     "hdel",
     "hexists",
@@ -105,8 +116,10 @@ pub const COMMANDS: &[&str] = &[
     "hincrbyfloat",
     "incr",
     "incrby",
+    "incrbyfloat",
     "info",
     "lastsave",
+    "lcs",
     "lindex",
     "llen",
     "lmove",
@@ -121,9 +134,15 @@ pub const COMMANDS: &[&str] = &[
     "migrate",
     "multi",
     "mset",
+    "msetnx",
+    "pfadd",
+    "pfcount",
+    "pfdebug",
+    "pfmerge",
     "persist",
     "pexpire",
     "ping",
+    "psetex",
     "psubscribe",
     "psync",
     "publish",
@@ -147,6 +166,12 @@ pub const COMMANDS: &[&str] = &[
     "script",
     "select",
     "set",
+    "setbit",
+    "setex",
+    "setnx",
+    "setrange",
+    "strlen",
+    "substr",
     "sdiff",
     "sdiffstore",
     "sinter",
@@ -983,6 +1008,8 @@ fn command_categories(command: &str) -> u32 {
             | "dump"
             | "exists"
             | "get"
+            | "getbit"
+            | "getrange"
             | "hscan"
             | "hexists"
             | "hget"
@@ -996,6 +1023,13 @@ fn command_categories(command: &str) -> u32 {
             | "llen"
             | "lrange"
             | "mget"
+            | "lcs"
+            | "strlen"
+            | "substr"
+            | "bitcount"
+            | "bitfield_ro"
+            | "bitpos"
+            | "pfcount"
             | "pttl"
             | "scan"
             | "scard"
@@ -1039,6 +1073,7 @@ fn command_categories(command: &str) -> u32 {
             | "bzpopmin"
             | "decr"
             | "decrby"
+            | "append"
             | "del"
             | "expire"
             | "flushall"
@@ -1050,6 +1085,7 @@ fn command_categories(command: &str) -> u32 {
             | "hsetnx"
             | "incr"
             | "incrby"
+            | "incrbyfloat"
             | "lmove"
             | "lpop"
             | "lpush"
@@ -1059,6 +1095,7 @@ fn command_categories(command: &str) -> u32 {
             | "ltrim"
             | "migrate"
             | "mset"
+            | "msetnx"
             | "persist"
             | "pexpire"
             | "restore"
@@ -1066,6 +1103,19 @@ fn command_categories(command: &str) -> u32 {
             | "rpush"
             | "rpushx"
             | "set"
+            | "setbit"
+            | "setex"
+            | "setnx"
+            | "setrange"
+            | "getdel"
+            | "getex"
+            | "getset"
+            | "bitfield"
+            | "bitop"
+            | "pfadd"
+            | "pfmerge"
+            | "pfdebug"
+            | "psetex"
             | "sdiffstore"
             | "sinterstore"
             | "sadd"
@@ -1169,9 +1219,37 @@ fn command_categories(command: &str) -> u32 {
         STREAM
     } else if matches!(
         command,
-        "get" | "set" | "mget" | "mset" | "incr" | "incrby" | "decr" | "decrby"
+        "append"
+            | "decr"
+            | "decrby"
+            | "get"
+            | "getdel"
+            | "getex"
+            | "getrange"
+            | "getset"
+            | "incr"
+            | "incrby"
+            | "incrbyfloat"
+            | "lcs"
+            | "mget"
+            | "mset"
+            | "msetnx"
+            | "psetex"
+            | "set"
+            | "setex"
+            | "setnx"
+            | "setrange"
+            | "strlen"
+            | "substr"
     ) {
         STRING
+    } else if matches!(
+        command,
+        "bitcount" | "bitfield" | "bitfield_ro" | "bitop" | "bitpos" | "getbit" | "setbit"
+    ) {
+        BITMAP
+    } else if matches!(command, "pfadd" | "pfcount" | "pfdebug" | "pfmerge") {
+        HYPERLOGLOG
     } else {
         0
     };
@@ -1212,6 +1290,7 @@ fn command_categories(command: &str) -> u32 {
             | "bgsave"
             | "debug"
             | "lastsave"
+            | "pfdebug"
             | "psync"
             | "replconf"
             | "replicaof"
@@ -1220,6 +1299,9 @@ fn command_categories(command: &str) -> u32 {
             | "slaveof"
     ) {
         categories |= ADMIN;
+    }
+    if matches!(command, "pfdebug") {
+        categories |= DANGEROUS;
     }
     if matches!(
         command,
@@ -1282,6 +1364,8 @@ fn command_categories(command: &str) -> u32 {
             | "hkeys"
             | "hvals"
             | "info"
+            | "psetex"
+            | "setex"
             | "lindex"
             | "lrange"
             | "lmove"
@@ -1290,6 +1374,19 @@ fn command_categories(command: &str) -> u32 {
             | "ltrim"
             | "migrate"
             | "mset"
+            | "msetnx"
+            | "lcs"
+            | "getrange"
+            | "substr"
+            | "setrange"
+            | "bitcount"
+            | "bitfield"
+            | "bitop"
+            | "bitpos"
+            | "setbit"
+            | "pfcount"
+            | "pfdebug"
+            | "pfmerge"
             | "psubscribe"
             | "psync"
             | "pubsub"
@@ -1351,6 +1448,40 @@ pub fn command_key_access(name: &[u8], args: &[Bytes], key: &[u8]) -> u8 {
     }
     if matches!(name, b"LMOVE" | b"BLMOVE" | b"SMOVE") {
         return KEY_READ | KEY_WRITE;
+    }
+    if matches!(name, b"BITFIELD") {
+        return KEY_READ | KEY_WRITE;
+    }
+    if matches!(name, b"BITFIELD_RO") {
+        return KEY_READ;
+    }
+    if name == b"BITOP" {
+        let destination = args
+            .get(2)
+            .is_some_and(|destination| destination.as_ref() == key);
+        let source = args
+            .get(3..)
+            .is_some_and(|sources| sources.iter().any(|source| source.as_ref() == key));
+        return (u8::from(destination) * KEY_WRITE) | (u8::from(source) * KEY_READ);
+    }
+    if name == b"PFMERGE" {
+        let destination = args
+            .get(1)
+            .is_some_and(|destination| destination.as_ref() == key);
+        let source = args
+            .get(2..)
+            .is_some_and(|sources| sources.iter().any(|source| source.as_ref() == key));
+        return (u8::from(destination) * KEY_WRITE) | (u8::from(source) * KEY_READ);
+    }
+    if name == b"PFDEBUG" {
+        return if args.get(1).is_some_and(|subcommand| {
+            subcommand.eq_ignore_ascii_case(b"TODENSE")
+                || subcommand.eq_ignore_ascii_case(b"GETREG")
+        }) {
+            KEY_WRITE
+        } else {
+            KEY_READ
+        };
     }
     if matches!(name, b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE") {
         let destination = args

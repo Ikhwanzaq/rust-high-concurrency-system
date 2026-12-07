@@ -5,6 +5,17 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 step() { printf '\n== %s\n' "$*"; }
+wait_for_kvd() {
+  local port=$1
+  for _ in $(seq 1 50); do
+    if python3 -c 'import socket,sys; s=socket.create_connection(("127.0.0.1",int(sys.argv[1])),timeout=.1); s.settimeout(.1); s.sendall(b"*1\r\n$4\r\nPING\r\n"); assert s.makefile("rb").readline()==b"+PONG\r\n"' "$port" >/dev/null 2>&1; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  printf 'KVD on port %s did not become ready\n' "$port" >&2
+  return 1
+}
 step "cargo fmt";    cargo fmt --all -- --check
 step "cargo clippy"; cargo clippy -q --all-targets --locked -- -D warnings
 step "cargo deny";   cargo deny check
@@ -17,14 +28,19 @@ step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/
 step "release build"; cargo build -q --release --bins --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
 docker_clean() {
-  docker rm -f rhcs-ci rhcs-sets-diff-redis rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-acl-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
-  docker volume rm -f rhcs-ci-data rhcs-cluster-a-data rhcs-cluster-b-data rhcs-cluster-c-data >/dev/null 2>&1
+  docker rm -f rhcs-ci rhcs-sets-diff-redis rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-acl-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-strings-diff-redis rhcs-strings-peer rhcs-strings-diff-kvd rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
+  docker volume rm -f rhcs-ci-data rhcs-strings-peer-data rhcs-cluster-a-data rhcs-cluster-b-data rhcs-cluster-c-data >/dev/null 2>&1
+  true
+}
+docker_image_clean() {
+  docker rmi -f rust-high-concurrency-system:ci >/dev/null 2>&1
   true
 }
 docker_clean
-trap docker_clean EXIT
+trap 'docker_clean; docker_image_clean' EXIT
 docker run -d --name rhcs-ci -p 16379:6379 -v rhcs-ci-data:/data rust-high-concurrency-system:ci --dir /data >/dev/null
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16379) 2>/dev/null && break; sleep 0.1; done
+wait_for_kvd 16379
 step "redis-cli MULTI/INCR/EXEC smoke"
 txn_reply=$(printf 'MULTI\nINCR rhcs:txn-smoke\nEXEC\n' | docker run --rm -i --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379)
 txn_reply=${txn_reply//$'\r'/}
@@ -69,6 +85,21 @@ for _ in $(seq 1 50); do
 done
 [[ $(docker exec rhcs-sets-diff-redis redis-cli ping 2>/dev/null) == PONG ]]
 python3 scripts/sets_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16385
+step "Redis 7.4 Strings, Bitmap, and HyperLogLog differential"
+docker run -d --network host --entrypoint kvd --name rhcs-strings-diff-kvd rust-high-concurrency-system:ci --bind 127.0.0.1:16388 --metrics "" --maxmemory 64mb >/dev/null
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16388) 2>/dev/null && break; sleep 0.1; done
+wait_for_kvd 16388
+docker run -d --network host --entrypoint kvd --name rhcs-strings-peer -v rhcs-strings-peer-data:/data rust-high-concurrency-system:ci --bind 127.0.0.1:16386 --metrics "" --dir /data >/dev/null
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16386) 2>/dev/null && break; sleep 0.1; done
+wait_for_kvd 16386
+docker run -d --network host --name rhcs-strings-diff-redis redis:7.4 --port 16387 >/dev/null
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16387) 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 50); do
+  [[ $(docker exec rhcs-strings-diff-redis redis-cli -p 16387 ping 2>/dev/null) == PONG ]] && break
+  sleep 0.1
+done
+[[ $(docker exec rhcs-strings-diff-redis redis-cli -p 16387 ping 2>/dev/null) == PONG ]]
+python3 scripts/strings_bits_hll_diff.py --kvd 127.0.0.1:16388 --redis 127.0.0.1:16387 --kvd-peer 16386
 step "Redis 7.4 sorted-set TCP differential"
 docker run -d --name rhcs-zset-diff-redis -p 127.0.0.1:16380:6379 redis:7.4 >/dev/null
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16380) 2>/dev/null && break; sleep 0.1; done
