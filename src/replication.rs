@@ -285,7 +285,9 @@ impl Replication {
 
     fn acked_by(&self, offset: u64) -> usize {
         let r = self.replicas.lock();
-        r.values().filter(|r| r.ack >= offset).count()
+        r.values()
+            .filter(|r| r.acked_at.is_some() && r.ack >= offset)
+            .count()
     }
 
     /// `WAIT`: resolves with the number of followers that acknowledged
@@ -995,5 +997,40 @@ async fn sync(
         {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn wait_does_not_count_replica_before_ack_at_zero_offset() {
+        let store = Store::new(1);
+        let repl = Replication::new(
+            ReplConfig {
+                min_replicas_to_write: 1,
+                min_replicas_max_lag: Duration::from_secs(2),
+                ..ReplConfig::default()
+            },
+            &store,
+            Arc::new(ReplStats::default()),
+        );
+        let id = repl.next_replica.fetch_add(1, Relaxed);
+        repl.replicas.lock().insert(
+            id,
+            Replica {
+                addr: "127.0.0.1:1".parse().unwrap(),
+                ack: 0,
+                acked_at: None,
+            },
+        );
+
+        assert!(repl.should_reject_writes());
+        assert_eq!(repl.wait_acks(0, 1, Some(Duration::ZERO)).await, 0);
+
+        repl.replicas.lock().get_mut(&id).unwrap().acked_at = Some(Instant::now());
+        assert_eq!(repl.wait_acks(0, 1, Some(Duration::ZERO)).await, 1);
+        assert!(!repl.should_reject_writes());
     }
 }
