@@ -306,6 +306,12 @@ struct MonitorRuntime {
     master_run_id: String,
 }
 
+#[derive(Clone, Copy)]
+struct DownReport {
+    sdown: bool,
+    received_at: Instant,
+}
+
 #[derive(Clone)]
 struct Monitor {
     config: MonitorConfig,
@@ -505,39 +511,30 @@ async fn monitor_once(inner: &Arc<Inner>, name: &str) -> Result<(), String> {
         let Some(monitor) = monitors.get_mut(name) else {
             return Ok(());
         };
-        monitor.runtime.last_ping = Some(now);
-        match &result {
-            Ok(info) => {
-                monitor.runtime.last_ok_ping = Some(now);
-                monitor.runtime.down_since = None;
-                monitor.runtime.sdown = false;
-                monitor.runtime.odown = false;
-                monitor.runtime.info_refresh = Some(now);
-                monitor.runtime.master_run_id = info.master_run_id.clone();
-                for (endpoint, offset) in &info.replicas {
-                    let replica = monitor
-                        .runtime
-                        .replicas
-                        .entry(endpoint.clone())
-                        .or_insert_with(|| ReplicaState {
-                            endpoint: endpoint.clone(),
-                            run_id: endpoint.to_string(),
-                            priority: 100,
-                            offset: *offset,
-                            last_seen: now,
-                            reachable: false,
-                            master_link_status: String::new(),
-                        });
-                    replica.offset = *offset;
-                }
-            }
-            Err(_) => {
-                if monitor.runtime.down_since.is_none() {
-                    monitor.runtime.down_since = Some(now);
-                }
-                monitor.runtime.sdown = monitor.runtime.down_since.is_some_and(|since| {
-                    now.duration_since(since).as_millis() >= monitor.config.down_after_ms.into()
-                });
+        record_probe_state(
+            &mut monitor.runtime,
+            result.is_ok(),
+            now,
+            monitor.config.down_after_ms,
+        );
+        if let Ok(info) = &result {
+            monitor.runtime.info_refresh = Some(now);
+            monitor.runtime.master_run_id = info.master_run_id.clone();
+            for (endpoint, offset) in &info.replicas {
+                let replica = monitor
+                    .runtime
+                    .replicas
+                    .entry(endpoint.clone())
+                    .or_insert_with(|| ReplicaState {
+                        endpoint: endpoint.clone(),
+                        run_id: endpoint.to_string(),
+                        priority: 100,
+                        offset: *offset,
+                        last_seen: now,
+                        reachable: false,
+                        master_link_status: String::new(),
+                    });
+                replica.offset = *offset;
             }
         }
     }
@@ -557,7 +554,7 @@ async fn monitor_once(inner: &Arc<Inner>, name: &str) -> Result<(), String> {
         )
     };
     if sdown || forced {
-        let mut down_count = usize::from(sdown);
+        let mut peer_reports = Vec::with_capacity(peers.len());
         for peer in &peers {
             if let Ok(reply) = sentinel_command(
                 peer,
@@ -572,12 +569,23 @@ async fn monitor_once(inner: &Arc<Inner>, name: &str) -> Result<(), String> {
             )
             .await
             {
-                if reply_array(&reply).is_some_and(|items| reply_int(items.first()) == Some(1)) {
-                    down_count += 1;
+                if let Some(items) = reply_array(&reply) {
+                    peer_reports.push(DownReport {
+                        sdown: reply_int(items.first()) == Some(1),
+                        received_at: Instant::now(),
+                    });
                 }
             }
         }
-        let odown = forced || down_count >= quorum;
+        let report_validity = sdown_report_validity(snapshot.config.down_after_ms);
+        let odown = forced
+            || odown_from_reports(
+                sdown,
+                &peer_reports,
+                quorum,
+                Instant::now(),
+                report_validity,
+            );
         if let Some(monitor) = inner.monitors.write().get_mut(name) {
             monitor.runtime.odown = odown;
         }
@@ -586,6 +594,59 @@ async fn monitor_once(inner: &Arc<Inner>, name: &str) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn record_probe_state(
+    runtime: &mut MonitorRuntime,
+    succeeded: bool,
+    now: Instant,
+    down_after_ms: u64,
+) {
+    runtime.last_ping = Some(now);
+    if succeeded {
+        runtime.last_ok_ping = Some(now);
+        runtime.down_since = None;
+        runtime.sdown = false;
+        runtime.odown = false;
+    } else {
+        if runtime.down_since.is_none() {
+            runtime.down_since = Some(now);
+        }
+        runtime.sdown = runtime
+            .down_since
+            .is_some_and(|since| now.duration_since(since).as_millis() >= down_after_ms.into());
+    }
+}
+
+fn odown_from_reports(
+    local_sdown: bool,
+    peer_reports: &[DownReport],
+    quorum: usize,
+    now: Instant,
+    validity: Duration,
+) -> bool {
+    let peer_sdown_count = peer_reports
+        .iter()
+        .filter(|report| {
+            report.sdown && now.saturating_duration_since(report.received_at) <= validity
+        })
+        .count();
+    usize::from(local_sdown) + peer_sdown_count >= quorum
+}
+
+fn sdown_report_is_fresh(
+    sdown: bool,
+    last_ping: Option<Instant>,
+    now: Instant,
+    validity: Duration,
+) -> bool {
+    sdown
+        && last_ping
+            .is_some_and(|reported_at| now.saturating_duration_since(reported_at) <= validity)
+}
+
+fn sdown_report_validity(down_after_ms: u64) -> Duration {
+    Duration::from_millis(down_after_ms.saturating_mul(2))
 }
 
 async fn refresh_replicas(inner: &Arc<Inner>, name: &str) {
@@ -687,33 +748,46 @@ async fn send_hellos(inner: &Arc<Inner>, name: &str) {
 }
 
 async fn attempt_failover(inner: &Arc<Inner>, name: &str) -> Result<(), String> {
-    let Some(mut snapshot) = inner.monitors.read().get(name).cloned() else {
-        return Ok(());
-    };
+    let election_delay = failover_election_delay(inner, name);
+    if !election_delay.is_zero() {
+        tokio::time::sleep(election_delay).await;
+    }
     let now = Instant::now();
-    if snapshot.runtime.last_failover_attempt.is_some_and(|last| {
-        now.duration_since(last).as_millis()
-            < snapshot
+    let (snapshot, old_master, epoch) = {
+        let mut monitors = inner.monitors.write();
+        let Some(monitor) = monitors.get_mut(name) else {
+            return Ok(());
+        };
+        let retry_after = Duration::from_millis(
+            monitor
                 .config
                 .failover_timeout_ms
                 .saturating_div(4)
-                .max(250) as u128
-    }) {
-        return Ok(());
-    }
-    let old_master = snapshot.config.master.clone();
-    let epoch = snapshot.runtime.current_epoch.saturating_add(1);
-    {
-        let mut monitors = inner.monitors.write();
-        let monitor = monitors.get_mut(name).expect("monitor exists");
+                .max(250),
+        );
+        if monitor
+            .runtime
+            .last_failover_attempt
+            .is_some_and(|last| now.saturating_duration_since(last) < retry_after)
+            || (!monitor.runtime.odown && !monitor.runtime.forced)
+        {
+            return Ok(());
+        }
+        let epoch = monitor.runtime.current_epoch.saturating_add(1);
+        if monitor.runtime.last_vote_epoch >= epoch
+            && monitor.runtime.last_vote_run_id != inner.run_id
+        {
+            return Ok(());
+        }
+        let old_master = monitor.config.master.clone();
         monitor.runtime.current_epoch = epoch;
         monitor.runtime.last_vote_epoch = epoch;
         monitor.runtime.last_vote_run_id = inner.run_id.clone();
         monitor.runtime.last_failover_attempt = Some(now);
         monitor.runtime.failover_state = "wait_start".into();
         monitor.runtime.forced = false;
-        snapshot = monitor.clone();
-    }
+        (monitor.clone(), old_master, epoch)
+    };
     persist_config(inner).map_err(|error| error.to_string())?;
 
     let peers = known_peers(inner, &snapshot);
@@ -841,6 +915,26 @@ async fn attempt_failover(inner: &Arc<Inner>, name: &str) -> Result<(), String> 
         "sentinel failover completed"
     );
     Ok(())
+}
+
+fn failover_election_delay(inner: &Inner, name: &str) -> Duration {
+    let Some(monitor) = inner.monitors.read().get(name).cloned() else {
+        return Duration::ZERO;
+    };
+    let local = Endpoint::new(inner.announce_ip.clone(), inner.bind.port());
+    let mut sentinels = known_peers(inner, &monitor);
+    sentinels.push(local.clone());
+    sentinels.sort();
+    sentinels.dedup();
+    let rank = sentinels
+        .iter()
+        .position(|sentinel| sentinel == &local)
+        .unwrap_or(0);
+    let jitter = inner.run_id.bytes().fold(0u64, |value, byte| {
+        value.wrapping_mul(33).wrapping_add(byte as u64)
+    }) % 100;
+    let rank = u64::try_from(rank).unwrap_or(0);
+    Duration::from_millis(rank.saturating_mul(250).saturating_add(jitter))
 }
 
 fn select_replica<'a>(
@@ -1461,7 +1555,12 @@ fn handle_is_master_down(inner: &Inner, args: &[Bytes], out: &mut BytesMut) {
         let mut monitors = inner.monitors.write();
         for monitor in monitors.values_mut() {
             if monitor.config.master.host == host && Some(monitor.config.master.port) == port {
-                down = monitor.runtime.sdown;
+                down = sdown_report_is_fresh(
+                    monitor.runtime.sdown,
+                    monitor.runtime.last_ping,
+                    Instant::now(),
+                    sdown_report_validity(monitor.config.down_after_ms),
+                );
                 vote_epoch = monitor.runtime.last_vote_epoch;
                 vote_run_id = monitor.runtime.last_vote_run_id.clone();
                 if !candidate.is_empty()
@@ -1473,6 +1572,7 @@ fn handle_is_master_down(inner: &Inner, args: &[Bytes], out: &mut BytesMut) {
                     monitor.runtime.current_epoch = monitor.runtime.current_epoch.max(epoch);
                     monitor.runtime.last_vote_epoch = epoch;
                     monitor.runtime.last_vote_run_id = candidate.clone();
+                    monitor.runtime.last_failover_attempt = Some(Instant::now());
                     vote_epoch = epoch;
                     vote_run_id = candidate.clone();
                     changed = true;
@@ -1708,6 +1808,84 @@ mod tests {
         let selected =
             select_replica(replicas.iter(), now, Duration::from_secs(1), Duration::ZERO).unwrap();
         assert_eq!(selected.run_id, "a");
+    }
+
+    #[test]
+    fn odown_requires_quorum_of_fresh_reports_and_recovery_clears_sdown() {
+        let now = Instant::now();
+        let validity = Duration::from_secs(1);
+        assert!(!odown_from_reports(true, &[], 2, now, validity));
+        assert!(odown_from_reports(
+            true,
+            &[DownReport {
+                sdown: true,
+                received_at: now,
+            }],
+            2,
+            now,
+            validity
+        ));
+        assert!(!odown_from_reports(
+            true,
+            &[DownReport {
+                sdown: true,
+                received_at: now - Duration::from_secs(2),
+            }],
+            2,
+            now,
+            validity
+        ));
+        assert!(!sdown_report_is_fresh(
+            true,
+            Some(now - Duration::from_secs(2)),
+            now,
+            validity
+        ));
+
+        let mut config = MonitorConfig::new("mymaster", Endpoint::new("127.0.0.1", 6379), 2);
+        config.down_after_ms = 500;
+        let mut runtime = initial_runtime(&config, &BTreeMap::new());
+        runtime.down_since = Some(now - Duration::from_secs(2));
+        runtime.sdown = true;
+        runtime.odown = true;
+        record_probe_state(&mut runtime, true, now, config.down_after_ms);
+        assert!(!runtime.sdown);
+        assert!(!runtime.odown);
+        assert_eq!(runtime.down_since, None);
+
+        let mut stale_runtime = initial_runtime(&config, &BTreeMap::new());
+        stale_runtime.sdown = true;
+        stale_runtime.last_ping = Some(now - Duration::from_secs(2));
+        let inner = Inner {
+            bind: "127.0.0.1:26379".parse().unwrap(),
+            announce_ip: "127.0.0.1".into(),
+            run_id: "local-sentinel".into(),
+            config_file: None,
+            monitors: RwLock::new(BTreeMap::from([(
+                config.name.clone(),
+                Monitor {
+                    config,
+                    runtime: stale_runtime,
+                },
+            )])),
+            peers: RwLock::new(BTreeMap::new()),
+            persist_lock: Mutex::new(()),
+        };
+        let args = [
+            Bytes::from_static(b"SENTINEL"),
+            Bytes::from_static(b"IS-MASTER-DOWN-BY-ADDR"),
+            Bytes::from_static(b"127.0.0.1"),
+            Bytes::from_static(b"6379"),
+            Bytes::from_static(b"0"),
+            Bytes::new(),
+        ];
+        let mut out = BytesMut::new();
+        handle_is_master_down(&inner, &args, &mut out);
+        let reply = resp::parse_reply(&mut out).unwrap().unwrap();
+        assert_eq!(
+            reply_array(&reply).and_then(|items| reply_int(items.first())),
+            Some(0)
+        );
     }
 
     #[test]

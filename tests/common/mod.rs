@@ -21,8 +21,25 @@ impl Kvd {
     /// Starts `kvd` on a port the kernel picks and waits until it listens.
     /// `Err` carries the exit status if it stopped before listening.
     pub fn spawn(dir: Option<&Path>, extra: &[&str]) -> Result<Kvd, std::process::ExitStatus> {
+        Self::spawn_with_bind(dir, "127.0.0.1:0", extra)
+    }
+
+    /// Starts `kvd` on a specific port.
+    pub fn spawn_at(
+        dir: Option<&Path>,
+        port: u16,
+        extra: &[&str],
+    ) -> Result<Kvd, std::process::ExitStatus> {
+        Self::spawn_with_bind(dir, &format!("127.0.0.1:{port}"), extra)
+    }
+
+    fn spawn_with_bind(
+        dir: Option<&Path>,
+        bind: &str,
+        extra: &[&str],
+    ) -> Result<Kvd, std::process::ExitStatus> {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_kvd"));
-        cmd.args(["--bind", "127.0.0.1:0", "--metrics", "", "--shards", "16"]);
+        cmd.args(["--bind", bind, "--metrics", "", "--shards", "16"]);
         if let Some(dir) = dir {
             cmd.arg("--dir").arg(dir);
         }
