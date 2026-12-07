@@ -49,8 +49,110 @@ services:
       - kvd-c
     restart: "no"
 
+  sentinel-master:
+    profiles: ["sentinel"]
+    build: .
+    image: rust-high-concurrency-system:ci
+    entrypoint: ["kvd", "--bind", "0.0.0.0:6379", "--metrics", ""]
+    command: ["--dir", "/data", "--min-replicas-to-write", "1", "--min-replicas-max-lag", "2"]
+    ports:
+      - "127.0.0.1:17379:6379"
+    volumes:
+      - sentinel-master-data:/data
+
+  sentinel-replica-a:
+    profiles: ["sentinel"]
+    build: .
+    image: rust-high-concurrency-system:ci
+    entrypoint: ["kvd", "--bind", "0.0.0.0:6379", "--metrics", ""]
+    command: ["--dir", "/data", "--replicaof", "sentinel-master:6379", "--replica-priority", "100", "--min-replicas-to-write", "1", "--min-replicas-max-lag", "2"]
+    ports:
+      - "127.0.0.1:17380:6379"
+    volumes:
+      - sentinel-replica-a-data:/data
+
+  sentinel-replica-b:
+    profiles: ["sentinel"]
+    build: .
+    image: rust-high-concurrency-system:ci
+    entrypoint: ["kvd", "--bind", "0.0.0.0:6379", "--metrics", ""]
+    command: ["--dir", "/data", "--replicaof", "sentinel-master:6379", "--replica-priority", "200", "--min-replicas-to-write", "1", "--min-replicas-max-lag", "2"]
+    ports:
+      - "127.0.0.1:17381:6379"
+    volumes:
+      - sentinel-replica-b-data:/data
+
+  sentinel-a:
+    profiles: ["sentinel"]
+    build: .
+    image: rust-high-concurrency-system:ci
+    entrypoint: ["kvd-sentinel"]
+    command: ["--bind", "0.0.0.0:26379", "--announce-ip", "sentinel-a", "--config", "/data/sentinel.conf", "--monitor", "mymaster,sentinel-master,6379,2", "--down-after-ms", "1000", "--failover-timeout-ms", "10000", "--peers", "sentinel-b:26379,sentinel-c:26379"]
+    ports:
+      - "127.0.0.1:27379:26379"
+    volumes:
+      - sentinel-a-data:/data
+    depends_on:
+      - sentinel-master
+      - sentinel-replica-a
+      - sentinel-replica-b
+
+  sentinel-b:
+    profiles: ["sentinel"]
+    build: .
+    image: rust-high-concurrency-system:ci
+    entrypoint: ["kvd-sentinel"]
+    command: ["--bind", "0.0.0.0:26379", "--announce-ip", "sentinel-b", "--config", "/data/sentinel.conf", "--monitor", "mymaster,sentinel-master,6379,2", "--down-after-ms", "1000", "--failover-timeout-ms", "10000", "--peers", "sentinel-a:26379,sentinel-c:26379"]
+    ports:
+      - "127.0.0.1:27380:26379"
+    volumes:
+      - sentinel-b-data:/data
+    depends_on:
+      - sentinel-master
+      - sentinel-replica-a
+      - sentinel-replica-b
+
+  sentinel-c:
+    profiles: ["sentinel"]
+    build: .
+    image: rust-high-concurrency-system:ci
+    entrypoint: ["kvd-sentinel"]
+    command: ["--bind", "0.0.0.0:26379", "--announce-ip", "sentinel-c", "--config", "/data/sentinel.conf", "--monitor", "mymaster,sentinel-master,6379,2", "--down-after-ms", "1000", "--failover-timeout-ms", "10000", "--peers", "sentinel-a:26379,sentinel-b:26379"]
+    ports:
+      - "127.0.0.1:27381:26379"
+    volumes:
+      - sentinel-c-data:/data
+    depends_on:
+      - sentinel-master
+      - sentinel-replica-a
+      - sentinel-replica-b
+
+  redis-sentinel-compat:
+    profiles: ["sentinel"]
+    image: redis:7.4
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        until redis-cli -h sentinel-master -p 6379 PING >/dev/null 2>&1; do sleep 0.1; done &&
+        printf '%s\n' 'port 26379' 'sentinel monitor mymaster sentinel-master 6379 1'
+        'sentinel resolve-hostnames yes' 'sentinel announce-hostnames yes'
+        'sentinel down-after-milliseconds mymaster 1000'
+        'sentinel failover-timeout mymaster 10000'
+        'sentinel parallel-syncs mymaster 1' > /tmp/sentinel.conf &&
+        exec redis-server /tmp/sentinel.conf --sentinel
+    ports:
+      - "127.0.0.1:27382:26379"
+    depends_on:
+      - sentinel-master
+
 volumes:
   kvd-data:
   kvd-a-data:
   kvd-b-data:
   kvd-c-data:
+  sentinel-master-data:
+  sentinel-replica-a-data:
+  sentinel-replica-b-data:
+  sentinel-a-data:
+  sentinel-b-data:
+  sentinel-c-data:

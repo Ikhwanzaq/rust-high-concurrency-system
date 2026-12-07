@@ -99,6 +99,18 @@ struct Args {
     /// Seconds without a byte from the leader before a replica reconnects.
     #[arg(long, default_value_t = 5)]
     repl_timeout: u64,
+    /// Number of recently acknowledged replicas required before writes.
+    #[arg(long, default_value_t = 0)]
+    min_replicas_to_write: usize,
+    /// Maximum age of a replica acknowledgement for write safety.
+    #[arg(long, default_value_t = 10)]
+    min_replicas_max_lag: u64,
+    /// Sentinel promotion priority (0 disables promotion).
+    #[arg(long, default_value_t = 100)]
+    replica_priority: u32,
+    /// Port to advertise to Sentinel and other replica discovery clients.
+    #[arg(long)]
+    replica_announce_port: Option<u16>,
 }
 
 fn host_port(s: &str) -> Result<(String, u16), String> {
@@ -172,6 +184,10 @@ fn main() -> std::io::Result<()> {
             timeout: Duration::from_secs(a.repl_timeout.max(1)),
             masteruser: a.masteruser,
             masterauth: a.masterauth,
+            replica_priority: a.replica_priority,
+            replica_announce_port: a.replica_announce_port,
+            min_replicas_to_write: a.min_replicas_to_write,
+            min_replicas_max_lag: Duration::from_secs(a.min_replicas_max_lag.max(1)),
         };
         cfg.acl = AclConfig {
             requirepass: a.requirepass,

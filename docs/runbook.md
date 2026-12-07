@@ -25,9 +25,22 @@
 | `--replicaof` | unset (leader) | `host:port` of the leader; the node starts read-only and copies it |
 | `--repl-backlog-size` | 16 MiB | Journal bytes a leader keeps for reconnecting followers; must exceed what is written during a full copy |
 | `--repl-timeout` | 5 | Seconds of silence after which a follower reconnects; also the limit for a peer that stops reading |
+| `--replica-priority` | 100 | Sentinel promotion priority; `0` makes this replica ineligible |
+| `--replica-announce-port` | bound port | Port reported in `INFO replication` for Sentinel discovery; override when port-mapped |
+| `--replica-announce-port` | bound port | Port reported in `INFO replication` for Sentinel replica discovery; override when port-mapped |
+| `--min-replicas-to-write` | 0 | Reject leader writes unless this many replicas acknowledged within the lag limit |
+| `--min-replicas-max-lag` | 10 | Seconds since the last `REPLCONF ACK` for a replica to count as good |
 | `--cluster-enabled` | off | Enables Redis slot routing; requires `--dir` and persistent `nodes.json` |
 
 Logging: `RUST_LOG=debug` (default `info`).
+
+`kvd-sentinel` accepts `--bind`, `--config`, `--monitor NAME,HOST,PORT,QUORUM`,
+`--peers HOST:PORT,...`, `--announce-ip`, `--down-after-ms`, `--failover-timeout-ms`,
+`--auth-user`, and `--auth-pass`. A config file uses Redis-style `sentinel monitor`,
+`down-after-milliseconds`, `failover-timeout`, `parallel-syncs`, `auth-user`, and `auth-pass`
+directives. `parallel-syncs` is accepted for compatibility; KVD reconfigures replicas one at a
+time. Store the file on a writable persistent volume: Sentinel atomically rewrites its epochs and
+known replicas/sentinels after state changes.
 
 ## Metrics and alerts
 
@@ -134,14 +147,26 @@ Logging: `RUST_LOG=debug` (default `info`).
 - **Add a follower**: `kvd --replicaof leader:6379 [--dir ...]`, or `redis-cli REPLICAOF leader 6379`
   on a running node. Its keyspace is replaced by the leader's. Wait for
   `master_link_status:up` in `INFO`. The role is not saved: pass `--replicaof` on every start.
-- **Failover (leader lost)**: there is no automatic election.
-  1. Make sure the old leader is really down or unreachable for clients; otherwise two nodes
-     accept writes and the old leader's are lost later.
-  2. Pick the follower with the highest `slave_repl_offset` and run `redis-cli REPLICAOF NO ONE`.
-  3. Point clients at it, and the other followers with `REPLICAOF newleader 6379` (full copy).
-  4. Bring the old leader back with `--replicaof newleader:6379`. It discards its own state.
-  Writes the old leader acknowledged but had not sent are lost unless the client used
-  `WAIT 1 <ms>` and got `1` back.
+- **Sentinel failover**: run at least three Sentinels on independent failure domains for a
+  majority. Configure each with the same `sentinel monitor` and the other Sentinel addresses:
+  `kvd-sentinel --bind 0.0.0.0:26379 --config /var/lib/kvd-sentinel/sentinel.conf
+  --monitor mymaster,leader,6379,1 --peers sentinel-b:26379,sentinel-c:26379`. Open the Sentinel
+  port only to trusted clients and peers. Use
+  `SENTINEL ckquorum mymaster` to check that quorum and majority authorization are reachable and
+  `SENTINEL get-master-addr-by-name mymaster` from Sentinel-aware clients. A forced switch can be
+  requested with `SENTINEL failover mymaster`; confirm the resulting address before sending writes.
+  On replica nodes set `--replica-priority 0` to exclude a candidate. For split-brain protection,
+  configure `--min-replicas-to-write 1 --min-replicas-max-lag 2` on every node. An isolated old
+  leader then returns `NOREPLICAS Not enough good replicas to write.` after its ACKs age out.
+  Sentinels exchange direct RESP `SENTINEL HELLO` messages with configured peers because this KVD
+  stack has no Pub/Sub transport for Redis' `__sentinel__:hello` channel. Sentinel currently
+  monitors standalone replication only; per-partition-group failover is out of scope. A returning
+  old leader is demoted and synchronized from the promoted master.
+- **Manual failover**: if no Sentinel is configured, stop writers, verify the old leader is fenced,
+  promote the highest-offset follower with `redis-cli REPLICAOF NO ONE`, reconfigure other
+  followers with `REPLICAOF newleader 6379`, and restart the old leader as a follower. Writes the
+  old leader acknowledged but had not sent are lost unless the client used `WAIT 1 <ms>` and got
+  `1` back.
 - **Planned switch**: stop writers, `redis-cli WAIT <followers> 5000` on the leader until it
   returns the full count, then promote as above.
 - **Health**: `curl :9121/healthz` or `redis-cli PING`.

@@ -120,6 +120,7 @@ competes for the same 8 cores, which caps both servers.
 | `appendfsync always` acknowledges only after the fsync | [`always_commits_only_after_fsync`](src/persist.rs) |
 | Leader + 2 followers under mixed write load, one joining midway, one with its link cut: identical keys, values and deadlines | [`followers_converge_under_load_with_a_late_joiner_and_a_cut_link`](tests/replication.rs) |
 | Leader killed with SIGKILL: the promoted follower has every write `WAIT 1` confirmed; old leader and a killed follower rejoin and converge | [`failover_keeps_every_write_a_follower_acknowledged`](tests/replication.rs) |
+| Sentinel monitors replicas, elects a failover leader, and reconfigures an old master on rejoin | [`demo-sentinel.sh`](scripts/demo-sentinel.sh) and [`sentinel`](src/sentinel/mod.rs) |
 | A follower that falls out of the backlog gets a full resync | [`falling_out_of_the_backlog_forces_a_full_resync`](tests/replication.rs) |
 | Full resync transfers a TTL hash larger than 1024 fields; `WAIT` yields a matching digest | [`full_resync_transfers_large_ttl_hash_in_hset_chunks`](tests/replication.rs) |
 | Full resync during concurrent list pushes/pops converges after `WAIT` | [`full_resync_converges_during_concurrent_list_push_pop_traffic`](tests/replication.rs) |
@@ -134,6 +135,7 @@ cargo run --release -- --bind 127.0.0.1:6380 --metrics "" --replicaof 127.0.0.1:
 redis-cli SET k v EX 10 && redis-cli TTL k
 cargo run --release -- --maxmemory 256mb --maxmemory-policy allkeys-lru
 cargo run --release -- --tracking-table-max-keys 1000000
+cargo run --release --bin kvd-sentinel -- --bind 127.0.0.1:26379 --monitor mymaster,127.0.0.1,6379,1
 cargo run --release --bin kvbench -- --conns 50 --pipeline 16
 cargo run --release -- --dir ./node-a --cluster-enabled --bind 127.0.0.1:6379
 cargo run --release --bin kvd-cluster -- create 127.0.0.1:6379 127.0.0.1:6380 127.0.0.1:6381
@@ -208,7 +210,8 @@ and `check` to maintain static slot maps. It supports `CLUSTER KEYSLOT`, `MYID`,
 versioned/checksummed `DUMP` payload is internal to KVD and is not compatible with Redis RDB files.
 `kvd-cluster reshard` uses KVD's administrative `CLUSTER SETSLOT BATCH` extension to persist each
 phase's slot updates together; the Redis-compatible single-slot `SETSLOT` form remains available.
-Automatic failover and cluster gossip are not implemented.
+Standalone replication supports automatic failover through `kvd-sentinel`; cluster gossip and
+per-partition-group DR/failover are not implemented.
 
 `MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
 per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
@@ -245,6 +248,7 @@ until Pub/Sub command support is integrated.
 - [ADR-0013](docs/adr/0013-streams.md) — stream entries, consumer groups, blocking reads, and durability
 - [ADR-0014](docs/adr/0014-acl.md) — node-local users, authorization caching, persistence, and replication authentication
 - [ADR-0015](docs/adr/0015-lua-scripting.md) — Lua VM isolation, atomic key locking, and effect replication
+- [ADR-0017](docs/adr/0017-sentinel.md) — Sentinel monitoring, quorum failover, discovery, and write safety
 - [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 

@@ -426,6 +426,9 @@ pub fn execute(
                     Ok(())
                 }
             }
+            _ if crate::acl::is_write_command(name) && cx.repl.should_reject_writes() => {
+                Err("NOREPLICAS Not enough good replicas to write.".into())
+            }
             b"AUTH" => {
                 arity(args, args.len() == 2 || args.len() == 3)?;
                 let (username, password) = if args.len() == 2 {
@@ -3236,6 +3239,15 @@ fn exec_transaction(
     if multi.dirty {
         state.clear_watches();
         return Err("EXECABORT Transaction discarded because of previous errors.".into());
+    }
+    if multi
+        .commands
+        .iter()
+        .any(|command| crate::acl::is_write_command(&command[0]))
+        && cx.repl.should_reject_writes()
+    {
+        state.clear_watches();
+        return Err("NOREPLICAS Not enough good replicas to write.".into());
     }
     for command in &multi.commands {
         if let Err(error) = authorize_acl(command, state, "multi") {

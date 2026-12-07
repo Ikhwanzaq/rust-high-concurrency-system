@@ -193,7 +193,11 @@ impl Server {
                 );
             }
         }
-        let repl = Replication::new(cfg.repl.clone(), &store, metrics.repl.clone());
+        let mut repl_config = cfg.repl.clone();
+        if repl_config.replica_announce_port.is_none() {
+            repl_config.replica_announce_port = Some(bound_addr.port());
+        }
+        let repl = Replication::new(repl_config, &store, metrics.repl.clone());
         let acl = Acl::new(cfg.acl.clone())?;
         let shared = Arc::new(Shared {
             repl,
