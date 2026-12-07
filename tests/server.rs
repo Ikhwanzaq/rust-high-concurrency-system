@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use bytes::{Bytes, BytesMut};
 use rhcs::acl::AclConfig;
 use rhcs::cluster::{key_slot, ClusterNode, ConfigPayload, SlotRange, SLOT_COUNT};
-use rhcs::persist::PersistConfig;
+use rhcs::persist::{Fsync, PersistConfig};
 use rhcs::resp::{encode_command, parse_command, parse_reply, Limits, Reply};
 use rhcs::server::{Config, Server, Shared};
 use rhcs::store::Eviction;
@@ -155,6 +155,24 @@ async fn eventually(what: &str, f: impl Fn() -> bool) {
         );
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+}
+
+async fn wait_for_replica(client: &mut Client) {
+    for _ in 0..200 {
+        if matches!(
+            client.cmd(&["INFO"]).await,
+            Reply::Bulk(Some(info))
+                if {
+                    let info = String::from_utf8_lossy(&info);
+                    info.contains("master_link_status:up")
+                        && info.contains("master_sync_in_progress:0")
+                }
+        ) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("replica did not finish full resync");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -743,8 +761,14 @@ async fn pipelined_key_uses_new_cluster_view_after_setslot_node() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn migrate_fences_a_hot_key_after_three_resends_without_losing_writes() {
-    let source = start(cfg()).await;
+async fn migrate_fences_a_hot_key_and_journals_delete_after_three_resends() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut source_cfg = cfg();
+    source_cfg.persist = Some(PersistConfig {
+        fsync: Fsync::Always,
+        ..PersistConfig::new(dir.path())
+    });
+    let source = start(source_cfg).await;
     let target_server = start(cfg()).await;
     let key = Bytes::from_static(b"migrate-race");
     let mut seed_client = Client::connect(source.addr).await;
@@ -753,6 +777,17 @@ async fn migrate_fences_a_hot_key_after_three_resends_without_losing_writes() {
         Reply::Int(1)
     );
     drop(seed_client);
+
+    let follower = start(cfg()).await;
+    let mut follower_client = Client::connect(follower.addr).await;
+    let source_port = source.addr.port().to_string();
+    assert_eq!(
+        follower_client
+            .cmd(&["REPLICAOF", "127.0.0.1", &source_port])
+            .await,
+        Reply::ok()
+    );
+    wait_for_replica(&mut follower_client).await;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let target_addr = listener.local_addr().unwrap();
@@ -817,6 +852,7 @@ async fn migrate_fences_a_hot_key_after_three_resends_without_losing_writes() {
             .await,
         Reply::Simple("OK".into())
     );
+    assert_eq!(client.cmd(&["WAIT", "1", "5000"]).await, Reply::Int(1));
     let (payloads, deferred) = tokio::time::timeout(Duration::from_secs(10), proxy)
         .await
         .expect("migration proxy did not finish")
@@ -830,6 +866,10 @@ async fn migrate_fences_a_hot_key_after_three_resends_without_losing_writes() {
             .store
             .exists(std::slice::from_ref(&key), Instant::now()),
         0
+    );
+    assert_eq!(
+        follower_client.cmd(&["GET", "migrate-race"]).await,
+        Reply::Bulk(None)
     );
     let mut target_client = Client::connect(restore_addr).await;
     assert_eq!(
@@ -849,6 +889,37 @@ async fn migrate_fences_a_hot_key_after_three_resends_without_losing_writes() {
     drop(target_client);
     drop(client);
     source.stop().await;
+    let mut source_cfg = cfg();
+    source_cfg.addr = source_addr;
+    source_cfg.persist = Some(PersistConfig {
+        fsync: Fsync::Always,
+        ..PersistConfig::new(dir.path())
+    });
+    let source = start(source_cfg).await;
+    wait_for_replica(&mut follower_client).await;
+    let mut restarted_source = Client::connect(source.addr).await;
+    assert_eq!(
+        restarted_source.cmd(&["GET", "migrate-race"]).await,
+        Reply::Bulk(None)
+    );
+    assert_eq!(
+        restarted_source.cmd(&["WAIT", "1", "5000"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        follower_client.cmd(&["GET", "migrate-race"]).await,
+        Reply::Bulk(None)
+    );
+    let mut target_client = Client::connect(restore_addr).await;
+    assert_eq!(
+        target_client.cmd(&["LINDEX", "migrate-race", "5"]).await,
+        Reply::bulk("after-5")
+    );
+    drop(restarted_source);
+    drop(target_client);
+    drop(follower_client);
+    source.stop().await;
+    follower.stop().await;
     target_server.stop().await;
 }
 
