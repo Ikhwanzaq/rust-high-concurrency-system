@@ -1463,7 +1463,10 @@ impl EffectSink<'_> {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "List move variants share one helper that emits their paired pop and push effects."
+    )]
     fn list_move(
         &mut self,
         store: &Store,
@@ -2417,7 +2420,10 @@ impl Shard {
         Ok(values)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Push variants share one journal-aware mutation path for both list ends."
+    )]
     fn list_push(
         &mut self,
         st: &Store,
@@ -3425,7 +3431,10 @@ impl Shard {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Replay applies the persisted stream delivery fields without reinterpreting them."
+    )]
     fn apply_xdeliver(
         &mut self,
         key: &[u8],
@@ -5183,7 +5192,10 @@ impl Store {
         self.txn(&keys, false).zrank(key, member, reverse, now)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The read API mirrors score bounds, direction, pagination, and transaction time."
+    )]
     pub fn zrange_score(
         &self,
         key: &[u8],
@@ -5210,7 +5222,10 @@ impl Store {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The read API mirrors rank bounds, direction, pagination, and transaction time."
+    )]
     pub fn zrange_rank(
         &self,
         key: &[u8],
@@ -5226,7 +5241,10 @@ impl Store {
             .zrange_rank(key, start, stop, reverse, offset, limit, now)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The read API mirrors lex bounds, direction, pagination, and transaction time."
+    )]
     pub fn zrange_lex(
         &self,
         key: &[u8],
@@ -6764,7 +6782,10 @@ impl Txn<'_> {
         Ok(Some(pending))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Stream delivery records the group, consumer, cursor, and transaction time separately."
+    )]
     pub fn stream_deliver(
         &mut self,
         key: &[u8],
@@ -6861,7 +6882,10 @@ impl Txn<'_> {
         Ok(ids)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Stream claiming records ownership, delivery metadata, options, and transaction time."
+    )]
     pub fn stream_claim_set(
         &mut self,
         key: &[u8],
@@ -7397,7 +7421,10 @@ impl Txn<'_> {
         Ok(rank.flatten())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The transaction API mirrors Redis score-range bounds, direction, and pagination."
+    )]
     pub fn zrange_score(
         &mut self,
         key: &[u8],
@@ -7429,7 +7456,10 @@ impl Txn<'_> {
             .unwrap_or_default())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The transaction API mirrors Redis rank-range bounds, direction, and pagination."
+    )]
     pub fn zrange_rank(
         &mut self,
         key: &[u8],
@@ -7451,7 +7481,10 @@ impl Txn<'_> {
             .unwrap_or_default())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The transaction API mirrors Redis lex-range bounds, direction, and pagination."
+    )]
     pub fn zrange_lex(
         &mut self,
         key: &[u8],

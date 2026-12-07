@@ -7,6 +7,8 @@ cd "$(dirname "$0")/.."
 step() { printf '\n== %s\n' "$*"; }
 step "cargo fmt";    cargo fmt --all -- --check
 step "cargo clippy"; cargo clippy -q --all-targets --locked -- -D warnings
+step "cargo deny";   cargo deny check
+step "cargo audit";  cargo audit
 step "cargo test";   cargo test -q --locked
 step "cluster checker RESP encoding regression"; python3 -m unittest discover -s scripts -p 'test_check_cluster_placement.py'
 step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication --test transactions

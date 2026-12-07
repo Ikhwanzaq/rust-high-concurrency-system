@@ -269,7 +269,7 @@ impl Server {
                         Ok(permit) => {
                             let (sh, cfg, stop) = (shared.clone(), cfg.clone(), stop_rx.clone());
                             conns.spawn(async move {
-                                connection(sock, sh, &cfg, stop).await;
+                                Box::pin(connection(sock, sh, &cfg, stop)).await;
                                 drop(permit);
                             });
                         }
@@ -634,7 +634,7 @@ async fn connection(
             }
         }
     }
-    lingering_close(sock).await;
+    Box::pin(lingering_close(sock)).await;
 }
 
 fn is_eval_command(args: &[Bytes]) -> bool {
@@ -665,12 +665,12 @@ fn wait_args(a: &[Bytes]) -> Result<(usize, Option<Duration>), &'static str> {
 /// socket with unread input makes the kernel send RST, which can destroy
 /// replies the client has not read yet.
 async fn lingering_close(mut sock: TcpStream) {
-    let _ = timeout(Duration::from_secs(1), async {
+    let _ = Box::pin(timeout(Duration::from_secs(1), async {
         sock.shutdown().await?;
         let mut scratch = [0u8; 16 << 10];
         while sock.read(&mut scratch).await? > 0 {}
         io::Result::Ok(())
-    })
+    }))
     .await;
 }
 

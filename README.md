@@ -263,3 +263,5 @@ until Pub/Sub command support is integrated.
 
 GitHub Actions minutes are unavailable on this account, so [`ci/local.sh`](ci/local.sh) is the
 merge gate; the [workflow](.github/workflows/ci.yml) is manual-only and runs the same script.
+The gate also runs Clippy and crates.io supply-chain checks; see
+[ADR-0019](docs/adr/0019-lints-and-supply-chain.md) for the lint and dependency policy.
