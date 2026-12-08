@@ -87,6 +87,7 @@ pub const COMMANDS: &[&str] = &[
     "flushall",
     "flushdb",
     "get",
+    "hello",
     "hdel",
     "hexists",
     "hget",
@@ -1127,6 +1128,7 @@ fn command_categories(command: &str) -> u32 {
             | "command"
             | "echo"
             | "ping"
+            | "hello"
             | "quit"
             | "readonly"
             | "readwrite"

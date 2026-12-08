@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -233,7 +233,7 @@ pub fn eval<F, M, G>(
     mark_shards: M,
 ) -> Result<resp::Reply, String>
 where
-    F: FnMut(&[Bytes], bool, &ScriptControl) -> Result<resp::Reply, String>,
+    F: FnMut(&[Bytes], bool, u8, &ScriptControl) -> Result<resp::Reply, String>,
     M: FnOnce(u64) -> G,
 {
     let profile_seq = profile_enabled().then(|| PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed));
@@ -449,7 +449,7 @@ fn run<F>(
     execute: &mut F,
 ) -> Result<resp::Reply, String>
 where
-    F: FnMut(&[Bytes], bool, &ScriptControl) -> Result<resp::Reply, String>,
+    F: FnMut(&[Bytes], bool, u8, &ScriptControl) -> Result<resp::Reply, String>,
 {
     let profile_seq =
         profile_enabled().then(|| RUN_PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed));
@@ -493,6 +493,24 @@ where
     for (name, value) in &vm.redis_fields {
         redis.raw_set(*name, value.clone()).map_err(lua_error)?;
     }
+    let resp_version = Rc::new(Cell::new(2u8));
+    let setresp_version = resp_version.clone();
+    redis
+        .set(
+            "setresp",
+            lua.create_function(move |_, version: i64| {
+                if version == 2 || version == 3 {
+                    setresp_version.set(version as u8);
+                    Ok(())
+                } else {
+                    Err(LuaError::RuntimeError(
+                        "RESP3 is not supported by this server".into(),
+                    ))
+                }
+            })
+            .map_err(lua_error)?,
+        )
+        .map_err(lua_error)?;
     vm.values.raw_set("KEYS", key_table).map_err(lua_error)?;
     vm.values.raw_set("ARGV", arg_table).map_err(lua_error)?;
     vm.values
@@ -508,11 +526,13 @@ where
         let call_exec = &executor;
         let call_control = control.clone();
         let call_sha = sha.to_owned();
+        let call_resp_version = resp_version.clone();
         let call = scope.create_function_mut(move |lua, values: Variadic<Value>| {
             let args = command_args(lua, values)?;
             call_control.check_kill().map_err(LuaError::RuntimeError)?;
-            match (call_exec.borrow_mut())(&args, read_only, &call_control) {
-                Ok(reply) => reply_to_lua(lua, reply),
+            match (call_exec.borrow_mut())(&args, read_only, call_resp_version.get(), &call_control)
+            {
+                Ok(reply) => reply_to_lua(lua, reply, call_resp_version.get()),
                 Err(error) => {
                     let line = lua
                         .inspect_stack(1)
@@ -527,12 +547,18 @@ where
         })?;
         let pcall_exec = &executor;
         let pcall_control = control.clone();
+        let pcall_resp_version = resp_version.clone();
         let pcall = scope.create_function_mut(move |lua, values: Variadic<Value>| {
             let args = command_args(lua, values)?;
             pcall_control.check_kill().map_err(LuaError::RuntimeError)?;
-            let result = (pcall_exec.borrow_mut())(&args, read_only, &pcall_control);
+            let result = (pcall_exec.borrow_mut())(
+                &args,
+                read_only,
+                pcall_resp_version.get(),
+                &pcall_control,
+            );
             match result {
-                Ok(reply) => reply_to_lua(lua, reply),
+                Ok(reply) => reply_to_lua(lua, reply, pcall_resp_version.get()),
                 Err(error) => {
                     if error == SCRIPT_KILLED {
                         return Err(LuaError::RuntimeError(error));
@@ -555,7 +581,7 @@ where
     let scope_ns = scope_started.map_or(0, |started| started.elapsed().as_nanos());
     let convert_started = profile.map(|_| Instant::now());
     let result = result.map_err(lua_error)?;
-    let reply = value_to_reply(result, 0);
+    let reply = value_to_reply(result, resp_version.get(), 0);
     let convert_ns = convert_started.map_or(0, |started| started.elapsed().as_nanos());
     if let (Some(seq), Some(started)) = (profile, total_started) {
         eprintln!(
@@ -642,7 +668,7 @@ fn command_args(lua: &Lua, values: Variadic<Value>) -> mlua::Result<Vec<Bytes>> 
         .collect()
 }
 
-fn reply_to_lua(lua: &Lua, reply: resp::Reply) -> mlua::Result<Value> {
+fn reply_to_lua(lua: &Lua, reply: resp::Reply, resp_version: u8) -> mlua::Result<Value> {
     Ok(match reply {
         resp::Reply::Simple(value) => {
             let table = lua.create_table()?;
@@ -657,24 +683,78 @@ fn reply_to_lua(lua: &Lua, reply: resp::Reply) -> mlua::Result<Value> {
         resp::Reply::Int(value) => Value::Integer(value),
         resp::Reply::Bulk(Some(value)) => Value::String(lua.create_string(value.as_ref())?),
         resp::Reply::Bulk(None) | resp::Reply::Array(None) => Value::Boolean(false),
+        resp::Reply::Null if resp_version == 3 => Value::Nil,
+        resp::Reply::Null => Value::Boolean(false),
+        resp::Reply::Boolean(value) => Value::Boolean(value),
+        resp::Reply::Double(value) if resp_version == 3 => {
+            let value = value
+                .parse::<f64>()
+                .map_err(|_| LuaError::RuntimeError("invalid RESP3 double".into()))?;
+            let wrapper = lua.create_table()?;
+            wrapper.set("double", value)?;
+            Value::Table(wrapper)
+        }
+        resp::Reply::Double(value) => Value::String(lua.create_string(value)?),
+        resp::Reply::Verbatim(value) => Value::String(lua.create_string(value.as_ref())?),
+        resp::Reply::Map(values) if resp_version == 3 => {
+            let map = lua.create_table_with_capacity(0, values.len())?;
+            for (key, value) in values {
+                map.raw_set(
+                    reply_to_lua(lua, key, resp_version)?,
+                    reply_to_lua(lua, value, resp_version)?,
+                )?;
+            }
+            let wrapper = lua.create_table()?;
+            wrapper.set("map", map)?;
+            Value::Table(wrapper)
+        }
+        resp::Reply::Map(values) => {
+            let table = lua.create_table_with_capacity(values.len() * 2, 0)?;
+            for (index, (key, value)) in values.into_iter().enumerate() {
+                table.raw_set(index * 2 + 1, reply_to_lua(lua, key, resp_version)?)?;
+                table.raw_set(index * 2 + 2, reply_to_lua(lua, value, resp_version)?)?;
+            }
+            Value::Table(table)
+        }
+        resp::Reply::Set(values) if resp_version == 3 => {
+            let set = lua.create_table_with_capacity(0, values.len())?;
+            for value in values {
+                set.raw_set(reply_to_lua(lua, value, resp_version)?, true)?;
+            }
+            let wrapper = lua.create_table()?;
+            wrapper.set("set", set)?;
+            Value::Table(wrapper)
+        }
+        resp::Reply::Set(values) | resp::Reply::Push(values) => {
+            let table = lua.create_table_with_capacity(values.len(), 0)?;
+            for (index, value) in values.into_iter().enumerate() {
+                table.raw_set(index + 1, reply_to_lua(lua, value, resp_version)?)?;
+            }
+            Value::Table(table)
+        }
         resp::Reply::Array(Some(values)) => {
             let table = lua.create_table()?;
             for (index, value) in values.into_iter().enumerate() {
-                table.raw_set(index + 1, reply_to_lua(lua, value)?)?;
+                table.raw_set(index + 1, reply_to_lua(lua, value, resp_version)?)?;
             }
             Value::Table(table)
         }
     })
 }
 
-fn value_to_reply(value: Value, depth: usize) -> Result<resp::Reply, String> {
+fn value_to_reply(value: Value, resp_version: u8, depth: usize) -> Result<resp::Reply, String> {
     if depth > 64 {
         return Err("ERR Lua table nesting is too deep".into());
     }
     match value {
-        Value::Nil | Value::Boolean(false) => Ok(resp::Reply::Bulk(None)),
+        Value::Nil if resp_version == 3 => Ok(resp::Reply::Null),
+        Value::Nil | Value::Boolean(false) if resp_version != 3 => Ok(resp::Reply::Bulk(None)),
+        Value::Boolean(value) if resp_version == 3 => Ok(resp::Reply::Boolean(value)),
         Value::Boolean(true) => Ok(resp::Reply::Int(1)),
         Value::Integer(value) => Ok(resp::Reply::Int(value)),
+        Value::Number(value) if resp_version == 3 => {
+            Ok(resp::Reply::Double(crate::zset::format_score(value)))
+        }
         Value::Number(value) => Ok(resp::Reply::Int(value as i64)),
         Value::String(value) => Ok(resp::Reply::Bulk(Some(Bytes::copy_from_slice(
             value.as_bytes().as_ref(),
@@ -686,13 +766,48 @@ fn value_to_reply(value: Value, depth: usize) -> Result<resp::Reply, String> {
             if let Ok(value) = table.get::<mlua::String>("err") {
                 return Ok(resp::Reply::Error(value.to_string_lossy()));
             }
+            if resp_version == 3 {
+                let map: Value = table.raw_get("map").map_err(lua_error)?;
+                if let Value::Table(map) = map {
+                    let mut values = Vec::new();
+                    for pair in map.pairs::<Value, Value>() {
+                        let (key, value) = pair.map_err(lua_error)?;
+                        values.push((
+                            value_to_reply(key, resp_version, depth + 1)?,
+                            value_to_reply(value, resp_version, depth + 1)?,
+                        ));
+                    }
+                    return Ok(resp::Reply::Map(values));
+                }
+                let set: Value = table.raw_get("set").map_err(lua_error)?;
+                if let Value::Table(set) = set {
+                    let values = set
+                        .pairs::<Value, Value>()
+                        .map(|pair| {
+                            let (value, _) = pair.map_err(lua_error)?;
+                            value_to_reply(value, resp_version, depth + 1)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    return Ok(resp::Reply::Set(values));
+                }
+                let double: Value = table.raw_get("double").map_err(lua_error)?;
+                match double {
+                    Value::Integer(value) => {
+                        return Ok(resp::Reply::Double((value as f64).to_string()))
+                    }
+                    Value::Number(value) => {
+                        return Ok(resp::Reply::Double(crate::zset::format_score(value)))
+                    }
+                    _ => {}
+                }
+            }
             let mut values = Vec::new();
             for index in 1.. {
                 let value: Value = table.raw_get(index).map_err(lua_error)?;
                 if value.is_nil() {
                     break;
                 }
-                values.push(value_to_reply(value, depth + 1)?);
+                values.push(value_to_reply(value, resp_version, depth + 1)?);
             }
             Ok(resp::Reply::Array(Some(values)))
         }

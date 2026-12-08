@@ -225,7 +225,7 @@ def main():
 
     for client in (kvd, redis):
         client.call("ACL", "DELUSER", *test_users)
-        client.call("ACL", "SETUSER", "default", "resetpass")
+        client.call("ACL", "SETUSER", "default", "nopass")
     command_count = kvd.commands + redis.commands
     print(
         "ACL differential: PASS "

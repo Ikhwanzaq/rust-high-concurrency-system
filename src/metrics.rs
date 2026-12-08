@@ -126,6 +126,24 @@ impl Metrics {
             store.expired_total(),
         );
         put(
+            "client_tracking_disconnects_total",
+            "counter",
+            "Tracked clients disconnected after overflowing their push queue.",
+            store.tracking_disconnects_total(),
+        );
+        put(
+            "client_tracking_tracked_keys",
+            "gauge",
+            "Distinct keys retained by client-side tracking.",
+            store.tracking_table_entries() as u64,
+        );
+        put(
+            "client_tracking_table_bytes",
+            "gauge",
+            "Estimated bytes used by client-side tracking tables.",
+            store.tracking_table_memory_bytes() as u64,
+        );
+        put(
             "blocked_clients",
             "gauge",
             "Clients waiting on blocking list commands.",

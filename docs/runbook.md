@@ -15,6 +15,7 @@
 | `--idle-timeout` | 0 (off) | Seconds |
 | `--lua-time-limit` | 5000 | Milliseconds before `SCRIPT KILL` is available for a running script |
 | `--lua-maxmemory` | 64 MiB | Per-worker Lua VM memory limit |
+| `--tracking-table-max-keys` | 1000000 | Maximum retained tracked keys, divided across shards |
 | `--shutdown-grace` | 5 | Seconds to drain on SIGTERM |
 | `--dir` | unset (memory only) | Data directory; enables persistence and recovery at startup |
 | `--appendonly` | `yes` | `no`: snapshots only (`--snapshot-interval`, `BGSAVE`, shutdown) |
@@ -53,6 +54,8 @@ Logging: `RUST_LOG=debug` (default `info`).
 | `kv_repl_link_drops_total` | rate > 0 | Flapping link, or the follower keeps falling out of the backlog |
 | `kv_repl_full_syncs_total` | rising without restarts | Backlog too small for the write rate: raise `--repl-backlog-size` |
 | `kv_repl_connected_replicas` | below the expected count on the leader | A follower is gone |
+| `client_tracking_disconnects_total` | rate > 0 | A tracked client stopped consuming invalidation pushes; investigate its read loop or disconnect behavior |
+| `client_tracking_tracked_keys` / `client_tracking_table_bytes` | sustained growth toward configured capacity | Tracking table size and estimated memory; raise the bound or reduce cache key cardinality if evictions are frequent |
 | leader `master_repl_offset` minus follower `kv_repl_leader_offset` | growing | Follower cannot keep up (`INFO` on the leader shows `lag_bytes` per follower) |
 | `kv_repl_is_replica`, `kv_repl_partial_syncs_total` | — | Informational |
 
@@ -66,6 +69,14 @@ Logging: `RUST_LOG=debug` (default `info`).
   `--masteruser`/`--masterauth`; `kvd-cluster --user <user> --pass <pass>` authenticates its admin
   connections, and `MIGRATE ... AUTH2 <user> <pass>` authenticates migration targets. Pub/Sub
   channel patterns are stored but not enforced until Pub/Sub is integrated.
+- **RESP3 and tracking**: connections default to RESP2; send `HELLO 3` before enabling
+  `CLIENT TRACKING ON`. `BCAST PREFIX p` invalidates matching writes without retaining per-key
+  registrations. `OPTIN`/`OPTOUT` can be paired with `CLIENT CACHING YES|NO` for one-command
+  control. `NOLOOP` suppresses notifications caused by the same client. `CLIENT GETREDIR` returns
+  `-1`; `REDIRECT` is not supported until Pub/Sub channel `#6` is implemented. Flush-all delivers
+  an `invalidate` push with a null key array. If the tracking table reaches its configured limit,
+  entries are evicted with invalidations; a full push queue disconnects the client and increments
+  `client_tracking_disconnects_total`.
 - **Hashes**: `HSET`, `HSETNX`, `HGET`, `HMGET`, `HDEL`, `HLEN`, `HEXISTS`, `HGETALL`,
   `HKEYS`, `HVALS`, `HSTRLEN`, `HINCRBY`, and `HINCRBYFLOAT` operate on one hash key. A hash is
   one eviction victim; field storage is included in the shard budget. String and hash commands
@@ -137,6 +148,10 @@ Logging: `RUST_LOG=debug` (default `info`).
 - **Health**: `curl :9121/healthz` or `redis-cli PING`.
 - **Inspect**: `redis-cli INFO`, `redis-cli DBSIZE`.
 - **Load test**: `kvbench --addr host:6379 --conns 50 --pipeline 16`.
+- **Tracking load test**: start metrics, then run
+  `python3 scripts/tracking_bench.py --addr host:6379 --metrics host:9121`; it preloads 100k keys,
+  uses 50 RESP3 tracking clients with pipeline 16, and reports tracked-key count and estimated table
+  bytes.
 - **Static cluster**: start each node with `--cluster-enabled --dir <node-dir>`, then run
   `kvd-cluster create host-a:6379 host-b:6379 host-c:6379`. Use
   `kvd-cluster reshard --seed host-a:6379 --from <node-id> --to <node-id> --slots N` to move slots,

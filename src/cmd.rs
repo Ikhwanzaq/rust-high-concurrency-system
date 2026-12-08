@@ -21,7 +21,7 @@ use crate::resp;
 use crate::store::{
     parse_i64, Cond, ListSide, SetOpts, Store, StoreError, Ttl, Txn, Value, ValueType, WatchToken,
 };
-use crate::zset::{format_score, parse_score, ScoreFormatter, ZAddOptions};
+use crate::zset::{parse_score, ScoreFormatter, ZAddOptions};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -53,18 +53,32 @@ struct MultiQueue {
     commands: Vec<Vec<Bytes>>,
     dirty: bool,
     slot: Option<u16>,
+    track_reads: bool,
 }
 
 pub struct ConnectionState<'a> {
     store: &'a Store,
     acl: &'a crate::acl::Acl,
     acl_connection: crate::acl::Connection,
+    client_id: u64,
+    tracking_owner: bool,
+    protocol: resp::Protocol,
+    client_name: Option<String>,
+    tracking_enabled: bool,
+    tracking_options: crate::tracking::Options,
+    tracking_caching: Option<bool>,
+    tracking_sender: tokio::sync::mpsc::Sender<crate::tracking::PushFrame>,
+    tracking_receiver: Option<tokio::sync::mpsc::Receiver<crate::tracking::PushFrame>>,
+    tracking_disconnect: tokio::sync::watch::Sender<bool>,
+    tracking_disconnect_receiver: Option<tokio::sync::watch::Receiver<bool>>,
     multi: Option<MultiQueue>,
     watches: Vec<WatchToken>,
     asking: bool,
     read_only: bool,
     cluster_view: ClusterViewCache,
 }
+
+static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static LUA_SCRIPT_OFFLOADED: Cell<bool> = const { Cell::new(false) };
@@ -129,10 +143,24 @@ impl LuaScriptPool {
 
 impl<'a> ConnectionState<'a> {
     pub fn new(store: &'a Store, acl: &'a crate::acl::Acl) -> ConnectionState<'a> {
+        let (tracking_sender, tracking_receiver) = tokio::sync::mpsc::channel(1024);
+        let (tracking_disconnect, tracking_disconnect_receiver) =
+            tokio::sync::watch::channel(false);
         ConnectionState {
             store,
             acl,
             acl_connection: acl.connection(),
+            client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
+            tracking_owner: true,
+            protocol: resp::Protocol::Resp2,
+            client_name: None,
+            tracking_enabled: false,
+            tracking_options: crate::tracking::Options::default(),
+            tracking_caching: None,
+            tracking_sender,
+            tracking_receiver: Some(tracking_receiver),
+            tracking_disconnect,
+            tracking_disconnect_receiver: Some(tracking_disconnect_receiver),
             multi: None,
             watches: Vec::new(),
             asking: false,
@@ -143,6 +171,51 @@ impl<'a> ConnectionState<'a> {
 
     pub fn in_multi(&self) -> bool {
         self.multi.is_some()
+    }
+
+    pub fn protocol(&self) -> resp::Protocol {
+        self.protocol
+    }
+
+    pub fn client_id(&self) -> u64 {
+        self.client_id
+    }
+
+    pub fn take_tracking_receivers(
+        &mut self,
+    ) -> (
+        tokio::sync::mpsc::Receiver<crate::tracking::PushFrame>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        (
+            self.tracking_receiver
+                .take()
+                .expect("tracking receiver taken once"),
+            self.tracking_disconnect_receiver
+                .take()
+                .expect("disconnect receiver taken once"),
+        )
+    }
+
+    fn should_track_command(&mut self, args: &[Bytes]) -> bool {
+        if !self.tracking_enabled
+            || args.first().is_some_and(|name| {
+                name.eq_ignore_ascii_case(b"CLIENT")
+                    && args
+                        .get(1)
+                        .is_some_and(|sub| sub.eq_ignore_ascii_case(b"CACHING"))
+            })
+        {
+            return false;
+        }
+        if self.tracking_options.optin {
+            self.tracking_caching.take() == Some(true)
+        } else if self.tracking_options.optout {
+            self.tracking_caching.take() != Some(false)
+        } else {
+            self.tracking_caching = None;
+            true
+        }
     }
 
     pub fn set_acl_client_info(&mut self, client_info: String) {
@@ -159,6 +232,9 @@ impl<'a> ConnectionState<'a> {
 
 impl Drop for ConnectionState<'_> {
     fn drop(&mut self) {
+        if self.tracking_owner && self.tracking_enabled {
+            self.store.tracking_unregister(self.client_id);
+        }
         self.clear_watches();
     }
 }
@@ -169,7 +245,7 @@ const NOT_INT: &str = "ERR value is not an integer or out of range";
 pub fn execute(
     args: &[Bytes],
     cx: &Ctx<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
     tally: &mut Tally,
     state: &mut ConnectionState<'_>,
 ) -> Outcome {
@@ -190,6 +266,10 @@ pub fn execute(
     } else {
         &b"\0"[..]
     };
+    let _tracking_origin = state
+        .tracking_enabled
+        .then(|| crate::tracking::set_origin(state.client_id));
+    let track_read = state.should_track_command(args);
     let acl_started = profile_seq.map(|_| Instant::now());
     if name != b"AUTH" && name != b"RESET" {
         let context = if state.in_multi() {
@@ -253,6 +333,11 @@ pub fn execute(
         None
     };
     let permit_ns = permit_started.map_or(0, |started| started.elapsed().as_nanos());
+    if track_read && !state.in_multi() && is_readonly_command(name) {
+        for key in command_keys(name, args).0 {
+            cx.store.track_read(state.client_id, &key);
+        }
+    }
     let dispatch_started = profile_seq.map(|_| Instant::now());
     let r = (|| -> R {
         match name {
@@ -285,6 +370,7 @@ pub fn execute(
                         commands: Vec::new(),
                         dirty: false,
                         slot: None,
+                        track_reads: track_read,
                     });
                     resp::simple(out, "OK");
                     Ok(())
@@ -360,17 +446,30 @@ pub fn execute(
                     Err("WRONGPASS invalid username-password pair or user is disabled.".into())
                 }
             }
+            b"HELLO" => hello_command(args, cx, out, state),
+            b"CLIENT" => client_command(args, out, state),
             b"RESET" => {
                 arity(args, args.len() == 1)?;
                 state.clear_watches();
                 state.multi = None;
+                if state.tracking_enabled {
+                    state.store.tracking_unregister(state.client_id);
+                }
+                state.tracking_enabled = false;
+                state.tracking_options = crate::tracking::Options::default();
+                state.tracking_caching = None;
+                state.client_name = None;
+                state.protocol = resp::Protocol::Resp2;
+                out.set_protocol(resp::Protocol::Resp2);
                 state.acl.reset_connection(&mut state.acl_connection);
                 resp::simple(out, "RESET");
                 Ok(())
             }
             b"ACL" => acl_command(args, state, out),
             b"SCRIPT" => script_command(args, out),
-            b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" => eval_command(args, cx, state, out),
+            b"EVAL" | b"EVALSHA" | b"EVAL_RO" | b"EVALSHA_RO" => {
+                eval_command(args, cx, state, out, track_read)
+            }
             _ => match name {
                 b"SET" | b"DEL" | b"UNLINK" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY"
                 | b"MSET" | b"HSET" | b"HSETNX" | b"HDEL" | b"HINCRBY" | b"HINCRBYFLOAT"
@@ -427,12 +526,256 @@ pub fn execute(
     }
 }
 
+fn hello_command(
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    out: &mut dyn resp::ReplyOutput,
+    state: &mut ConnectionState<'_>,
+) -> R {
+    let mut protocol = state.protocol;
+    let mut index = 1;
+    if let Some(version) = args.get(index) {
+        let version = std::str::from_utf8(version)
+            .ok()
+            .and_then(|version| version.parse::<u8>().ok())
+            .ok_or("NOPROTO unsupported protocol version")?;
+        protocol = match version {
+            2 => resp::Protocol::Resp2,
+            3 => resp::Protocol::Resp3,
+            _ => return Err("NOPROTO unsupported protocol version".into()),
+        };
+        index += 1;
+    }
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"AUTH") && index + 2 < args.len() {
+            let username = std::str::from_utf8(&args[index + 1]).unwrap_or("");
+            if !state
+                .acl
+                .authenticate(&mut state.acl_connection, username, &args[index + 2])
+            {
+                return Err("WRONGPASS invalid username-password pair or user is disabled.".into());
+            }
+            index += 3;
+        } else if args[index].eq_ignore_ascii_case(b"SETNAME") && index + 1 < args.len() {
+            state.client_name = Some(String::from_utf8_lossy(&args[index + 1]).into_owned());
+            index += 2;
+        } else {
+            return Err("ERR Syntax error in HELLO option".into());
+        }
+    }
+    if state.tracking_enabled && protocol != resp::Protocol::Resp3 {
+        return Err("ERR CLIENT TRACKING requires RESP3".into());
+    }
+    state.protocol = protocol;
+    out.set_protocol(protocol);
+    resp::map_len(out, 7);
+    resp::bulk(out, b"server");
+    resp::bulk(out, b"kvd");
+    resp::bulk(out, b"version");
+    resp::bulk(out, env!("CARGO_PKG_VERSION").as_bytes());
+    resp::bulk(out, b"proto");
+    resp::int(
+        out,
+        if protocol == resp::Protocol::Resp3 {
+            3
+        } else {
+            2
+        },
+    );
+    resp::bulk(out, b"id");
+    resp::int(out, state.client_id() as i64);
+    resp::bulk(out, b"mode");
+    resp::bulk(
+        out,
+        if cx.cluster.is_some() {
+            b"cluster"
+        } else {
+            b"standalone"
+        },
+    );
+    resp::bulk(out, b"role");
+    resp::bulk(
+        out,
+        if cx.repl.is_replica() {
+            b"slave"
+        } else {
+            b"master"
+        },
+    );
+    resp::bulk(out, b"modules");
+    resp::array_len(out, 0);
+    Ok(())
+}
+
+fn client_command(
+    args: &[Bytes],
+    out: &mut dyn resp::ReplyOutput,
+    state: &mut ConnectionState<'_>,
+) -> R {
+    let subcommand = args
+        .get(1)
+        .map(|arg| arg.to_ascii_uppercase())
+        .unwrap_or_default();
+    match subcommand.as_slice() {
+        b"ID" => {
+            arity(args, args.len() == 2)?;
+            resp::int(out, state.client_id() as i64);
+        }
+        b"GETREDIR" => {
+            arity(args, args.len() == 2)?;
+            resp::int(out, -1);
+        }
+        b"GETNAME" => {
+            arity(args, args.len() == 2)?;
+            if let Some(name) = &state.client_name {
+                resp::bulk(out, name.as_bytes());
+            } else {
+                resp::null(out);
+            }
+        }
+        b"SETNAME" => {
+            arity(args, args.len() == 3)?;
+            if args[2].is_empty() {
+                return Err("ERR Client names cannot be empty".into());
+            }
+            state.client_name = Some(String::from_utf8_lossy(&args[2]).into_owned());
+            resp::simple(out, "OK");
+        }
+        b"TRACKING" => client_tracking(args, out, state)?,
+        b"CACHING" => {
+            arity(args, args.len() == 3)?;
+            if !state.tracking_enabled
+                || !(state.tracking_options.optin || state.tracking_options.optout)
+            {
+                return Err(
+                    "ERR CLIENT CACHING can be called only when the client is in tracking mode with OPTIN or OPTOUT enabled"
+                        .into(),
+                );
+            }
+            state.tracking_caching = if args[2].eq_ignore_ascii_case(b"YES") {
+                Some(true)
+            } else if args[2].eq_ignore_ascii_case(b"NO") {
+                Some(false)
+            } else {
+                return Err("ERR CLIENT CACHING should be 'YES' or 'NO'".into());
+            };
+            resp::simple(out, "OK");
+        }
+        b"TRACKINGINFO" => {
+            arity(args, args.len() == 2)?;
+            resp::map_len(out, 3);
+            resp::bulk(out, b"flags");
+            let mut flags = Vec::new();
+            if state.tracking_enabled {
+                flags.push(b"on".as_slice());
+            }
+            if state.tracking_options.bcast {
+                flags.push(b"bcast".as_slice());
+            }
+            if state.tracking_options.optin {
+                flags.push(b"optin".as_slice());
+            }
+            if state.tracking_options.optout {
+                flags.push(b"optout".as_slice());
+            }
+            if state.tracking_options.noloop {
+                flags.push(b"noloop".as_slice());
+            }
+            resp::set_len(out, flags.len());
+            for flag in flags {
+                resp::bulk(out, flag);
+            }
+            resp::bulk(out, b"redirect");
+            resp::int(out, 0);
+            resp::bulk(out, b"prefixes");
+            resp::array_len(out, state.tracking_options.prefixes.len());
+            for prefix in &state.tracking_options.prefixes {
+                resp::bulk(out, prefix);
+            }
+        }
+        _ => return Err("ERR unknown subcommand or wrong number of arguments for 'client'".into()),
+    }
+    Ok(())
+}
+
+fn client_tracking(
+    args: &[Bytes],
+    out: &mut dyn resp::ReplyOutput,
+    state: &mut ConnectionState<'_>,
+) -> R {
+    let mode = args.get(2).ok_or("ERR syntax error")?;
+    if mode.eq_ignore_ascii_case(b"OFF") {
+        arity(args, args.len() == 3)?;
+        if state.tracking_enabled {
+            state.store.tracking_unregister(state.client_id);
+        }
+        state.tracking_enabled = false;
+        state.tracking_options = crate::tracking::Options::default();
+        state.tracking_caching = None;
+        resp::simple(out, "OK");
+        return Ok(());
+    }
+    if !mode.eq_ignore_ascii_case(b"ON") || state.tracking_enabled {
+        return Err(if state.tracking_enabled {
+            "ERR CLIENT TRACKING is already enabled".into()
+        } else {
+            "ERR syntax error".into()
+        });
+    }
+    if state.protocol != resp::Protocol::Resp3 {
+        return Err("ERR CLIENT TRACKING requires RESP3".into());
+    }
+    let mut options = crate::tracking::Options::default();
+    let mut index = 3;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"REDIRECT") {
+            return Err("ERR REDIRECT is not supported yet".into());
+        } else if args[index].eq_ignore_ascii_case(b"BCAST") {
+            options.bcast = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"OPTIN") {
+            options.optin = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"OPTOUT") {
+            options.optout = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"NOLOOP") {
+            options.noloop = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"PREFIX") && index + 1 < args.len() {
+            options.prefixes.push(args[index + 1].clone());
+            index += 2;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    if options.optin && options.optout {
+        return Err("ERR OPTIN and OPTOUT are mutually exclusive".into());
+    }
+    if options.bcast && (options.optin || options.optout) {
+        return Err("ERR BCAST is not compatible with OPTIN or OPTOUT".into());
+    }
+    if !options.bcast && !options.prefixes.is_empty() {
+        return Err("ERR PREFIX option requires BCAST mode".into());
+    }
+    state.store.tracking_register(
+        state.client_id,
+        options.clone(),
+        state.tracking_sender.clone(),
+        state.tracking_disconnect.clone(),
+    );
+    state.tracking_enabled = true;
+    state.tracking_options = options;
+    resp::simple(out, "OK");
+    Ok(())
+}
+
 pub async fn execute_script_offloaded(
     args: Vec<Bytes>,
     shared: Arc<crate::server::Shared>,
     lua_time_limit: Duration,
     lua_maxmemory: usize,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
     tally: &mut Tally,
     state: &mut ConnectionState<'_>,
 ) -> Outcome {
@@ -446,6 +789,11 @@ pub async fn execute_script_offloaded(
     let acl_connection = state.acl_connection.clone();
     let asking = std::mem::replace(&mut state.asking, false);
     let read_only = state.read_only;
+    let client_id = state.client_id;
+    let tracking_enabled = state.tracking_enabled;
+    let tracking_options = state.tracking_options.clone();
+    let tracking_caching = state.tracking_caching;
+    let protocol = state.protocol;
     let profile = crate::scripting::profile_enabled();
     let profile_seq = profile.then(|| LUA_PROFILE_SEQUENCE.fetch_add(1, Ordering::Relaxed));
     let profile_sample = profile_seq.filter(|seq| *seq < 16 || *seq % 10_000 == 0);
@@ -459,6 +807,12 @@ pub async fn execute_script_offloaded(
         LUA_PROFILE_TXN_NS.with(|txn| txn.set(0));
         let mut worker_state = ConnectionState::new(&shared.store, &shared.acl);
         worker_state.acl_connection = acl_connection;
+        worker_state.client_id = client_id;
+        worker_state.tracking_owner = false;
+        worker_state.tracking_enabled = tracking_enabled;
+        worker_state.tracking_options = tracking_options;
+        worker_state.tracking_caching = tracking_caching;
+        worker_state.protocol = protocol;
         worker_state.asking = asking;
         worker_state.read_only = read_only;
         let cx = Ctx {
@@ -475,13 +829,16 @@ pub async fn execute_script_offloaded(
         let mut worker_out = BytesMut::new();
         let mut worker_tally = Tally::default();
         let execute_started = Instant::now();
-        let outcome = execute(
-            &args,
-            &cx,
-            &mut worker_out,
-            &mut worker_tally,
-            &mut worker_state,
-        );
+        let outcome = {
+            let mut worker_writer = resp::ProtocolWriter::new(&mut worker_out, protocol);
+            execute(
+                &args,
+                &cx,
+                &mut worker_writer,
+                &mut worker_tally,
+                &mut worker_state,
+            )
+        };
         if let (Some(seq), Some(queue_ns)) = (profile_sample, worker_started) {
             let txn_ns = LUA_PROFILE_TXN_NS.with(Cell::get);
             eprintln!(
@@ -491,7 +848,14 @@ pub async fn execute_script_offloaded(
         }
         LUA_PROFILE_SAMPLE.with(|sample| sample.set(None));
         let acl_connection = std::mem::take(&mut worker_state.acl_connection);
-        let _ = tx.send((outcome, worker_out, worker_tally, acl_connection));
+        let tracking_caching = worker_state.tracking_caching;
+        let _ = tx.send((
+            outcome,
+            worker_out,
+            worker_tally,
+            acl_connection,
+            tracking_caching,
+        ));
     })) {
         tally.commands += 1;
         tally.errors += 1;
@@ -499,9 +863,10 @@ pub async fn execute_script_offloaded(
         return Outcome::Continue;
     }
     match rx.await {
-        Ok((outcome, reply, worker_tally, acl_connection)) => {
+        Ok((outcome, reply, worker_tally, acl_connection, tracking_caching)) => {
             state.acl_connection = acl_connection;
-            out.extend_from_slice(&reply);
+            state.tracking_caching = tracking_caching;
+            out.buffer().extend_from_slice(&reply);
             tally.commands += worker_tally.commands;
             tally.errors += worker_tally.errors;
             outcome
@@ -515,7 +880,11 @@ pub async fn execute_script_offloaded(
     }
 }
 
-fn acl_command(args: &[Bytes], state: &mut ConnectionState<'_>, out: &mut BytesMut) -> R {
+fn acl_command(
+    args: &[Bytes],
+    state: &mut ConnectionState<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
     arity(args, args.len() >= 2)?;
     let sub = args[1].to_ascii_uppercase();
     let acl = state.acl;
@@ -546,10 +915,14 @@ fn acl_command(args: &[Bytes], state: &mut ConnectionState<'_>, out: &mut BytesM
                 keys,
                 channels,
             } = details;
-            resp::array_len(out, 12);
+            resp::map_len(out, 6);
             for (label, values) in [("flags", flags), ("passwords", passwords)] {
                 resp::bulk(out, label.as_bytes());
-                resp::array_len(out, values.len());
+                if label == "flags" {
+                    resp::set_len(out, values.len());
+                } else {
+                    resp::array_len(out, values.len());
+                }
                 for value in values {
                     resp::bulk(out, value.as_bytes());
                 }
@@ -939,7 +1312,7 @@ fn is_readonly_command(command: &[u8]) -> bool {
     )
 }
 
-fn cluster_command(args: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
+fn cluster_command(args: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOutput) -> R {
     let cluster = cx.cluster.ok_or("ERR cluster mode is disabled")?;
     let subcommand = args.get(1).map(|arg| arg.to_ascii_uppercase());
     match subcommand.as_deref() {
@@ -1125,11 +1498,13 @@ fn parse_blocking_stream_options(
     Ok((count, timeout, streams_at, noack))
 }
 
-fn emit_blocked_stream_read(out: &mut BytesMut, entries: &crate::store::StreamReadEntries) {
-    resp::array_len(out, entries.len());
+fn emit_blocked_stream_read(
+    out: &mut dyn resp::ReplyOutput,
+    entries: &crate::store::StreamReadEntries,
+) {
+    resp::map_len_with_legacy_pairs(out, entries.len());
     for (key, stream_entries) in entries {
-        resp::array_len(out, 2);
-        resp::bulk(out, key);
+        resp::map_key_with_legacy_pair(out, key);
         emit_stream_entries(out, stream_entries);
     }
 }
@@ -1137,11 +1512,12 @@ fn emit_blocked_stream_read(out: &mut BytesMut, entries: &crate::store::StreamRe
 pub async fn execute_blocking(
     args: &[Bytes],
     cx: &Ctx<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
     tally: &mut Tally,
     state: &mut ConnectionState<'_>,
 ) {
     tally.commands += 1;
+    let track_read = state.should_track_command(args);
     let asking = std::mem::replace(&mut state.asking, false);
     let result = async {
         let name = args.first().ok_or("ERR Protocol error: empty command")?;
@@ -1152,6 +1528,11 @@ pub async fn execute_blocking(
         }
         if cx.repl.is_replica() && !is_readonly_command(&normalized) {
             return Err("READONLY You can't write against a read only replica.".into());
+        }
+        if track_read && is_readonly_command(&normalized) {
+            for key in command_keys(&normalized, args).0 {
+                cx.store.track_read(state.client_id, &key);
+            }
         }
         if name.eq_ignore_ascii_case(b"MIGRATE") {
             execute_migrate(args, cx).await?;
@@ -1168,7 +1549,7 @@ pub async fn execute_blocking(
                     resp::array_len(out, 3);
                     resp::bulk(out, &key);
                     resp::bulk(out, &member);
-                    resp::bulk(out, format_score(score).as_bytes());
+                    resp::double(out, score);
                 }
                 None => resp::null_array(out),
             }
@@ -2864,7 +3245,7 @@ pub(crate) fn authorize_before_script_wait(
 
 fn exec_transaction(
     cx: &Ctx<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
     tally: &mut Tally,
     state: &mut ConnectionState<'_>,
 ) -> R {
@@ -2951,6 +3332,17 @@ fn exec_transaction(
         return Ok(());
     }
 
+    if multi.track_reads {
+        for args in &multi.commands {
+            let name = args[0].to_ascii_uppercase();
+            if is_readonly_command(&name) && name != b"WATCH" {
+                for key in command_keys(&name, args).0 {
+                    cx.store.track_read(state.client_id, &key);
+                }
+            }
+        }
+    }
+
     let mut ready = Vec::new();
     resp::array_len(out, multi.commands.len());
     for args in &multi.commands {
@@ -2967,11 +3359,14 @@ fn exec_transaction(
             _ => {}
         }
         let mut reply = BytesMut::new();
-        if let Err(error) = execute_txn_command(&name, args, cx, &mut txn, &mut reply) {
-            tally.errors += 1;
-            resp::error(&mut reply, &error);
+        {
+            let mut writer = resp::ProtocolWriter::new(&mut reply, out.protocol());
+            if let Err(error) = execute_txn_command(&name, args, cx, &mut txn, &mut writer) {
+                tally.errors += 1;
+                resp::error(&mut writer, &error);
+            }
         }
-        out.extend_from_slice(&reply);
+        out.buffer().extend_from_slice(&reply);
     }
     txn.unwatch(&state.watches);
     state.watches.clear();
@@ -2982,13 +3377,28 @@ fn exec_transaction(
     Ok(())
 }
 
-fn emit_zset_values(out: &mut BytesMut, values: Vec<(Bytes, f64)>, with_scores: bool) {
-    resp::array_len(out, values.len() * if with_scores { 2 } else { 1 });
+fn emit_zset_values(out: &mut dyn resp::ReplyOutput, values: Vec<(Bytes, f64)>, with_scores: bool) {
+    let resp3_pairs = with_scores && out.protocol() == resp::Protocol::Resp3;
+    resp::array_len(
+        out,
+        if resp3_pairs {
+            values.len()
+        } else {
+            values.len() * if with_scores { 2 } else { 1 }
+        },
+    );
     let mut formatter = with_scores.then(ScoreFormatter::new);
     for (member, score) in values {
+        if resp3_pairs {
+            resp::array_len(out, 2);
+        }
         resp::bulk(out, &member);
         if let Some(formatter) = &mut formatter {
-            resp::bulk(out, formatter.format(score));
+            if resp3_pairs {
+                resp::double(out, score);
+            } else {
+                resp::bulk(out, formatter.format(score));
+            }
         }
     }
 }
@@ -3176,7 +3586,7 @@ fn validate_stream_command(name: &[u8], a: &[Bytes]) -> R {
     }
 }
 
-fn emit_stream_entries(out: &mut BytesMut, entries: &[crate::stream::StreamEntry]) {
+fn emit_stream_entries(out: &mut dyn resp::ReplyOutput, entries: &[crate::stream::StreamEntry]) {
     resp::array_len(out, entries.len());
     for (id, fields) in entries {
         resp::array_len(out, 2);
@@ -3213,7 +3623,7 @@ fn execute_stream_command(
     a: &[Bytes],
     cx: &Ctx<'_>,
     txn: &mut Txn<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
 ) -> R {
     let now = cx.now;
     let now_ms = clock().unix_ms(now);
@@ -3410,7 +3820,7 @@ fn execute_stream_group_read_command(
     name: &[u8],
     a: &[Bytes],
     txn: &mut Txn<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
     now: Instant,
     now_ms: u64,
 ) -> R {
@@ -3665,7 +4075,7 @@ fn execute_stream_read(
     name: &[u8],
     a: &[Bytes],
     txn: &mut Txn<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
     now: Instant,
     now_ms: u64,
 ) -> R {
@@ -3719,16 +4129,31 @@ fn execute_stream_read(
                 .map_err(store_err)?
                 .ok_or_else(|| group_error(StoreError::NoGroup, key, group))?;
             if id_arg.as_ref() == b">" {
-                let entries = txn
+                let (entries, entries_added, stream_last_id, max_deleted_id) = txn
                     .with_stream(key, now, |stream| {
-                        stream.map_or_else(Vec::new, |stream| {
-                            stream.range(
-                                Some((group_state.last_delivered, true)),
-                                None,
-                                false,
-                                count,
-                            )
-                        })
+                        stream.map_or_else(
+                            || {
+                                (
+                                    Vec::new(),
+                                    0,
+                                    crate::stream::StreamId::ZERO,
+                                    crate::stream::StreamId::ZERO,
+                                )
+                            },
+                            |stream| {
+                                (
+                                    stream.range(
+                                        Some((group_state.last_delivered, true)),
+                                        None,
+                                        false,
+                                        count,
+                                    ),
+                                    stream.entries_added,
+                                    stream.last_id,
+                                    stream.max_deleted_id,
+                                )
+                            },
+                        )
                     })
                     .map_err(store_err)?;
                 if !entries.is_empty() {
@@ -3740,9 +4165,13 @@ fn execute_stream_read(
                     let last_delivered = entries
                         .last()
                         .map_or(group_state.last_delivered, |(id, _)| *id);
-                    let entries_read = group_state
-                        .entries_read
-                        .map(|n| n.saturating_add(entries.len() as u64));
+                    let entries_read = group_state.entries_read_after_delivery(
+                        entries.len(),
+                        last_delivered,
+                        entries_added,
+                        stream_last_id,
+                        max_deleted_id,
+                    );
                     txn.stream_deliver(
                         key,
                         group,
@@ -3836,10 +4265,9 @@ fn execute_stream_read(
         resp::null_array(out);
         return Ok(());
     }
-    resp::array_len(out, response.len());
+    resp::map_len_with_legacy_pairs(out, response.len());
     for (key, entries) in response {
-        resp::array_len(out, 2);
-        resp::bulk(out, key);
+        resp::map_key_with_legacy_pair(out, key);
         emit_stream_entries(out, &entries);
     }
     Ok(())
@@ -3860,7 +4288,7 @@ fn execute_stream_claim_info(
     name: &[u8],
     a: &[Bytes],
     txn: &mut Txn<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
     now: Instant,
     now_ms: u64,
 ) -> R {
@@ -4074,7 +4502,7 @@ fn execute_stream_claim_info(
                         resp::array_len(out, 0);
                         return;
                     };
-                    resp::array_len(out, 20);
+                    resp::map_len(out, 10);
                     stream_info_pair(out, b"length", stream.entries.len() as i64);
                     stream_info_pair(out, b"radix-tree-keys", stream.entries.len() as i64);
                     stream_info_pair(
@@ -4117,7 +4545,7 @@ fn execute_stream_claim_info(
                     resp::array_len(out, groups);
                     if let Some(stream) = stream {
                         for (name, group) in &stream.groups {
-                            resp::array_len(out, 12);
+                            resp::map_len(out, 6);
                             stream_info_bulk(out, b"name", name);
                             stream_info_pair(out, b"consumers", group.consumers.len() as i64);
                             stream_info_pair(out, b"pending", group.pel.len() as i64);
@@ -4127,15 +4555,24 @@ fn execute_stream_claim_info(
                                 stream_id_text(group.last_delivered).as_bytes(),
                             );
                             stream_info_int_or_null(out, b"entries-read", group.entries_read);
-                            stream_info_int_or_null(
-                                out,
-                                b"lag",
-                                Some(
-                                    stream
-                                        .entries_added
-                                        .saturating_sub(group.entries_read.unwrap_or(0)),
-                                ),
-                            );
+                            let lag = group
+                                .entries_read
+                                .map(|entries_read| {
+                                    stream.entries_added.saturating_sub(entries_read)
+                                })
+                                .or_else(|| {
+                                    if stream.max_deleted_id != crate::stream::StreamId::ZERO {
+                                        None
+                                    } else if group.last_delivered == stream.last_id {
+                                        Some(0)
+                                    } else if group.last_delivered == crate::stream::StreamId::ZERO
+                                    {
+                                        Some(stream.entries_added)
+                                    } else {
+                                        None
+                                    }
+                                });
+                            stream_info_int_or_null(out, b"lag", lag);
                         }
                     }
                 })
@@ -4166,7 +4603,7 @@ fn execute_stream_claim_info(
                     result.ok_or_else(|| group_error(StoreError::NoGroup, &a[2], &a[3]))?;
                 resp::array_len(out, consumers.len());
                 for (name, pending, idle, inactive) in consumers {
-                    resp::array_len(out, 8);
+                    resp::map_len(out, 4);
                     stream_info_bulk(out, b"name", &name);
                     stream_info_pair(out, b"pending", pending as i64);
                     stream_info_pair(out, b"idle", idle.min(i64::MAX as u64) as i64);
@@ -4195,17 +4632,17 @@ fn next_stream_id(id: crate::stream::StreamId) -> crate::stream::StreamId {
     }
 }
 
-fn stream_info_pair(out: &mut BytesMut, name: &[u8], value: i64) {
+fn stream_info_pair(out: &mut dyn resp::ReplyOutput, name: &[u8], value: i64) {
     resp::bulk(out, name);
     resp::int(out, value);
 }
 
-fn stream_info_bulk(out: &mut BytesMut, name: &[u8], value: &[u8]) {
+fn stream_info_bulk(out: &mut dyn resp::ReplyOutput, name: &[u8], value: &[u8]) {
     resp::bulk(out, name);
     resp::bulk(out, value);
 }
 
-fn stream_info_int_or_null(out: &mut BytesMut, name: &[u8], value: Option<u64>) {
+fn stream_info_int_or_null(out: &mut dyn resp::ReplyOutput, name: &[u8], value: Option<u64>) {
     resp::bulk(out, name);
     match value {
         Some(value) => resp::int(out, value.min(i64::MAX as u64) as i64),
@@ -4214,7 +4651,7 @@ fn stream_info_int_or_null(out: &mut BytesMut, name: &[u8], value: Option<u64>) 
 }
 
 fn stream_info_entry(
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
     name: &[u8],
     entry: Option<crate::stream::StreamEntryRef<'_>>,
 ) {
@@ -4237,7 +4674,7 @@ fn execute_zset_command(
     args: &[Bytes],
     txn: &mut Txn<'_>,
     now: Instant,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
 ) -> R {
     match name {
         b"ZADD" => {
@@ -4247,7 +4684,7 @@ fn execute_zset_command(
                 .map_err(store_err)?;
             if options.incr {
                 match result.incremented {
-                    Some(score) => resp::bulk(out, format_score(score).as_bytes()),
+                    Some(score) => resp::double(out, score),
                     None => resp::null(out),
                 }
             } else {
@@ -4276,14 +4713,11 @@ fn execute_zset_command(
                     now,
                 )
                 .map_err(store_err)?;
-            resp::bulk(
+            resp::double(
                 out,
-                format_score(
-                    result
-                        .incremented
-                        .ok_or_else(|| "ERR resulting score is not a number (NaN)".to_string())?,
-                )
-                .as_bytes(),
+                result
+                    .incremented
+                    .ok_or_else(|| "ERR resulting score is not a number (NaN)".to_string())?,
             );
         }
         b"ZREM" => {
@@ -4297,7 +4731,7 @@ fn execute_zset_command(
         b"ZSCORE" => {
             arity(args, args.len() == 3)?;
             match txn.zscore(&args[1], &args[2], now).map_err(store_err)? {
-                Some(score) => resp::bulk(out, format_score(score).as_bytes()),
+                Some(score) => resp::double(out, score),
                 None => resp::null(out),
             }
         }
@@ -4306,7 +4740,7 @@ fn execute_zset_command(
             resp::array_len(out, args.len() - 2);
             for member in &args[2..] {
                 match txn.zscore(&args[1], member, now).map_err(store_err)? {
-                    Some(score) => resp::bulk(out, format_score(score).as_bytes()),
+                    Some(score) => resp::double(out, score),
                     None => resp::null(out),
                 }
             }
@@ -4329,7 +4763,7 @@ fn execute_zset_command(
                         .expect("ranked member has a score");
                     resp::array_len(out, 2);
                     resp::int(out, rank as i64);
-                    resp::bulk(out, format_score(score).as_bytes());
+                    resp::double(out, score);
                 }
                 Some(rank) => resp::int(out, rank as i64),
                 None => resp::null(out),
@@ -4540,11 +4974,21 @@ fn execute_zset_command(
             let values = txn
                 .zpop(&args[1], count, name == b"ZPOPMIN", now)
                 .map_err(store_err)?;
-            resp::array_len(out, values.len() * 2);
-            let mut formatter = ScoreFormatter::new();
+            let resp3_pairs = args.len() == 3 && out.protocol() == resp::Protocol::Resp3;
+            resp::array_len(
+                out,
+                if resp3_pairs {
+                    values.len()
+                } else {
+                    values.len() * 2
+                },
+            );
             for (member, score) in values {
+                if resp3_pairs {
+                    resp::array_len(out, 2);
+                }
                 resp::bulk(out, &member);
-                resp::bulk(out, formatter.format(score));
+                resp::double(out, score);
             }
         }
         b"BZPOPMIN" | b"BZPOPMAX" => {
@@ -4568,7 +5012,7 @@ fn execute_zset_command(
                     resp::array_len(out, 3);
                     resp::bulk(out, key);
                     resp::bulk(out, &member);
-                    resp::bulk(out, format_score(score).as_bytes());
+                    resp::double(out, score);
                 }
                 None => resp::null_array(out),
             }
@@ -4627,7 +5071,7 @@ fn execute_txn_command(
     a: &[Bytes],
     cx: &Ctx<'_>,
     txn: &mut Txn<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
 ) -> R {
     let st = cx.store;
     let now = cx.now;
@@ -4970,7 +5414,7 @@ fn execute_txn_command(
             let fields = txn.hgetall(&a[1], now).map_err(store_err)?;
             match name {
                 b"HGETALL" => {
-                    resp::array_len(out, fields.len() * 2);
+                    resp::map_len(out, fields.len());
                     for (field, value) in fields {
                         resp::bulk(out, &field);
                         resp::bulk(out, &value);
@@ -5088,13 +5532,14 @@ fn execute_txn_command(
                 .last_save_unix
                 .load(std::sync::atomic::Ordering::Relaxed) as i64,
         ),
-        b"COMMAND" | b"CONFIG" => resp::array_len(out, 0),
+        b"COMMAND" => resp::array_len(out, 0),
+        b"CONFIG" => config_command(a, cx, out)?,
         _ => return Err("ERR command is not supported in MULTI".into()),
     }
     Ok(())
 }
 
-fn script_command(args: &[Bytes], out: &mut BytesMut) -> R {
+fn script_command(args: &[Bytes], out: &mut dyn resp::ReplyOutput) -> R {
     let subcommand = args.get(1).map(|value| value.to_ascii_uppercase());
     match subcommand.as_deref() {
         Some(b"LOAD") => {
@@ -5134,8 +5579,14 @@ fn eval_command(
     args: &[Bytes],
     cx: &Ctx<'_>,
     state: &mut ConnectionState<'_>,
-    out: &mut BytesMut,
+    out: &mut dyn resp::ReplyOutput,
+    track_reads: bool,
 ) -> R {
+    let _tracking_origin = state
+        .tracking_enabled
+        .then(|| crate::tracking::set_origin(state.client_id));
+    let tracking_client = state.client_id;
+    let track_script_reads = track_reads && state.tracking_enabled;
     arity(args, args.len() >= 3)?;
     let key_count = usize::try_from(int_arg(&args[2])?)
         .map_err(|_| "ERR Number of keys can't be greater than number of args")?;
@@ -5166,7 +5617,7 @@ fn eval_command(
                 time_limit: cx.lua_time_limit,
                 memory_limit: cx.lua_maxmemory,
             },
-            |call_args, _, control| {
+            |call_args, _, resp_version, control| {
                 if call_args.is_empty() {
                     return Err("ERR wrong number of arguments for redis.call".into());
                 }
@@ -5192,6 +5643,11 @@ fn eval_command(
                 if global {
                     return Err("ERR command is not supported in scripts".into());
                 }
+                if track_script_reads && is_readonly_command(name) {
+                    for key in &command_keys {
+                        cx.store.track_read(tracking_client, key);
+                    }
+                }
                 for key in &command_keys {
                     if cx.cluster.is_some() {
                         if !keys.iter().any(|declared| declared == key) {
@@ -5216,8 +5672,16 @@ fn eval_command(
                     control.mark_write()?;
                 }
                 let mut output = BytesMut::new();
+                let protocol = if resp_version == 3 {
+                    resp::Protocol::Resp3
+                } else {
+                    resp::Protocol::Resp2
+                };
                 let command_started = LUA_PROFILE_SAMPLE.with(Cell::get).map(|_| Instant::now());
-                execute_txn_command(name, &call_args, cx, &mut txn, &mut output)?;
+                {
+                    let mut writer = resp::ProtocolWriter::new(&mut output, protocol);
+                    execute_txn_command(name, &call_args, cx, &mut txn, &mut writer)?;
+                }
                 if let (Some(seq), Some(started)) =
                     (LUA_PROFILE_SAMPLE.with(Cell::get), command_started)
                 {
@@ -5245,7 +5709,7 @@ fn eval_command(
     Ok(())
 }
 
-fn append_reply(out: &mut BytesMut, reply: resp::Reply) {
+fn append_reply(out: &mut dyn resp::ReplyOutput, reply: resp::Reply) {
     match reply {
         resp::Reply::Simple(value) => resp::simple(out, &value),
         resp::Reply::Error(value) => resp::error(out, &value),
@@ -5259,10 +5723,102 @@ fn append_reply(out: &mut BytesMut, reply: resp::Reply) {
             }
         }
         resp::Reply::Array(None) => resp::null_array(out),
+        resp::Reply::Map(values) => {
+            resp::map_len(out, values.len());
+            for (key, value) in values {
+                append_reply(out, key);
+                append_reply(out, value);
+            }
+        }
+        resp::Reply::Set(values) => {
+            resp::set_len(out, values.len());
+            for value in values {
+                append_reply(out, value);
+            }
+        }
+        resp::Reply::Push(values) => {
+            resp::push(out, values.len());
+            for value in values {
+                append_reply(out, value);
+            }
+        }
+        resp::Reply::Double(value) => match value.parse::<f64>() {
+            Ok(value) => resp::double(out, value),
+            Err(_) => resp::bulk(out, value.as_bytes()),
+        },
+        resp::Reply::Boolean(value) => resp::boolean(out, value),
+        resp::Reply::Null => resp::null(out),
+        resp::Reply::Verbatim(value) => resp::bulk(out, &value),
     }
 }
 
-fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
+fn config_command(args: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOutput) -> R {
+    arity(args, args.len() == 3)?;
+    if !args[1].eq_ignore_ascii_case(b"GET") {
+        return Err("ERR CONFIG subcommand is not supported".into());
+    }
+    let mut values = vec![
+        ("maxmemory", cx.store.maxmemory().to_string()),
+        (
+            "maxmemory-policy",
+            cx.store.eviction_policy().as_str().to_owned(),
+        ),
+        (
+            "tracking-table-max-keys",
+            cx.store.tracking_table_max_keys().to_string(),
+        ),
+        ("lua-time-limit", cx.lua_time_limit.as_millis().to_string()),
+        ("lua-maxmemory", cx.lua_maxmemory.to_string()),
+        (
+            "appendonly",
+            if cx
+                .persist
+                .is_some_and(|persist| persist.config().appendonly)
+            {
+                "yes".to_owned()
+            } else {
+                "no".to_owned()
+            },
+        ),
+    ];
+    if let Some(persist) = cx.persist {
+        values.push(("appendfsync", persist.config().fsync.as_str().to_owned()));
+        values.push(("dir", persist.config().dir.display().to_string()));
+    }
+    let values = values
+        .into_iter()
+        .filter(|(key, _)| config_pattern_matches(&args[2], key.as_bytes()))
+        .collect::<Vec<_>>();
+    resp::map_len(out, values.len());
+    for (key, value) in values {
+        resp::bulk(out, key.as_bytes());
+        resp::bulk(out, value.as_bytes());
+    }
+    Ok(())
+}
+
+fn config_pattern_matches(pattern: &[u8], value: &[u8]) -> bool {
+    let mut previous = vec![false; value.len() + 1];
+    previous[0] = true;
+    for token in pattern {
+        let mut current = vec![false; value.len() + 1];
+        if *token == b'*' {
+            current[0] = previous[0];
+            for index in 1..=value.len() {
+                current[index] = previous[index] || current[index - 1];
+            }
+        } else {
+            for index in 1..=value.len() {
+                current[index] = previous[index - 1]
+                    && (*token == b'?' || token.eq_ignore_ascii_case(&value[index - 1]));
+            }
+        }
+        previous = current;
+    }
+    previous[value.len()]
+}
+
+fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOutput) -> R {
     let st = cx.store;
     let now = cx.now;
     if is_stream_command(name) {
@@ -5608,7 +6164,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
             let fields = st.hgetall(&a[1], now).map_err(store_err)?;
             match name {
                 b"HGETALL" => {
-                    resp::array_len(out, fields.len() * 2);
+                    resp::map_len(out, fields.len());
                     for (field, value) in fields {
                         resp::bulk(out, &field);
                         resp::bulk(out, &value);
@@ -5771,8 +6327,8 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut BytesMut) -> R {
             let t = &cx.metrics.persist.last_save_unix;
             resp::int(out, t.load(std::sync::atomic::Ordering::Relaxed) as i64);
         }
-        b"COMMAND" | b"CONFIG" => resp::array_len(out, 0),
-        b"CLIENT" => resp::simple(out, "OK"),
+        b"COMMAND" => resp::array_len(out, 0),
+        b"CONFIG" => config_command(a, cx, out)?,
         b"QUIT" => resp::simple(out, "OK"),
         _ => {
             return Err(format!(
