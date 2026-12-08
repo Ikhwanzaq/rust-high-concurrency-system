@@ -1,6 +1,7 @@
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY src/incrbyfloat.c ./src/incrbyfloat.c
 RUN mkdir -p src/bin && echo 'fn main() {}' > src/main.rs && echo 'fn main() {}' > src/bin/kvbench.rs \
     && echo 'fn main() {}' > src/bin/kvd-sentinel.rs && touch src/lib.rs \
     && cargo build --release --locked && rm -rf src

@@ -7,9 +7,13 @@
 //! * [`metrics`]: counters and a minimal Prometheus endpoint.
 
 pub mod acl;
+pub(crate) mod bitmap;
 pub mod cluster;
 pub mod cmd;
+pub(crate) mod float;
+pub(crate) mod hll;
 pub mod journal;
+pub(crate) mod lcs;
 pub mod metrics;
 pub mod persist;
 pub mod pubsub;

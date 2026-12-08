@@ -110,6 +110,10 @@ def main():
         "acl-set-store",
         "acl-set-store-no-read",
         "acl-set-move",
+        "acl-bitmap-read",
+        "acl-bitmap-write",
+        "acl-hll-read",
+        "acl-hll-write",
     )
     for client in (kvd, redis):
         client.call("ACL", "DELUSER", *test_users)
@@ -341,6 +345,71 @@ def main():
     require_error_contains("Redis Set store needs source read permission", store_denials[1], "NOPERM")
     require_equal("SMOVE read/write key specs", *move_replies)
 
+    bitmap_permissions = []
+    hll_permissions = []
+    for name, category, pattern, allowed, denied, target in (
+        (
+            "acl-bitmap-read",
+            "@bitmap",
+            "%R~acl:bitmap:*",
+            ("GETBIT", "acl:bitmap:key", "0"),
+            ("SETBIT", "acl:bitmap:key", "0", "1"),
+            bitmap_permissions,
+        ),
+        (
+            "acl-bitmap-write",
+            "@bitmap",
+            "%W~acl:bitmap:*",
+            ("SETBIT", "acl:bitmap:key", "0", "1"),
+            ("GETBIT", "acl:bitmap:key", "0"),
+            bitmap_permissions,
+        ),
+        (
+            "acl-hll-read",
+            "@hyperloglog",
+            "%R~acl:hll:*",
+            ("PFCOUNT", "acl:hll:key"),
+            ("PFADD", "acl:hll:key", "member"),
+            hll_permissions,
+        ),
+        (
+            "acl-hll-write",
+            "@hyperloglog",
+            "%W~acl:hll:*",
+            ("PFADD", "acl:hll:key", "member"),
+            ("PFCOUNT", "acl:hll:key"),
+            hll_permissions,
+        ),
+    ):
+        for admin, address in ((kvd, args.kvd), (redis, args.redis)):
+            require_equal(
+                f"{name} setup",
+                admin.call(
+                    "ACL",
+                    "SETUSER",
+                    name,
+                    "reset",
+                    "on",
+                    ">bitmap-hll-secret",
+                    pattern,
+                    f"+{category}",
+                ),
+                "OK",
+            )
+            user = Client(address)
+            require_equal(
+                f"{name} AUTH",
+                user.call("AUTH", name, "bitmap-hll-secret"),
+                "OK",
+            )
+            target.extend((user.call(*allowed), user.call(*denied)))
+    for label, replies in (
+        ("Bitmap read/write key permissions", bitmap_permissions),
+        ("HyperLogLog read/write key permissions", hll_permissions),
+    ):
+        require_equal(f"{label} allowed", replies[0], replies[2])
+        require_equal(f"{label} denied", replies[1], replies[3])
+
     live_denials = []
     multi_denials = []
     for admin, address in ((kvd, args.kvd), (redis, args.redis)):
@@ -378,7 +447,7 @@ def main():
     print(
         "ACL differential: PASS "
         f"(commands={len(commands)} categories={category_count} "
-        f"permission_cases=18 tcp_commands={command_count})"
+        f"permission_cases=22 tcp_commands={command_count})"
     )
 
 

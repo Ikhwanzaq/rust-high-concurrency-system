@@ -53,6 +53,158 @@ def main():
         kvd.call("EVALSHA", kvd_sha, "1", "lua-diff:key"),
         redis.call("EVALSHA", redis_sha, "1", "lua-diff:key"),
     )
+    for label, source, keys, argv in (
+        (
+            "APPEND",
+            "return redis.call('append',KEYS[1],ARGV[1])",
+            ("lua-diff:string",),
+            ("tail",),
+        ),
+        (
+            "STRLEN",
+            "return redis.call('strlen',KEYS[1])",
+            ("lua-diff:string",),
+            (),
+        ),
+        (
+            "GETRANGE",
+            "return redis.call('getrange',KEYS[1],0,-1)",
+            ("lua-diff:string",),
+            (),
+        ),
+        (
+            "SETRANGE",
+            "return redis.call('setrange',KEYS[1],1,ARGV[1])",
+            ("lua-diff:string",),
+            ("x",),
+        ),
+        (
+            "GETEX",
+            "return redis.call('getex',KEYS[1],'PERSIST')",
+            ("lua-diff:string",),
+            (),
+        ),
+        (
+            "GETDEL",
+            "return redis.call('getdel',KEYS[1])",
+            ("lua-diff:string",),
+            (),
+        ),
+        (
+            "GETSET",
+            "return redis.call('getset',KEYS[1],ARGV[1])",
+            ("lua-diff:getset",),
+            ("replacement",),
+        ),
+        (
+            "SETNX",
+            "return redis.call('setnx',KEYS[1],ARGV[1])",
+            ("lua-diff:setnx",),
+            ("value",),
+        ),
+        (
+            "SETEX",
+            "return redis.call('setex',KEYS[1],60,ARGV[1])",
+            ("lua-diff:setex",),
+            ("value",),
+        ),
+        (
+            "PSETEX",
+            "return redis.call('psetex',KEYS[1],60000,ARGV[1])",
+            ("lua-diff:psetex",),
+            ("value",),
+        ),
+        (
+            "INCRBYFLOAT",
+            "redis.call('set',KEYS[1],'1.25'); return redis.call('incrbyfloat',KEYS[1],'0.5')",
+            ("lua-diff:float",),
+            (),
+        ),
+        (
+            "SETBIT",
+            "return redis.call('setbit',KEYS[1],7,1)",
+            ("lua-diff:bitmap",),
+            (),
+        ),
+        (
+            "GETBIT",
+            "return redis.call('getbit',KEYS[1],7)",
+            ("lua-diff:bitmap",),
+            (),
+        ),
+        (
+            "BITCOUNT",
+            "return redis.call('bitcount',KEYS[1])",
+            ("lua-diff:bitmap",),
+            (),
+        ),
+        (
+            "BITPOS",
+            "return redis.call('bitpos',KEYS[1],1)",
+            ("lua-diff:bitmap",),
+            (),
+        ),
+        (
+            "BITFIELD",
+            "return redis.call('bitfield',KEYS[1],'SET','u8','0','42')",
+            ("lua-diff:bitfield",),
+            (),
+        ),
+        (
+            "BITFIELD_RO",
+            "return redis.call('bitfield_ro',KEYS[1],'GET','u8','0')",
+            ("lua-diff:bitfield",),
+            (),
+        ),
+        (
+            "PFADD",
+            "return redis.call('pfadd',KEYS[1],ARGV[1])",
+            ("lua-diff:hll",),
+            ("member",),
+        ),
+        (
+            "MSETNX",
+            "return redis.call('msetnx',KEYS[1],ARGV[1],KEYS[2],ARGV[2])",
+            ("lua-diff:msetnx:a", "lua-diff:msetnx:b"),
+            ("one", "two"),
+        ),
+        (
+            "BITOP",
+            "return redis.call('bitop','or',KEYS[1],KEYS[2],KEYS[3])",
+            ("lua-diff:bitop:dest", "lua-diff:bitop:a", "lua-diff:bitop:b"),
+            (),
+        ),
+        (
+            "PFCOUNT",
+            "return redis.call('pfcount',KEYS[1],KEYS[2])",
+            ("lua-diff:hll", "lua-diff:hll:other"),
+            (),
+        ),
+        (
+            "PFMERGE",
+            "return redis.call('pfmerge',KEYS[1],KEYS[2])",
+            ("lua-diff:hll:merged", "lua-diff:hll"),
+            (),
+        ),
+        (
+            "PFDEBUG",
+            "return redis.call('pfdebug','todense',KEYS[1])",
+            ("lua-diff:hll",),
+            (),
+        ),
+        (
+            "LCS",
+            "return redis.call('lcs',KEYS[1],KEYS[2],'LEN')",
+            ("lua-diff:lcs:a", "lua-diff:lcs:b"),
+            (),
+        ),
+    ):
+        command = ["EVAL", source, str(len(keys)), *keys, *argv]
+        require_equal(
+            f"redis.call {label}",
+            kvd.call(*command),
+            redis.call(*command),
+        )
     require_equal(
         "eval ro write rejection",
         kvd.call("EVAL_RO", "return redis.call('set',KEYS[1],'x')", "1", "lua-diff:key"),

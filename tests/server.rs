@@ -331,6 +331,11 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
             Reply::Bulk(Some(payload)) => payload,
             reply => panic!("unexpected DUMP reply: {reply:?}"),
         };
+        let ttl = match clients[0].cmd(&["PTTL", &dump_keys[index]]).await {
+            Reply::Int(ttl) if ttl >= 0 => ttl.to_string(),
+            Reply::Int(_) => "0".into(),
+            reply => panic!("unexpected PTTL reply: {reply:?}"),
+        };
         if index == 0 {
             let foreign_key = Bytes::from(format!("foreign-payload{{{dump_tag}}}"));
             assert_eq!(
@@ -361,7 +366,7 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
                 .cmd_bytes(&[
                     Bytes::from_static(b"RESTORE"),
                     Bytes::from(restore_keys[index].clone()),
-                    Bytes::from_static(b"0"),
+                    Bytes::from(ttl),
                     payload,
                 ])
                 .await,
@@ -459,6 +464,30 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
             .await,
         Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
     );
+    let crossslot = Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into());
+    assert_eq!(
+        clients[0]
+            .cmd(&["BITOP", "OR", "bitmap:destination", &key_a, &key_b])
+            .await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["PFMERGE", "hll:destination", &key_a, &key_b])
+            .await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0].cmd(&["PFCOUNT", &key_a, &key_b]).await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["MSETNX", &key_a, "one", &key_b, "two"])
+            .await,
+        crossslot
+    );
+    assert_eq!(clients[0].cmd(&["LCS", &key_a, &key_b]).await, crossslot);
 
     let migrating_tag = (0..100_000)
         .map(|index| format!("sets-migrate-{index}"))
@@ -1151,6 +1180,36 @@ async fn migration_fence_timeout_releases_source_key_for_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn migration_fence_rejects_pfadd_while_key_is_fenced() {
+    let server = start(cfg()).await;
+    let mut client = Client::connect(server.addr).await;
+    assert_eq!(
+        client.cmd(&["PFADD", "migrate-pfadd", "before"]).await,
+        Reply::Int(1)
+    );
+    let key = Bytes::from_static(b"migrate-pfadd");
+    let fence = server
+        .shared
+        .store
+        .begin_migration(&key, Duration::from_secs(1))
+        .await
+        .unwrap();
+
+    assert!(matches!(
+        client.cmd(&["PFADD", "migrate-pfadd", "during"]).await,
+        Reply::Error(error) if error.starts_with("TRYAGAIN ")
+    ));
+
+    drop(fence);
+    assert_eq!(
+        client.cmd(&["PFADD", "migrate-pfadd", "after"]).await,
+        Reply::Int(1)
+    );
+    drop(client);
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sorted_set_commands_match_redis_order_and_errors() {
     let srv = start(cfg()).await;
     let mut client = Client::connect(srv.addr).await;
@@ -1540,9 +1599,11 @@ async fn hash_commands_and_wrongtype_semantics() {
     assert_eq!(cl.cmd(&["GET", "h"]).await, Reply::Error(wrongtype.into()));
     assert_eq!(cl.cmd(&["MGET", "h"]).await, Reply::Error(wrongtype.into()));
     assert_eq!(
-        cl.cmd(&["SET", "h", "x"]).await,
-        Reply::Error(wrongtype.into())
+        cl.cmd(&["HSET", "set-overwrite", "field", "value"]).await,
+        Reply::Int(1)
     );
+    assert_eq!(cl.cmd(&["SET", "set-overwrite", "x"]).await, Reply::ok());
+    assert_eq!(cl.cmd(&["GET", "set-overwrite"]).await, Reply::bulk("x"));
     assert_eq!(
         cl.cmd(&["MSET", "h", "x"]).await,
         Reply::Error(wrongtype.into())
