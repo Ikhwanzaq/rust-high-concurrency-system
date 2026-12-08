@@ -580,7 +580,10 @@ impl ZSet {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The score bounds, direction, and pagination options form one range operation."
+    )]
     pub fn score_range(
         &self,
         min: f64,
