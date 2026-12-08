@@ -272,7 +272,13 @@ def setup_pair(kvd, redis):
 
 
 RESP3_SHAPE_CASES = {
+    "append",
     "acl",
+    "bitcount",
+    "bitfield",
+    "bitfield_ro",
+    "bitop",
+    "bitpos",
     "blmove",
     "blpop",
     "brpop",
@@ -285,15 +291,28 @@ RESP3_SHAPE_CASES = {
     "evalsha",
     "evalsha_ro",
     "get",
+    "getbit",
+    "getdel",
+    "getex",
+    "getrange",
+    "getset",
     "hget",
     "hgetall",
     "hincrbyfloat",
+    "incrbyfloat",
     "hmget",
     "hello",
+    "lcs",
     "lindex",
     "lmove",
     "lpop",
     "mget",
+    "msetnx",
+    "pfadd",
+    "pfcount",
+    "pfdebug",
+    "pfmerge",
+    "psetex",
     "rpop",
     "scard",
     "sadd",
@@ -313,6 +332,12 @@ RESP3_SHAPE_CASES = {
     "sunion",
     "sunionstore",
     "set",
+    "setbit",
+    "setex",
+    "setnx",
+    "setrange",
+    "strlen",
+    "substr",
     "zadd",
     "zincrby",
     "zmscore",
@@ -410,6 +435,93 @@ def run_shape_case(command, compare):
         compare("CLIENT", "TRACKING", "OFF")
     elif command == "get":
         compare("GET", "resp3:missing-string")
+    elif command in {
+        "append",
+        "strlen",
+        "getrange",
+        "substr",
+        "setrange",
+        "getset",
+        "getdel",
+        "getex",
+        "setnx",
+        "setex",
+        "psetex",
+        "msetnx",
+        "incrbyfloat",
+        "lcs",
+    }:
+        key = f"resp3:{command}:string"
+        compare("SET", key, "abc")
+        if command == "append":
+            compare("APPEND", key, "d")
+        elif command == "strlen":
+            compare("STRLEN", key)
+        elif command == "getrange":
+            compare("GETRANGE", key, "1", "-1")
+        elif command == "substr":
+            compare("SUBSTR", key, "0", "1")
+        elif command == "setrange":
+            compare("SETRANGE", key, "4", "x")
+        elif command == "getset":
+            compare("GETSET", key, "new")
+        elif command == "getdel":
+            compare("GETDEL", key)
+        elif command == "getex":
+            compare("GETEX", key, "PERSIST")
+        elif command == "setnx":
+            compare("SETNX", key, "new")
+        elif command == "setex":
+            compare("SETEX", key, "60", "new")
+        elif command == "psetex":
+            compare("PSETEX", key, "60000", "new")
+        elif command == "msetnx":
+            compare("MSETNX", f"{key}:a", "one", f"{key}:b", "two")
+        elif command == "incrbyfloat":
+            compare("SET", key, "0.1")
+            compare("INCRBYFLOAT", key, "0.2")
+        else:
+            compare("SET", f"{key}:a", "abcdef")
+            compare("SET", f"{key}:b", "acbdef")
+            compare("LCS", f"{key}:a", f"{key}:b", "IDX", "WITHMATCHLEN")
+    elif command in {
+        "getbit",
+        "setbit",
+        "bitcount",
+        "bitpos",
+        "bitop",
+        "bitfield",
+        "bitfield_ro",
+    }:
+        key = f"resp3:{command}:bitmap"
+        compare("SET", key, "abc")
+        if command == "getbit":
+            compare("GETBIT", key, "0")
+        elif command == "setbit":
+            compare("SETBIT", key, "0", "1")
+        elif command == "bitcount":
+            compare("BITCOUNT", key, "0", "-1", "BYTE")
+        elif command == "bitpos":
+            compare("BITPOS", key, "1", "0", "-1", "BYTE")
+        elif command == "bitop":
+            compare("BITOP", "OR", f"{key}:dest", key, key)
+        elif command == "bitfield":
+            compare("BITFIELD", key, "SET", "u8", "0", "5", "GET", "u8", "0")
+        else:
+            compare("BITFIELD_RO", key, "GET", "u8", "0")
+    elif command in {"pfadd", "pfcount", "pfmerge", "pfdebug"}:
+        key = f"resp3:{command}:hll"
+        compare("PFADD", key, "one", "two")
+        if command == "pfadd":
+            compare("PFADD", key, "three")
+        elif command == "pfcount":
+            compare("PFCOUNT", key)
+        elif command == "pfmerge":
+            compare("PFMERGE", f"{key}:destination", key)
+        else:
+            compare("PFDEBUG", "ENCODING", key)
+            compare("PFDEBUG", "TODENSE", key)
+            compare("PFDEBUG", "GETREG", key)
     elif command in ("eval_ro", "evalsha", "evalsha_ro"):
         script = "redis.setresp(3); return {double=1.25}"
         if command == "eval_ro":
@@ -676,6 +788,40 @@ def tracking_diff(kvd_addr, redis_addr):
 
     for tracked, writer in clients:
         tracked.call("CLIENT", "TRACKING", "OFF")
+        writer.call("SETBIT", "track:bitmap", "7", "1")
+        tracked.call("CLIENT", "TRACKING", "ON")
+        tracked.call("GETBIT", "track:bitmap", "7")
+        writer.call("SETBIT", "track:bitmap", "8", "1")
+    payloads = [push(tracked, "bitmap") for tracked, _ in clients]
+    equal("bitmap invalidation", payloads[0], payloads[1])
+    compare_frames("bitmap invalidation", clients[0][0], clients[1][0])
+    count += 1
+
+    for tracked, writer in clients:
+        tracked.call("CLIENT", "TRACKING", "OFF")
+        writer.call("PFADD", "track:hll", "one")
+        writer.call("PFCOUNT", "track:hll")
+        tracked.call("CLIENT", "TRACKING", "ON")
+        tracked.call("PFCOUNT", "track:hll")
+        writer.call("PFADD", "track:hll", "two")
+    payloads = [push(tracked, "HyperLogLog") for tracked, _ in clients]
+    equal("HyperLogLog invalidation", payloads[0], payloads[1])
+    compare_frames("HyperLogLog invalidation", clients[0][0], clients[1][0])
+    count += 1
+
+    for tracked, writer in clients:
+        tracked.call("CLIENT", "TRACKING", "OFF")
+        writer.call("PFADD", "track:hll-cache", "one")
+        tracked.call("CLIENT", "TRACKING", "ON")
+        tracked.call("GET", "track:hll-cache")
+        writer.call("PFCOUNT", "track:hll-cache")
+    payloads = [push(tracked, "HyperLogLog cache") for tracked, _ in clients]
+    equal("HyperLogLog cache invalidation", payloads[0], payloads[1])
+    compare_frames("HyperLogLog cache invalidation", clients[0][0], clients[1][0])
+    count += 1
+
+    for tracked, writer in clients:
+        tracked.call("CLIENT", "TRACKING", "OFF")
         tracked.call("CLIENT", "TRACKING", "ON", "NOLOOP")
         tracked.call("GET", "track:noloop")
         tracked.call("SET", "track:noloop", "self")
@@ -753,7 +899,7 @@ def main():
     )
     print(
         "tracking differential: PASS "
-        f"({tracking_diff(args.kvd, args.redis)} invalidation cases; pushes=5)"
+        f"({tracking_diff(args.kvd, args.redis)} invalidation cases; pushes=8)"
     )
 
 

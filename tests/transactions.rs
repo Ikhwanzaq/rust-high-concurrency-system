@@ -113,6 +113,114 @@ fn deleting_last_hash_field_aborts_watched_exec() {
     server.stop();
 }
 
+fn assert_watched_write_aborts(server: &Kvd, key: &str, setup: &[&[&str]], write: &[&str]) {
+    let mut writer = server.client();
+    for command in setup {
+        writer.cmd(command);
+    }
+    let mut watched = server.client();
+    assert_eq!(watched.cmd(&["WATCH", key]), Reply::ok());
+    assert_eq!(watched.cmd(&["MULTI"]), Reply::ok());
+    assert_eq!(watched.cmd(&["GET", key]), Reply::Simple("QUEUED".into()));
+    assert!(
+        !matches!(writer.cmd(write), Reply::Error(_)),
+        "write failed: {write:?}"
+    );
+    assert_eq!(watched.cmd(&["EXEC"]), Reply::Array(None), "{write:?}");
+}
+
+#[test]
+fn string_bitmap_and_hll_writes_invalidate_watched_execs() {
+    let server = Kvd::spawn(None, &[]).expect("kvd exited at start");
+    for (key, setup, write) in [
+        (
+            "watch:append",
+            &[][..],
+            &["APPEND", "watch:append", "x"][..],
+        ),
+        (
+            "watch:range",
+            &[][..],
+            &["SETRANGE", "watch:range", "2", "x"][..],
+        ),
+        (
+            "watch:getset",
+            &[&["SET", "watch:getset", "old"][..]][..],
+            &["GETSET", "watch:getset", "new"][..],
+        ),
+        (
+            "watch:getdel",
+            &[&["SET", "watch:getdel", "old"][..]][..],
+            &["GETDEL", "watch:getdel"][..],
+        ),
+        (
+            "watch:getex",
+            &[&["SET", "watch:getex", "old", "EX", "3600"][..]][..],
+            &["GETEX", "watch:getex", "PERSIST"][..],
+        ),
+        ("watch:setnx", &[][..], &["SETNX", "watch:setnx", "x"][..]),
+        (
+            "watch:setex",
+            &[][..],
+            &["SETEX", "watch:setex", "60", "x"][..],
+        ),
+        (
+            "watch:psetex",
+            &[][..],
+            &["PSETEX", "watch:psetex", "60000", "x"][..],
+        ),
+        (
+            "watch:msetnx",
+            &[][..],
+            &["MSETNX", "watch:msetnx", "x", "watch:msetnx:other", "y"][..],
+        ),
+        (
+            "watch:float",
+            &[&["SET", "watch:float", "0"][..]][..],
+            &["INCRBYFLOAT", "watch:float", "0.5"][..],
+        ),
+        (
+            "watch:setbit",
+            &[][..],
+            &["SETBIT", "watch:setbit", "7", "1"][..],
+        ),
+        (
+            "watch:bitfield",
+            &[][..],
+            &["BITFIELD", "watch:bitfield", "SET", "u8", "0", "5"][..],
+        ),
+        (
+            "watch:bitop",
+            &[&["SET", "watch:bitop:source", "x"][..]][..],
+            &["BITOP", "OR", "watch:bitop", "watch:bitop:source"][..],
+        ),
+        ("watch:pfadd", &[][..], &["PFADD", "watch:pfadd", "one"][..]),
+        (
+            "watch:pfmerge",
+            &[&["PFADD", "watch:pfmerge:source", "one"][..]][..],
+            &["PFMERGE", "watch:pfmerge", "watch:pfmerge:source"][..],
+        ),
+        (
+            "watch:pfcount-cache",
+            &[&["PFADD", "watch:pfcount-cache", "one"][..]][..],
+            &["PFCOUNT", "watch:pfcount-cache"][..],
+        ),
+        (
+            "watch:pfdebug",
+            &[&["PFADD", "watch:pfdebug", "one"][..]][..],
+            &["PFDEBUG", "TODENSE", "watch:pfdebug"][..],
+        ),
+        (
+            "watch:pfdebug:getreg",
+            &[&["PFADD", "watch:pfdebug:getreg", "one"][..]][..],
+            &["PFDEBUG", "GETREG", "watch:pfdebug:getreg"][..],
+        ),
+    ] {
+        assert_watched_write_aborts(&server, key, setup, write);
+    }
+    server.stop();
+}
+
 #[test]
 fn aof_always_restart_preserves_transaction_sum() {
     let dir = tempfile::tempdir().unwrap();

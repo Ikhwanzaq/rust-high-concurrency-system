@@ -3,10 +3,12 @@
 //! The store appends one record per applied change while it still holds the
 //! shard lock(s) of the keys involved, so the journal order is the order in
 //! which the changes became visible, and a multi-key command is one record.
-//! Records are *effects*, not the client's command: `INCR` is journalled as the
-//! resulting `SET`, a relative TTL as an absolute `PXAT`/`PEXPIREAT` in Unix
-//! milliseconds, a conditional `SET` only if it wrote, an expiry as a `DEL`.
-//! Replaying them never depends on the clock or on evaluating a condition.
+//! Records are *effects*, not usually the client's command: `INCR` is
+//! journalled as the resulting `SET`, a relative TTL as an absolute
+//! `PXAT`/`PEXPIREAT` in Unix milliseconds, and an expiry as a `DEL`.
+//! `PFADD` retains its original command because max-register updates are
+//! idempotent. Replaying records never depends on the clock or on evaluating a
+//! condition.
 //!
 //! Effects are encoded as RESP commands that real Redis also understands
 //! (`SET k v [PXAT ms]`, `MSET`, `DEL`, `PEXPIREAT`, `PERSIST`, `FLUSHALL`).
@@ -77,6 +79,36 @@ impl Clock {
     }
 }
 
+/// Stores PFADD's common single-element argument without a heap allocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PfAddElements {
+    Empty,
+    One(Bytes),
+    Many(Vec<Bytes>),
+}
+
+impl PfAddElements {
+    pub fn from_slice(elements: &[Bytes]) -> Self {
+        match elements {
+            [] => Self::Empty,
+            [element] => Self::One(element.clone()),
+            _ => Self::Many(elements.to_vec()),
+        }
+    }
+
+    pub fn as_slice(&self) -> &[Bytes] {
+        match self {
+            Self::Empty => &[],
+            Self::One(element) => std::slice::from_ref(element),
+            Self::Many(elements) => elements,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+}
+
 /// One decoded journal record. Deadlines are Unix milliseconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -84,6 +116,19 @@ pub enum Effect {
         key: Bytes,
         val: Bytes,
         exp: Option<u64>,
+    },
+    SetKeepTtl {
+        key: Bytes,
+        val: Bytes,
+    },
+    SetRange {
+        key: Bytes,
+        offset: usize,
+        data: Bytes,
+    },
+    PfAdd {
+        key: Bytes,
+        elements: PfAddElements,
     },
     MSet(Vec<(Bytes, Bytes)>),
     HSet {
@@ -219,6 +264,9 @@ impl Effect {
         match self {
             Effect::Set { exp: None, .. } => 3,
             Effect::Set { exp: Some(_), .. } => 5,
+            Effect::SetKeepTtl { .. } => 4,
+            Effect::SetRange { .. } => 4,
+            Effect::PfAdd { elements, .. } => 2 + elements.len(),
             Effect::MSet(pairs) => 1 + 2 * pairs.len(),
             Effect::HSet { fields, .. } => 2 + 2 * fields.len(),
             Effect::HDel { fields, .. } => 2 + fields.len(),
@@ -259,6 +307,26 @@ impl Effect {
                     resp::bulk(out, b"PXAT");
                     let mut b = itoa::Buffer::new();
                     resp::bulk(out, b.format(*exp).as_bytes());
+                }
+            }
+            Effect::SetKeepTtl { key, val } => {
+                resp::bulk(out, b"SET");
+                resp::bulk(out, key);
+                resp::bulk(out, val);
+                resp::bulk(out, b"KEEPTTL");
+            }
+            Effect::SetRange { key, offset, data } => {
+                resp::bulk(out, b"SETRANGE");
+                resp::bulk(out, key);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*offset).as_bytes());
+                resp::bulk(out, data);
+            }
+            Effect::PfAdd { key, elements } => {
+                resp::bulk(out, b"PFADD");
+                resp::bulk(out, key);
+                for element in elements.as_slice() {
+                    resp::bulk(out, element);
                 }
             }
             Effect::MSet(pairs) => {
@@ -561,6 +629,29 @@ impl Effect {
                 key: a[1].clone(),
                 val: a[2].clone(),
                 exp: Some(ms(&a[4])?),
+            },
+            (b"SET", 4) if &a[3][..] == b"KEEPTTL" => Effect::SetKeepTtl {
+                key: a[1].clone(),
+                val: a[2].clone(),
+            },
+            (b"SETRANGE", 4) => {
+                let offset = std::str::from_utf8(&a[2]).ok()?.parse::<usize>().ok()?;
+                if a[3].is_empty()
+                    || offset
+                        .checked_add(a[3].len())
+                        .map_or(true, |end| end > 512 << 20)
+                {
+                    return None;
+                }
+                Effect::SetRange {
+                    key: a[1].clone(),
+                    offset,
+                    data: a[3].clone(),
+                }
+            }
+            (b"PFADD", n) if n >= 2 => Effect::PfAdd {
+                key: a[1].clone(),
+                elements: PfAddElements::from_slice(&a[2..]),
             },
             (b"MSET", n) if n >= 3 && n % 2 == 1 => Effect::MSet(
                 a[1..]
@@ -1228,6 +1319,19 @@ mod tests {
         let at = clock().instant(1_900_000_000_123);
         j.set(b"k", b"v", None);
         j.set(b"k", b"", Some(at));
+        j.effect(Effect::SetKeepTtl {
+            key: Bytes::from_static(b"k"),
+            val: Bytes::from_static(b"keep-ttl"),
+        });
+        j.effect(Effect::SetRange {
+            key: Bytes::from_static(b"k"),
+            offset: 1,
+            data: Bytes::from_static(b"x"),
+        });
+        j.effect(Effect::PfAdd {
+            key: Bytes::from_static(b"hll"),
+            elements: PfAddElements::from_slice(&[Bytes::from_static(b"member")]),
+        });
         j.mset(&[
             (Bytes::from("a"), Bytes::from("1")),
             (Bytes::from("b"), Bytes::from("2")),
@@ -1274,6 +1378,19 @@ mod tests {
                     val: b(b""),
                     exp: Some(1_900_000_000_123)
                 },
+                Effect::SetKeepTtl {
+                    key: b(b"k"),
+                    val: b(b"keep-ttl"),
+                },
+                Effect::SetRange {
+                    key: b(b"k"),
+                    offset: 1,
+                    data: b(b"x"),
+                },
+                Effect::PfAdd {
+                    key: b(b"hll"),
+                    elements: PfAddElements::from_slice(&[b(b"member")]),
+                },
                 Effect::MSet(vec![(b(b"a"), b(b"1")), (b(b"b"), b(b"2"))]),
                 Effect::HSet {
                     key: b(b"h"),
@@ -1311,6 +1428,9 @@ mod tests {
             &["set", "k", "v"],
             &["SET", "k", "v", "EX", "1"],
             &["SET", "k", "v", "PXAT", "x"],
+            &["SETRANGE", "k", "x", "v"],
+            &["SETRANGE", "k", "536870912", "v"],
+            &["SETRANGE", "k", "0", ""],
             &["MSET", "a"],
             &["DEL"],
             &["FLUSHALL", "ASYNC"],

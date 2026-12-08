@@ -28,7 +28,7 @@ use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::{oneshot, Notify};
 
 use crate::cluster::key_slot;
-use crate::journal::{clock, Effect, Journal};
+use crate::journal::{clock, Effect, Journal, PfAddElements};
 use crate::stream::{AddError, Consumer, Group, Pending, Stream, StreamId, StreamIdSpec};
 use crate::tracking::{Options as TrackingOptions, PushFrame, TrackingHub};
 use crate::zset::{ZAddOptions, ZAddResult, ZSet};
@@ -38,6 +38,7 @@ pub enum StoreError {
     NotInteger,
     Overflow,
     Oom,
+    StringTooLarge,
     WrongType,
     HashNotInteger,
     HashNotFloat,
@@ -51,6 +52,8 @@ pub enum StoreError {
     NoGroup,
     Migrating,
 }
+
+pub(crate) const MAX_STRING_LEN: usize = 512 << 20;
 
 pub(crate) enum ScriptWaitError {
     Busy,
@@ -1293,6 +1296,37 @@ impl EffectSink<'_> {
         }
     }
 
+    fn set_keep_ttl(&mut self, store: &Store, key: &[u8], val: &[u8]) {
+        self.stream(
+            store,
+            Effect::SetKeepTtl {
+                key: Bytes::copy_from_slice(key),
+                val: Bytes::copy_from_slice(val),
+            },
+        );
+    }
+
+    fn set_range(&mut self, store: &Store, key: &[u8], offset: usize, data: &[u8]) {
+        self.stream(
+            store,
+            Effect::SetRange {
+                key: Bytes::copy_from_slice(key),
+                offset,
+                data: Bytes::copy_from_slice(data),
+            },
+        );
+    }
+
+    fn pfadd(&mut self, store: &Store, key: &Bytes, elements: &[Bytes]) {
+        self.stream(
+            store,
+            Effect::PfAdd {
+                key: key.clone(),
+                elements: PfAddElements::from_slice(elements),
+            },
+        );
+    }
+
     fn del<K: AsRef<[u8]>>(&mut self, store: &Store, keys: &[K]) {
         if keys.is_empty() {
             return;
@@ -1574,36 +1608,36 @@ impl Shard {
         now: Instant,
         sink: &mut EffectSink<'_>,
     ) -> Result<(bool, Option<Bytes>), StoreError> {
-        let old = match self.live(&key, now, st, sink) {
+        let (old_value, old_exp, old_exists) = match self.live(&key, now, st, sink) {
             Some(entry) => {
                 entry.last_access = now;
-                let val = match &entry.val {
-                    Value::Str(val) => val.clone(),
+                let value = match &entry.val {
+                    Value::Str(val) => Some(val.clone()),
                     Value::Hash(_)
                     | Value::Set(_)
                     | Value::List(_)
                     | Value::ZSet(_)
-                    | Value::Stream(_) => return Err(StoreError::WrongType),
+                    | Value::Stream(_) => None,
                 };
-                Some((val, entry.exp))
+                (value, entry.exp, true)
             }
-            None => None,
+            None => (None, None, false),
         };
         let ok = match opts.cond {
             Cond::Always => true,
-            Cond::Nx => old.is_none(),
-            Cond::Xx => old.is_some(),
+            Cond::Nx => !old_exists,
+            Cond::Xx => old_exists,
         };
         if ok {
-            let exp = match (opts.keep_ttl, &old) {
-                (true, Some((_, exp))) => *exp,
-                (true, None) => None,
-                (false, _) => opts.expires_at,
+            let exp = match opts.keep_ttl {
+                true => old_exp,
+                false => opts.expires_at,
             };
             if let Some(budget) = st.budget {
-                let old_size = old.as_ref().map_or(0, |(old_val, _)| {
-                    self.accounted_entry_size(&key, &Value::Str(old_val.clone()))
-                });
+                let old_size = self
+                    .map
+                    .get(&key)
+                    .map_or(0, |entry| self.accounted_entry_size(&key, &entry.val));
                 let target_used = self
                     .used
                     .checked_sub(old_size)
@@ -1623,10 +1657,376 @@ impl Shard {
                     st.evicted.fetch_add(victims.len() as u64, Relaxed);
                 }
             }
-            sink.set(st, &key, &val, exp);
+            if opts.keep_ttl {
+                sink.set_keep_ttl(st, &key, &val);
+            } else {
+                sink.set(st, &key, &val, exp);
+            }
             self.insert(key, Value::Str(val), exp, now);
         }
-        Ok((ok, old.map(|(value, _)| value)))
+        Ok((ok, old_value))
+    }
+
+    fn set_range(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        offset: usize,
+        data: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<usize, StoreError> {
+        let (old_value, exp) = match self.live(key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                match &entry.val {
+                    Value::Str(value) => (value.clone(), entry.exp),
+                    Value::Hash(_)
+                    | Value::Set(_)
+                    | Value::List(_)
+                    | Value::ZSet(_)
+                    | Value::Stream(_) => return Err(StoreError::WrongType),
+                }
+            }
+            None => (Bytes::new(), None),
+        };
+        let end = offset
+            .checked_add(data.len())
+            .filter(|end| *end <= MAX_STRING_LEN)
+            .ok_or(StoreError::StringTooLarge)?;
+        if data.is_empty() {
+            return Ok(old_value.len());
+        }
+        let new_len = old_value.len().max(end);
+        let old_size = self
+            .map
+            .get(key)
+            .map_or(0, |entry| self.accounted_entry_size(key, &entry.val));
+        let overhead = ENTRY_OVERHEAD + usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD;
+        let new_size = key
+            .len()
+            .checked_add(new_len)
+            .and_then(|size| size.checked_add(overhead))
+            .ok_or(StoreError::Oom)?;
+        let target_used = self
+            .used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+            .ok_or(StoreError::Oom)?;
+        let victims = match st.budget {
+            Some(budget) => self
+                .eviction_plan(
+                    target_used,
+                    &[Bytes::copy_from_slice(key)],
+                    budget,
+                    st.eviction,
+                )
+                .ok_or(StoreError::Oom)?,
+            None => Vec::new(),
+        };
+
+        let mut value = Vec::new();
+        value
+            .try_reserve_exact(new_len)
+            .map_err(|_| StoreError::Oom)?;
+        value.extend_from_slice(&old_value);
+        value.resize(new_len, 0);
+        value[offset..end].copy_from_slice(data);
+
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.set_range(st, key, offset, data);
+        self.insert(
+            Bytes::copy_from_slice(key),
+            Value::Str(Bytes::from(value)),
+            exp,
+            now,
+        );
+        Ok(new_len)
+    }
+
+    fn set_ranges(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        ranges: &[(usize, Bytes)],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<usize, StoreError> {
+        let (old_value, exp) = match self.live(key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                match &entry.val {
+                    Value::Str(value) => (value.clone(), entry.exp),
+                    Value::Hash(_)
+                    | Value::Set(_)
+                    | Value::List(_)
+                    | Value::ZSet(_)
+                    | Value::Stream(_) => return Err(StoreError::WrongType),
+                }
+            }
+            None => (Bytes::new(), None),
+        };
+        let mut new_len = old_value.len();
+        for (offset, data) in ranges {
+            let end = offset
+                .checked_add(data.len())
+                .filter(|end| *end <= MAX_STRING_LEN)
+                .ok_or(StoreError::StringTooLarge)?;
+            if !data.is_empty() {
+                new_len = new_len.max(end);
+            }
+        }
+        if new_len == old_value.len() && ranges.iter().all(|(_, data)| data.is_empty()) {
+            return Ok(new_len);
+        }
+        let old_size = self
+            .map
+            .get(key)
+            .map_or(0, |entry| self.accounted_entry_size(key, &entry.val));
+        let overhead = ENTRY_OVERHEAD + usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD;
+        let new_size = key
+            .len()
+            .checked_add(new_len)
+            .and_then(|size| size.checked_add(overhead))
+            .ok_or(StoreError::Oom)?;
+        let target_used = self
+            .used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+            .ok_or(StoreError::Oom)?;
+        let victims = match st.budget {
+            Some(budget) => self
+                .eviction_plan(
+                    target_used,
+                    &[Bytes::copy_from_slice(key)],
+                    budget,
+                    st.eviction,
+                )
+                .ok_or(StoreError::Oom)?,
+            None => Vec::new(),
+        };
+
+        let mut value = Vec::new();
+        value
+            .try_reserve_exact(new_len)
+            .map_err(|_| StoreError::Oom)?;
+        value.extend_from_slice(&old_value);
+        value.resize(new_len, 0);
+        for (offset, data) in ranges {
+            if !data.is_empty() {
+                value[*offset..*offset + data.len()].copy_from_slice(data);
+            }
+        }
+
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        for (offset, data) in ranges {
+            if !data.is_empty() {
+                sink.set_range(st, key, *offset, data);
+            }
+        }
+        self.insert(
+            Bytes::copy_from_slice(key),
+            Value::Str(Bytes::from(value)),
+            exp,
+            now,
+        );
+        Ok(new_len)
+    }
+
+    fn pfadd(
+        &mut self,
+        st: &Store,
+        key: &Bytes,
+        elements: &[Bytes],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Result<bool, crate::hll::Error>, StoreError> {
+        let (dense, updated, changed, exp) = match self.live(key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                let exp = entry.exp;
+                match &mut entry.val {
+                    Value::Str(value) => {
+                        let encoding = match crate::hll::encoding(value) {
+                            Ok(encoding) => encoding,
+                            Err(error) => return Ok(Err(error)),
+                        };
+                        match encoding {
+                            crate::hll::Encoding::Dense => {
+                                let current = std::mem::take(value);
+                                let (updated, changed) =
+                                    crate::hll::add_dense_owned(current, elements);
+                                *value = updated;
+                                (true, None, changed, exp)
+                            }
+                            crate::hll::Encoding::Sparse => {
+                                let (updated, changed, _) =
+                                    match crate::hll::add_sparse(Some(value), elements) {
+                                        Ok(result) => result,
+                                        Err(error) => return Ok(Err(error)),
+                                    };
+                                (false, updated, changed, exp)
+                            }
+                        }
+                    }
+                    Value::Hash(_)
+                    | Value::Set(_)
+                    | Value::List(_)
+                    | Value::ZSet(_)
+                    | Value::Stream(_) => return Err(StoreError::WrongType),
+                }
+            }
+            None => {
+                let (updated, changed, _) = match crate::hll::add_sparse(None, elements) {
+                    Ok(result) => result,
+                    Err(error) => return Ok(Err(error)),
+                };
+                (false, updated, changed, None)
+            }
+        };
+
+        if !changed {
+            return Ok(Ok(false));
+        }
+        if dense {
+            sink.pfadd(st, key, elements);
+            self.bump_watch(key);
+            return Ok(Ok(true));
+        }
+        let Some(updated) = updated else {
+            return Ok(Err(crate::hll::Error::InvalidObject));
+        };
+        let old_size = self
+            .map
+            .get(key)
+            .map_or(0, |entry| self.accounted_entry_size(key, &entry.val));
+        let new_size = self.accounted_entry_size(key, &Value::Str(updated.clone()));
+        let target_used = self
+            .used
+            .checked_sub(old_size)
+            .and_then(|used| used.checked_add(new_size))
+            .ok_or(StoreError::Oom)?;
+        let victims = match st.budget {
+            Some(budget) => self
+                .eviction_plan(
+                    target_used,
+                    &[Bytes::copy_from_slice(key)],
+                    budget,
+                    st.eviction,
+                )
+                .ok_or(StoreError::Oom)?,
+            None => Vec::new(),
+        };
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.pfadd(st, key, elements);
+        self.insert(Bytes::copy_from_slice(key), Value::Str(updated), exp, now);
+        Ok(Ok(true))
+    }
+
+    fn cache_string(&mut self, key: &[u8], value: Bytes, now: Instant) -> Result<(), StoreError> {
+        let entry = self.map.get(key).ok_or(StoreError::NoSuchKey)?;
+        let exp = entry.exp;
+        match &entry.val {
+            Value::Str(current) if current.len() == value.len() => {}
+            Value::Str(_) => return Err(StoreError::StringTooLarge),
+            Value::Hash(_) | Value::Set(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                return Err(StoreError::WrongType)
+            }
+        }
+        self.insert(Bytes::copy_from_slice(key), Value::Str(value), exp, now);
+        Ok(())
+    }
+
+    fn apply_set_range(&mut self, key: Bytes, offset: usize, data: &[u8], now: Instant) {
+        if data.is_empty() {
+            return;
+        }
+        let (old_value, exp) = match self.map.get(&key) {
+            Some(entry) => match &entry.val {
+                Value::Str(value) => (value.clone(), entry.exp),
+                Value::Hash(_)
+                | Value::Set(_)
+                | Value::List(_)
+                | Value::ZSet(_)
+                | Value::Stream(_) => return,
+            },
+            _ => (Bytes::new(), None),
+        };
+        let Some(end) = offset.checked_add(data.len()) else {
+            return;
+        };
+        if end > MAX_STRING_LEN {
+            return;
+        }
+        let new_len = old_value.len().max(end);
+        let mut value = Vec::new();
+        if value.try_reserve_exact(new_len).is_err() {
+            return;
+        }
+        value.extend_from_slice(&old_value);
+        value.resize(new_len, 0);
+        value[offset..end].copy_from_slice(data);
+        self.insert(key, Value::Str(Bytes::from(value)), exp, now);
+    }
+
+    fn apply_set_keep_ttl(&mut self, key: Bytes, val: Bytes, now: Instant) {
+        let exp = self.map.get(&key).and_then(|entry| entry.exp);
+        self.insert(key, Value::Str(val), exp, now);
+    }
+
+    fn apply_pfadd(&mut self, key: &[u8], elements: &[Bytes], now: Instant) {
+        let Some(entry) = self.map.get_mut(key) else {
+            let Ok((Some(value), true, _)) = crate::hll::add_sparse(None, elements) else {
+                return;
+            };
+            self.insert(Bytes::copy_from_slice(key), Value::Str(value), None, now);
+            return;
+        };
+        entry.last_access = now;
+        let changed = match &mut entry.val {
+            Value::Str(value) => match crate::hll::encoding(value) {
+                Ok(crate::hll::Encoding::Dense) => {
+                    let current = std::mem::take(value);
+                    let (updated, changed) = crate::hll::add_dense_owned(current, elements);
+                    *value = updated;
+                    changed
+                }
+                Ok(crate::hll::Encoding::Sparse) => {
+                    let Ok((Some(updated), true, _)) =
+                        crate::hll::add_sparse(Some(value), elements)
+                    else {
+                        return;
+                    };
+                    *value = updated;
+                    true
+                }
+                Err(_) => return,
+            },
+            Value::Hash(_) | Value::Set(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                return
+            }
+        };
+        if changed {
+            self.bump_watch(key);
+        }
     }
 
     fn incr_by(
@@ -4089,6 +4489,15 @@ impl Store {
         let keep = |key: &[u8]| offset >= marks[Self::shard_for_count(key, shard_count)];
         match effect {
             Effect::Set { key, val, exp } => keep(&key).then_some(Effect::Set { key, val, exp }),
+            Effect::SetKeepTtl { key, val } => {
+                keep(&key).then_some(Effect::SetKeepTtl { key, val })
+            }
+            Effect::SetRange { key, offset, data } => {
+                keep(&key).then_some(Effect::SetRange { key, offset, data })
+            }
+            Effect::PfAdd { key, elements } => {
+                keep(&key).then_some(Effect::PfAdd { key, elements })
+            }
             Effect::HSet { key, fields } => keep(&key).then_some(Effect::HSet { key, fields }),
             Effect::HDel { key, fields } => keep(&key).then_some(Effect::HDel { key, fields }),
             Effect::SAdd { key, members } => keep(&key).then_some(Effect::SAdd { key, members }),
@@ -5638,6 +6047,37 @@ impl Store {
                 self.log(|j| j.set(&key, &val, exp));
                 s.insert(key, Value::Str(val), exp, Instant::now());
             }
+            Effect::SetKeepTtl { key, val } => {
+                let mut s = self.lock(&key);
+                self.log(|j| {
+                    j.effect(Effect::SetKeepTtl {
+                        key: key.clone(),
+                        val: val.clone(),
+                    })
+                });
+                s.apply_set_keep_ttl(key, val, Instant::now());
+            }
+            Effect::SetRange { key, offset, data } => {
+                let mut s = self.lock(&key);
+                self.log(|j| {
+                    j.effect(Effect::SetRange {
+                        key: key.clone(),
+                        offset,
+                        data: data.clone(),
+                    })
+                });
+                s.apply_set_range(key, offset, &data, Instant::now());
+            }
+            Effect::PfAdd { key, elements } => {
+                let mut s = self.lock(&key);
+                self.log(|j| {
+                    j.effect(Effect::PfAdd {
+                        key: key.clone(),
+                        elements: elements.clone(),
+                    })
+                });
+                s.apply_pfadd(&key, elements.as_slice(), Instant::now());
+            }
             Effect::MSet(pairs) => self.apply_mset(pairs),
             Effect::HSet { key, fields } => {
                 let mut s = self.lock(&key);
@@ -5754,6 +6194,9 @@ impl Store {
         for effect in &effects {
             match effect {
                 Effect::Set { key, .. }
+                | Effect::SetKeepTtl { key, .. }
+                | Effect::SetRange { key, .. }
+                | Effect::PfAdd { key, .. }
                 | Effect::HSet { key, .. }
                 | Effect::HDel { key, .. }
                 | Effect::SAdd { key, .. }
@@ -7829,6 +8272,64 @@ impl Txn<'_> {
             .set(store, key, val, opts, now, &mut sink)
     }
 
+    pub fn set_range(
+        &mut self,
+        key: &[u8],
+        offset: usize,
+        data: &[u8],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .set_range(store, key, offset, data, now, &mut sink)
+    }
+
+    pub fn set_ranges(
+        &mut self,
+        key: &[u8],
+        ranges: &[(usize, Bytes)],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .set_ranges(store, key, ranges, now, &mut sink)
+    }
+
+    pub(crate) fn pfadd(
+        &mut self,
+        key: &Bytes,
+        elements: &[Bytes],
+        now: Instant,
+    ) -> Result<Result<bool, crate::hll::Error>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        if shard
+            .migrations
+            .get(key)
+            .is_some_and(|migration| migration.migrating)
+        {
+            return Err(StoreError::Migrating);
+        }
+        shard.pfadd(store, key, elements, now, &mut sink)
+    }
+
+    pub fn cache_string(
+        &mut self,
+        key: &[u8],
+        value: Bytes,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        self.locked
+            .shard_id(store.shard_of(key))
+            .cache_string(key, value, now)
+    }
+
     pub fn incr_by(&mut self, key: &[u8], delta: i64, now: Instant) -> Result<i64, StoreError> {
         let store = self.store;
         let mut sink = EffectSink::Buffer(&mut self.effects);
@@ -7901,6 +8402,23 @@ impl Txn<'_> {
         let store = self.store;
         let mut sink = EffectSink::Buffer(&mut self.effects);
         store.mset_locked(&mut self.locked, pairs, now, &mut sink)
+    }
+
+    pub fn msetnx(&mut self, pairs: Vec<(Bytes, Bytes)>, now: Instant) -> Result<bool, StoreError> {
+        if pairs.is_empty() {
+            return Ok(true);
+        }
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        if pairs.iter().any(|(key, _)| {
+            self.locked
+                .shard_id(store.shard_of(key))
+                .exists(store, key, now, &mut sink)
+        }) {
+            return Ok(false);
+        }
+        store.mset_locked(&mut self.locked, pairs, now, &mut sink)?;
+        Ok(true)
     }
 
     pub fn expire_at(&mut self, key: &[u8], at: Instant, now: Instant) -> bool {
@@ -8008,6 +8526,18 @@ impl Txn<'_> {
                         now,
                     )
                 }
+                Effect::SetKeepTtl { key, val } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_set_keep_ttl(key.clone(), val.clone(), now),
+                Effect::SetRange { key, offset, data } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_set_range(key.clone(), *offset, data, now),
+                Effect::PfAdd { key, elements } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_pfadd(key, elements.as_slice(), now),
                 Effect::MSet(pairs) => {
                     for (key, val) in pairs {
                         self.locked.shard_id(self.store.shard_of(key)).insert(
@@ -8354,6 +8884,80 @@ mod tests {
                 right.shard_of(key.as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn string_range_and_msetnx_replay_as_idempotent_transactions() {
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let store = Store::with_journal(4, journal.clone());
+        let now = Instant::now();
+        let range_key = b("range-replay");
+        let mut txn = store.txn(std::slice::from_ref(&range_key), false);
+        assert_eq!(txn.set_range(&range_key, 0, b"abc", now), Ok(3));
+        drop(txn);
+        let range_effect = take_effect(&journal);
+        assert_eq!(
+            range_effect,
+            Effect::Txn(vec![Effect::SetRange {
+                key: range_key.clone(),
+                offset: 0,
+                data: b("abc"),
+            }])
+        );
+        store.apply(range_effect.clone());
+        store.apply(range_effect);
+        assert_eq!(store.get_checked(&range_key, now), Ok(Some(b("abc"))));
+        let _ = journal.take_aof(Duration::ZERO);
+
+        let left = b("msetnx-left");
+        let right = (0..100)
+            .map(|index| b(&format!("msetnx-right-{index}")))
+            .find(|key| store.shard_of(key) != store.shard_of(&left))
+            .expect("find a key on a different shard");
+        let keys = [left.clone(), right.clone()];
+        let mut txn = store.txn(&keys, false);
+        assert_eq!(
+            txn.msetnx(
+                vec![(left.clone(), b("one")), (right.clone(), b("two"))],
+                now,
+            ),
+            Ok(true)
+        );
+        drop(txn);
+        assert_eq!(
+            take_effect(&journal),
+            Effect::Txn(vec![Effect::MSet(vec![
+                (left.clone(), b("one")),
+                (right.clone(), b("two")),
+            ])])
+        );
+
+        let mut txn = store.txn(&keys, false);
+        assert_eq!(
+            txn.msetnx(vec![(left, b("changed")), (right, b("changed"))], now,),
+            Ok(false)
+        );
+        drop(txn);
+        assert_eq!(journal.take_aof(Duration::ZERO).0.len(), 0);
+    }
+
+    #[test]
+    fn huge_string_range_is_rejected_before_allocation() {
+        let store = Store::with_limits(1, 1, Eviction::NoEviction);
+        let key = b("huge-range");
+        let now = Instant::now();
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        assert_eq!(
+            txn.set_range(&key, MAX_STRING_LEN - 1, b"x", now),
+            Err(StoreError::Oom)
+        );
+        assert_eq!(
+            txn.set_range(&key, MAX_STRING_LEN, b"x", now),
+            Err(StoreError::StringTooLarge)
+        );
+        drop(txn);
+        assert_eq!(store.exists(&[key], now), 0);
     }
 
     #[test]

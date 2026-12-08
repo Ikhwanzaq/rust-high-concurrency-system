@@ -315,7 +315,11 @@ pub fn execute(
         }
     }
     let permit_started = profile_seq.map(|_| Instant::now());
-    let _write_permit = if !state.in_multi() && name != b"MIGRATE" && !is_readonly_command(name) {
+    let _write_permit = if !state.in_multi()
+        && name != b"MIGRATE"
+        && name != b"PFADD"
+        && !is_readonly_command(name)
+    {
         let (keys, _) = command_keys(name, args);
         if !keys.is_empty() {
             match cx.store.try_write_permit(&keys) {
@@ -1291,6 +1295,15 @@ fn is_readonly_command(command: &[u8]) -> bool {
             | b"GET"
             | b"SCAN"
             | b"MGET"
+            | b"STRLEN"
+            | b"GETRANGE"
+            | b"SUBSTR"
+            | b"LCS"
+            | b"GETBIT"
+            | b"BITCOUNT"
+            | b"BITPOS"
+            | b"BITFIELD_RO"
+            | b"PFCOUNT"
             | b"EXISTS"
             | b"TTL"
             | b"PTTL"
@@ -1838,7 +1851,7 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
                         if let Some(token) = token {
                             cx.store.unwatch(token);
                         }
-                        for (_, token, _) in transfers {
+                        for (_, token, _, _) in transfers {
                             if let Some(token) = token {
                                 cx.store.unwatch(token);
                             }
@@ -1846,7 +1859,12 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
                         return Err(error);
                     }
                 };
-                transfers.push((key, token, Some(payload)));
+                transfers.push((
+                    key,
+                    token,
+                    Some(payload),
+                    migrate_ttl_ms(expires_at, cx.now),
+                ));
             }
             None => {
                 if let Some(token) = token {
@@ -1857,14 +1875,14 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
     }
     let initial: Vec<_> = transfers
         .iter()
-        .map(|(key, _, payload)| (key.clone(), payload.clone()))
+        .map(|(key, _, payload, ttl)| (key.clone(), payload.clone(), *ttl))
         .collect();
     if let Err(error) =
         migrate_send(&mut stream, &initial, cx.cluster.is_some(), replace, wait).await
     {
         cx.repl
             .discard_migrate_connection(host, port, auth, &pooled_stream);
-        for (_, token, _) in transfers {
+        for (_, token, _, _) in transfers {
             if let Some(token) = token {
                 cx.store.unwatch(token);
             }
@@ -1875,7 +1893,7 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
         return Ok(());
     }
 
-    for (key, mut token, _) in transfers {
+    for (key, mut token, _, _) in transfers {
         let mut token = token.take().expect("non-COPY migration token");
         let mut completed = false;
         for retry in 0..=3 {
@@ -1902,13 +1920,16 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
                     .await
                     .map_err(|_| "ERR MIGRATE timed out waiting for key writers")?;
                 let remaining = wait.saturating_sub(started.elapsed());
-                let payload = match cx.store.dump_value(&key, cx.now).map_err(store_err)? {
-                    Some((value, expires_at)) => Some(dump_payload(&value, expires_at)?),
-                    None => None,
+                let (payload, ttl) = match cx.store.dump_value(&key, cx.now).map_err(store_err)? {
+                    Some((value, expires_at)) => (
+                        Some(dump_payload(&value, expires_at)?),
+                        migrate_ttl_ms(expires_at, cx.now),
+                    ),
+                    None => (None, 0),
                 };
                 if let Err(error) = migrate_send(
                     &mut stream,
-                    &[(key.clone(), payload)],
+                    &[(key.clone(), payload, ttl)],
                     cx.cluster.is_some(),
                     true,
                     remaining,
@@ -1924,19 +1945,19 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
                 break;
             }
             token = cx.store.watch(&key);
-            let payload = match cx.store.dump_value(&key, cx.now).map_err(store_err)? {
+            let (payload, ttl) = match cx.store.dump_value(&key, cx.now).map_err(store_err)? {
                 Some((value, expires_at)) => match dump_payload(&value, expires_at) {
-                    Ok(payload) => Some(payload),
+                    Ok(payload) => (Some(payload), migrate_ttl_ms(expires_at, cx.now)),
                     Err(error) => {
                         cx.store.unwatch(token);
                         return Err(error);
                     }
                 },
-                None => None,
+                None => (None, 0),
             };
             if let Err(error) = migrate_send(
                 &mut stream,
-                &[(key.clone(), payload)],
+                &[(key.clone(), payload, ttl)],
                 cx.cluster.is_some(),
                 true,
                 wait,
@@ -1957,27 +1978,34 @@ async fn execute_migrate(args: &[Bytes], cx: &Ctx<'_>) -> R {
     Ok(())
 }
 
+fn migrate_ttl_ms(expires_at: Option<u64>, now: Instant) -> u64 {
+    expires_at
+        .map_or(0, |expiry| expiry.saturating_sub(clock().unix_ms(now)))
+        .min(i64::MAX as u64)
+}
+
 async fn migrate_send(
     stream: &mut TcpStream,
-    transfers: &[(Bytes, Option<Bytes>)],
+    transfers: &[(Bytes, Option<Bytes>, u64)],
     cluster: bool,
     replace: bool,
     wait: Duration,
 ) -> R {
     let mut request = BytesMut::new();
-    for (key, payload) in transfers {
+    for (key, payload, ttl_ms) in transfers {
         if cluster {
             resp::encode_command(&mut request, &[b"ASKING"]);
         }
         match payload {
             Some(payload) => {
+                let ttl = ttl_ms.to_string();
                 if replace {
                     resp::encode_command(
                         &mut request,
                         &[
                             &b"RESTORE"[..],
                             key.as_ref(),
-                            &b"0"[..],
+                            ttl.as_bytes(),
                             payload.as_ref(),
                             &b"REPLACE"[..],
                         ],
@@ -1985,7 +2013,12 @@ async fn migrate_send(
                 } else {
                     resp::encode_command(
                         &mut request,
-                        &[&b"RESTORE"[..], key.as_ref(), &b"0"[..], payload.as_ref()],
+                        &[
+                            &b"RESTORE"[..],
+                            key.as_ref(),
+                            ttl.as_bytes(),
+                            payload.as_ref(),
+                        ],
                     );
                 }
             }
@@ -1998,7 +2031,7 @@ async fn migrate_send(
         .map_err(|_| "ERR MIGRATE target write failed")?;
 
     let mut buffer = BytesMut::new();
-    for (_, payload) in transfers {
+    for (_, payload, _) in transfers {
         if cluster {
             match read_migrate_reply(stream, &mut buffer, wait).await? {
                 resp::Reply::Simple(reply) if reply == "OK" => {}
@@ -2218,6 +2251,294 @@ fn is_set_command(name: &[u8]) -> bool {
     )
 }
 
+fn is_string_command(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"APPEND"
+            | b"STRLEN"
+            | b"GETRANGE"
+            | b"SUBSTR"
+            | b"SETRANGE"
+            | b"GETSET"
+            | b"GETDEL"
+            | b"GETEX"
+            | b"SETNX"
+            | b"SETEX"
+            | b"PSETEX"
+            | b"MSETNX"
+            | b"INCRBYFLOAT"
+            | b"LCS"
+    )
+}
+
+fn is_bitmap_command(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"SETBIT" | b"GETBIT" | b"BITCOUNT" | b"BITPOS" | b"BITOP" | b"BITFIELD" | b"BITFIELD_RO"
+    )
+}
+
+fn is_hll_command(name: &[u8]) -> bool {
+    matches!(name, b"PFADD" | b"PFCOUNT" | b"PFMERGE" | b"PFDEBUG")
+}
+
+fn validate_hll_command(name: &[u8], args: &[Bytes]) -> R {
+    match name {
+        b"PFADD" => arity(args, args.len() >= 2),
+        b"PFCOUNT" => arity(args, args.len() >= 2),
+        b"PFMERGE" => arity(args, args.len() >= 2),
+        b"PFDEBUG" => {
+            arity(args, args.len() == 3)?;
+            if !matches!(
+                args[1].to_ascii_uppercase().as_slice(),
+                b"GETREG" | b"ENCODING" | b"TODENSE"
+            ) {
+                return Err(format!(
+                    "ERR Unknown PFDEBUG subcommand '{}'",
+                    String::from_utf8_lossy(&args[1])
+                ));
+            }
+            Ok(())
+        }
+        _ => Err("ERR syntax error".into()),
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BitfieldType {
+    signed: bool,
+    width: u8,
+}
+
+#[derive(Clone, Copy)]
+enum BitfieldOp {
+    Get {
+        ty: BitfieldType,
+        offset: u64,
+    },
+    Set {
+        ty: BitfieldType,
+        offset: u64,
+        value: i64,
+        overflow: BitfieldOverflow,
+    },
+    IncrBy {
+        ty: BitfieldType,
+        offset: u64,
+        increment: i64,
+        overflow: BitfieldOverflow,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BitfieldOverflow {
+    Wrap,
+    Sat,
+    Fail,
+}
+
+fn parse_bitfield_type(value: &[u8]) -> Result<BitfieldType, String> {
+    let Some((&sign, width)) = value.split_first() else {
+        return Err("ERR Invalid bitfield type. Use something like i16, u8 or i10.".into());
+    };
+    let signed = match sign.to_ascii_lowercase() {
+        b'i' => true,
+        b'u' => false,
+        _ => {
+            return Err("ERR Invalid bitfield type. Use something like i16, u8 or i10.".into());
+        }
+    };
+    let width = std::str::from_utf8(width)
+        .ok()
+        .and_then(|width| width.parse::<u8>().ok())
+        .filter(|width| {
+            if signed {
+                (1..=64).contains(width)
+            } else {
+                (1..=63).contains(width)
+            }
+        })
+        .ok_or_else(|| {
+            "ERR Invalid bitfield type. Use something like i16, u8 or i10.".to_string()
+        })?;
+    Ok(BitfieldType { signed, width })
+}
+
+fn parse_bitfield_offset(value: &[u8], width: u8) -> Result<u64, String> {
+    let hash_form = value.first() == Some(&b'#');
+    let offset = if hash_form {
+        std::str::from_utf8(&value[1..])
+            .ok()
+            .and_then(|offset| offset.parse::<i64>().ok())
+            .ok_or_else(|| "ERR bit offset is not an integer or out of range".to_string())?
+    } else {
+        int_arg(value)
+            .map_err(|_| "ERR bit offset is not an integer or out of range".to_string())?
+    };
+    if offset < 0 {
+        return Err("ERR bit offset is not an integer or out of range".into());
+    }
+    let offset = if hash_form {
+        offset
+            .checked_mul(i64::from(width))
+            .ok_or_else(|| "ERR bit offset is not an integer or out of range".to_string())?
+    } else {
+        offset
+    };
+    let offset = u64::try_from(offset)
+        .map_err(|_| "ERR bit offset is not an integer or out of range".to_string())?;
+    if offset / 8 >= crate::store::MAX_STRING_LEN as u64 {
+        return Err("ERR bit offset is not an integer or out of range".into());
+    }
+    Ok(offset)
+}
+
+fn parse_bit_offset(value: &[u8]) -> Result<u64, String> {
+    let offset = int_arg(value)
+        .map_err(|_| "ERR bit offset is not an integer or out of range".to_string())?;
+    if offset < 0 || (offset as u64) / 8 >= crate::store::MAX_STRING_LEN as u64 {
+        return Err("ERR bit offset is not an integer or out of range".into());
+    }
+    Ok(offset as u64)
+}
+
+fn parse_bitfield_ops(name: &[u8], args: &[Bytes]) -> Result<Vec<BitfieldOp>, String> {
+    let readonly = name == b"BITFIELD_RO";
+    let mut operations = Vec::new();
+    let mut overflow = BitfieldOverflow::Wrap;
+    let mut index = 2;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"OVERFLOW") {
+            if readonly {
+                return Err("ERR BITFIELD_RO only supports the GET subcommand".into());
+            }
+            let mode = args
+                .get(index + 1)
+                .ok_or_else(|| "ERR syntax error".to_string())?;
+            overflow = if mode.eq_ignore_ascii_case(b"WRAP") {
+                BitfieldOverflow::Wrap
+            } else if mode.eq_ignore_ascii_case(b"SAT") {
+                BitfieldOverflow::Sat
+            } else if mode.eq_ignore_ascii_case(b"FAIL") {
+                BitfieldOverflow::Fail
+            } else {
+                return Err("ERR Invalid OVERFLOW type specified".into());
+            };
+            index += 2;
+            continue;
+        }
+
+        let subcommand = args[index].to_ascii_uppercase();
+        let (operation, value_count) = match subcommand.as_slice() {
+            b"GET" => (0, 2),
+            b"SET" => (1, 3),
+            b"INCRBY" => (2, 3),
+            _ => return Err("ERR syntax error".into()),
+        };
+        if readonly && operation != 0 {
+            return Err("ERR BITFIELD_RO only supports the GET subcommand".into());
+        }
+        if args.len().saturating_sub(index + 1) < value_count {
+            return Err("ERR syntax error".into());
+        }
+        let ty = parse_bitfield_type(&args[index + 1])?;
+        let offset = parse_bitfield_offset(&args[index + 2], ty.width)?;
+        if operation != 0
+            && offset
+                .checked_add(u64::from(ty.width) - 1)
+                .map_or(true, |end| end / 8 >= crate::store::MAX_STRING_LEN as u64)
+        {
+            return Err("ERR bit offset is not an integer or out of range".into());
+        }
+        let op = match operation {
+            0 => BitfieldOp::Get { ty, offset },
+            1 => BitfieldOp::Set {
+                ty,
+                offset,
+                value: int_arg(&args[index + 3])?,
+                overflow,
+            },
+            _ => BitfieldOp::IncrBy {
+                ty,
+                offset,
+                increment: int_arg(&args[index + 3])?,
+                overflow,
+            },
+        };
+        operations.push(op);
+        index += value_count + 1;
+    }
+    Ok(operations)
+}
+
+fn validate_bitmap_command(name: &[u8], args: &[Bytes]) -> R {
+    match name {
+        b"GETBIT" => {
+            arity(args, args.len() == 3)?;
+            parse_bit_offset(&args[2]).map(|_| ())
+        }
+        b"SETBIT" => {
+            arity(args, args.len() == 4)?;
+            parse_bit_offset(&args[2])?;
+            let value = int_arg(&args[3])?;
+            if !(0..=1).contains(&value) {
+                return Err("ERR bit is not an integer or out of range".into());
+            }
+            Ok(())
+        }
+        b"BITCOUNT" => {
+            arity(args, args.len() == 2 || args.len() == 4 || args.len() == 5)?;
+            if args.len() >= 4 {
+                int_arg(&args[2])?;
+                int_arg(&args[3])?;
+            }
+            if args.len() == 5
+                && !args[4].eq_ignore_ascii_case(b"BYTE")
+                && !args[4].eq_ignore_ascii_case(b"BIT")
+            {
+                return Err("ERR syntax error".into());
+            }
+            Ok(())
+        }
+        b"BITPOS" => {
+            arity(args, (3..=6).contains(&args.len()))?;
+            let bit = int_arg(&args[2])?;
+            if !(0..=1).contains(&bit) {
+                return Err("ERR The bit argument must be 1 or 0.".into());
+            }
+            if args.len() >= 4 {
+                int_arg(&args[3])?;
+            }
+            if args.len() >= 5 {
+                int_arg(&args[4])?;
+            }
+            if args.len() == 6
+                && !args[5].eq_ignore_ascii_case(b"BYTE")
+                && !args[5].eq_ignore_ascii_case(b"BIT")
+            {
+                return Err("ERR syntax error".into());
+            }
+            Ok(())
+        }
+        b"BITOP" => {
+            arity(args, args.len() >= 4)?;
+            let op = args[1].to_ascii_uppercase();
+            if !matches!(op.as_slice(), b"AND" | b"OR" | b"XOR" | b"NOT") {
+                return Err("ERR syntax error".into());
+            }
+            if op.as_slice() == b"NOT" && args.len() != 4 {
+                return Err("ERR BITOP NOT must be called with a single source key.".into());
+            }
+            Ok(())
+        }
+        b"BITFIELD" | b"BITFIELD_RO" => {
+            arity(args, args.len() >= 2)?;
+            parse_bitfield_ops(name, args).map(|_| ())
+        }
+        _ => Err("ERR syntax error".into()),
+    }
+}
+
 fn is_collection_scan_command(name: &[u8]) -> bool {
     matches!(name, b"HSCAN" | b"SSCAN" | b"ZSCAN")
 }
@@ -2271,6 +2592,41 @@ fn validate_set_command(name: &[u8], args: &[Bytes]) -> R {
         b"SINTERCARD" => parse_sintercard_args(args).map(|_| ()),
         b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE" => arity(args, args.len() >= 3),
         b"SSCAN" | b"HSCAN" | b"ZSCAN" => parse_collection_scan_args(name, args).map(|_| ()),
+        _ => Err("ERR syntax error".into()),
+    }
+}
+
+fn validate_string_command(name: &[u8], args: &[Bytes], now: Instant) -> R {
+    match name {
+        b"APPEND" | b"GETSET" | b"SETNX" => arity(args, args.len() == 3),
+        b"STRLEN" | b"GETDEL" => arity(args, args.len() == 2),
+        b"GETRANGE" | b"SUBSTR" => {
+            arity(args, args.len() == 4)?;
+            int_arg(&args[2])?;
+            int_arg(&args[3])?;
+            Ok(())
+        }
+        b"SETRANGE" => {
+            arity(args, args.len() == 4)?;
+            if int_arg(&args[2])? < 0 {
+                return Err("ERR offset is out of range".into());
+            }
+            Ok(())
+        }
+        b"GETEX" => parse_getex_options(args, now).map(|_| ()),
+        b"SETEX" | b"PSETEX" => {
+            arity(args, args.len() == 4)?;
+            deadline(
+                now,
+                int_arg(&args[2])?,
+                name == b"PSETEX",
+                if name == b"SETEX" { "setex" } else { "psetex" },
+            )?;
+            Ok(())
+        }
+        b"MSETNX" => arity(args, args.len() >= 3 && args.len() % 2 == 1),
+        b"INCRBYFLOAT" => arity(args, args.len() == 3),
+        b"LCS" => parse_lcs_options(args).map(|_| ()),
         _ => Err("ERR syntax error".into()),
     }
 }
@@ -2378,11 +2734,21 @@ fn deadline(now: Instant, amount: i64, unit_ms: bool, cmd: &str) -> Result<Insta
     now.checked_add(d).ok_or_else(err)
 }
 
+fn absolute_deadline(value: i64, unit_seconds: bool, command: &str) -> Result<Instant, String> {
+    let err = || format!("ERR invalid expire time in '{command}' command");
+    let millis = i128::from(value) * if unit_seconds { 1000 } else { 1 };
+    let unix_ms = u64::try_from(millis.max(1)).map_err(|_| err())?;
+    Ok(clock().instant(unix_ms))
+}
+
 fn store_err(e: StoreError) -> String {
     match e {
         StoreError::NotInteger => NOT_INT.into(),
         StoreError::Overflow => "ERR increment or decrement would overflow".into(),
         StoreError::Oom => "OOM command not allowed when used memory > 'maxmemory'.".into(),
+        StoreError::StringTooLarge => {
+            "ERR string exceeds maximum allowed size (proto-max-bulk-len)".into()
+        }
         StoreError::BusyKey => "BUSYKEY Target key name already exists.".into(),
         StoreError::WrongType => {
             "WRONGTYPE Operation against a key holding the wrong kind of value".into()
@@ -2405,11 +2771,16 @@ fn store_err(e: StoreError) -> String {
     }
 }
 
+const REDIS_RDB_VERSION: u16 = 12;
+
 fn dump_payload(value: &Value, expires_at: Option<u64>) -> Result<Bytes, String> {
+    if let Value::Str(value) = value {
+        return dump_rdb_string(value);
+    }
     let mut out = BytesMut::new();
     out.extend_from_slice(&[1]);
     out.extend_from_slice(&[match value {
-        Value::Str(_) => 0,
+        Value::Str(_) => unreachable!(),
         Value::Hash(_) => 1,
         Value::Set(_) => 5,
         Value::List(_) => 2,
@@ -2424,9 +2795,7 @@ fn dump_payload(value: &Value, expires_at: Option<u64>) -> Result<Bytes, String>
         None => out.extend_from_slice(&[0]),
     }
     match value {
-        Value::Str(value) => {
-            dump_write_bytes(&mut out, value)?;
-        }
+        Value::Str(_) => unreachable!(),
         Value::Hash(fields) => {
             dump_write_count(&mut out, fields.len())?;
             let mut fields: Vec<_> = fields.iter().collect();
@@ -2507,6 +2876,47 @@ fn dump_payload(value: &Value, expires_at: Option<u64>) -> Result<Bytes, String>
     Ok(out.freeze())
 }
 
+fn dump_rdb_string(value: &[u8]) -> Result<Bytes, String> {
+    let mut out = BytesMut::with_capacity(value.len().saturating_add(16));
+    out.extend_from_slice(&[0]);
+    dump_write_rdb_length(&mut out, value.len())?;
+    out.extend_from_slice(value);
+    out.extend_from_slice(&REDIS_RDB_VERSION.to_le_bytes());
+    let checksum = rdb_checksum(&out);
+    out.extend_from_slice(&checksum.to_le_bytes());
+    Ok(out.freeze())
+}
+
+fn dump_write_rdb_length(out: &mut BytesMut, length: usize) -> Result<(), String> {
+    if length < 1 << 6 {
+        out.extend_from_slice(&[length as u8]);
+    } else if length < 1 << 14 {
+        out.extend_from_slice(&[0x40 | (length >> 8) as u8, length as u8]);
+    } else if let Ok(length) = u32::try_from(length) {
+        out.extend_from_slice(&[0x80]);
+        out.extend_from_slice(&length.to_be_bytes());
+    } else {
+        return Err("ERR DUMP payload is too large".into());
+    }
+    Ok(())
+}
+
+fn rdb_checksum(bytes: &[u8]) -> u64 {
+    const POLYNOMIAL: u64 = 0x95ac_9329_ac4b_c9b5;
+    let mut crc = 0u64;
+    for byte in bytes {
+        crc ^= u64::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ POLYNOMIAL
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
 fn dump_write_id(out: &mut BytesMut, id: crate::stream::StreamId) {
     out.extend_from_slice(&id.ms.to_be_bytes());
     out.extend_from_slice(&id.seq.to_be_bytes());
@@ -2541,6 +2951,9 @@ fn dump_checksum(bytes: &[u8]) -> u64 {
 
 fn decode_dump_payload(payload: &[u8]) -> Result<(Value, Option<u64>), String> {
     const INVALID: &str = "ERR DUMP payload version or checksum are wrong";
+    if payload.first() == Some(&0) {
+        return decode_rdb_string_payload(payload);
+    }
     if payload.len() < 12 || payload[0] != 1 {
         return Err(INVALID.into());
     }
@@ -2759,6 +3172,73 @@ fn decode_dump_payload(payload: &[u8]) -> Result<(Value, Option<u64>), String> {
     Ok((value, expires_at))
 }
 
+fn decode_rdb_string_payload(payload: &[u8]) -> Result<(Value, Option<u64>), String> {
+    const INVALID: &str = "ERR DUMP payload version or checksum are wrong";
+    if payload.len() < 12 || payload[0] != 0 {
+        return Err(INVALID.into());
+    }
+    let checksum_at = payload.len() - 8;
+    let version_at = checksum_at.checked_sub(2).ok_or(INVALID)?;
+    let version = u16::from_le_bytes(
+        payload[version_at..checksum_at]
+            .try_into()
+            .map_err(|_| INVALID.to_string())?,
+    );
+    let expected = u64::from_le_bytes(
+        payload[checksum_at..]
+            .try_into()
+            .map_err(|_| INVALID.to_string())?,
+    );
+    if version == 0
+        || version > REDIS_RDB_VERSION
+        || rdb_checksum(&payload[..checksum_at]) != expected
+    {
+        return Err(INVALID.into());
+    }
+    let (value, consumed) = rdb_read_string(&payload[1..version_at])?;
+    if consumed != version_at - 1 {
+        return Err(INVALID.into());
+    }
+    Ok((Value::Str(value), None))
+}
+
+fn rdb_read_string(data: &[u8]) -> Result<(Bytes, usize), String> {
+    const INVALID: &str = "ERR DUMP payload version or checksum are wrong";
+    let first = *data.first().ok_or(INVALID)?;
+    let (length, header_len): (usize, usize) = match first >> 6 {
+        0 => (usize::from(first & 0x3f), 1),
+        1 => {
+            let second = *data.get(1).ok_or(INVALID)?;
+            ((usize::from(first & 0x3f) << 8) | usize::from(second), 2)
+        }
+        2 => match first {
+            0x80 => {
+                let length = u32::from_be_bytes(
+                    data.get(1..5)
+                        .ok_or(INVALID)?
+                        .try_into()
+                        .map_err(|_| INVALID.to_string())?,
+                );
+                (length as usize, 5)
+            }
+            0x81 => {
+                let length = u64::from_le_bytes(
+                    data.get(1..9)
+                        .ok_or(INVALID)?
+                        .try_into()
+                        .map_err(|_| INVALID.to_string())?,
+                );
+                (usize::try_from(length).map_err(|_| INVALID.to_string())?, 9)
+            }
+            _ => return Err(INVALID.into()),
+        },
+        _ => return Err(INVALID.into()),
+    };
+    let end = header_len.checked_add(length).ok_or(INVALID)?;
+    let value = data.get(header_len..end).ok_or(INVALID)?;
+    Ok((Bytes::copy_from_slice(value), end))
+}
+
 struct DumpReader<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -2806,19 +3286,42 @@ fn parse_set_options(a: &[Bytes], now: Instant) -> Result<(SetOpts, bool), Strin
     arity(a, a.len() >= 3)?;
     let mut opts = SetOpts::default();
     let mut get = false;
+    let mut condition_seen = false;
+    let mut expiry_seen = false;
+    let mut keep_ttl_seen = false;
     let mut i = 3;
     let syntax = || "ERR syntax error".to_string();
     while i < a.len() {
         let mut option = a[i].to_vec();
         option.make_ascii_uppercase();
         match &option[..] {
-            b"NX" if opts.cond == Cond::Always => opts.cond = Cond::Nx,
-            b"XX" if opts.cond == Cond::Always => opts.cond = Cond::Xx,
+            b"NX" if !condition_seen => {
+                opts.cond = Cond::Nx;
+                condition_seen = true;
+            }
+            b"XX" if !condition_seen => {
+                opts.cond = Cond::Xx;
+                condition_seen = true;
+            }
             b"GET" => get = true,
-            b"KEEPTTL" if opts.expires_at.is_none() => opts.keep_ttl = true,
-            b"EX" | b"PX" if opts.expires_at.is_none() && !opts.keep_ttl => {
+            b"KEEPTTL" if !expiry_seen && !keep_ttl_seen => {
+                opts.keep_ttl = true;
+                keep_ttl_seen = true;
+            }
+            b"EX" | b"PX" if !expiry_seen && !keep_ttl_seen => {
                 let value = a.get(i + 1).ok_or_else(syntax)?;
                 opts.expires_at = Some(deadline(now, int_arg(value)?, option[0] == b'P', "set")?);
+                expiry_seen = true;
+                i += 1;
+            }
+            b"EXAT" | b"PXAT" if !expiry_seen && !keep_ttl_seen => {
+                let value = a.get(i + 1).ok_or_else(syntax)?;
+                opts.expires_at = Some(absolute_deadline(
+                    int_arg(value)?,
+                    option.as_slice() == b"EXAT",
+                    "set",
+                )?);
+                expiry_seen = true;
                 i += 1;
             }
             _ => return Err(syntax()),
@@ -2826,6 +3329,794 @@ fn parse_set_options(a: &[Bytes], now: Instant) -> Result<(SetOpts, bool), Strin
         i += 1;
     }
     Ok((opts, get))
+}
+
+#[derive(Clone, Copy)]
+enum GetExAction {
+    None,
+    ExpireAt(Instant),
+    Persist,
+}
+
+fn parse_getex_options(args: &[Bytes], now: Instant) -> Result<GetExAction, String> {
+    arity(args, args.len() >= 2)?;
+    if args.len() == 2 {
+        return Ok(GetExAction::None);
+    }
+    if args.len() == 3 && args[2].eq_ignore_ascii_case(b"PERSIST") {
+        return Ok(GetExAction::Persist);
+    }
+    if args.len() != 4 {
+        return Err("ERR syntax error".into());
+    }
+    let option = args[2].to_ascii_uppercase();
+    let at = match option.as_slice() {
+        b"EX" | b"PX" => deadline(now, int_arg(&args[3])?, option.as_slice() == b"PX", "getex")?,
+        b"EXAT" | b"PXAT" => {
+            absolute_deadline(int_arg(&args[3])?, option.as_slice() == b"EXAT", "getex")?
+        }
+        _ => return Err("ERR syntax error".into()),
+    };
+    Ok(GetExAction::ExpireAt(at))
+}
+
+#[derive(Clone, Copy)]
+struct LcsOptions {
+    len: bool,
+    idx: bool,
+    min_match_len: usize,
+    with_match_len: bool,
+}
+
+fn parse_lcs_options(args: &[Bytes]) -> Result<LcsOptions, String> {
+    arity(args, args.len() >= 3)?;
+    let mut options = LcsOptions {
+        len: false,
+        idx: false,
+        min_match_len: 0,
+        with_match_len: false,
+    };
+    let mut index = 3;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"LEN") {
+            options.len = true;
+        } else if args[index].eq_ignore_ascii_case(b"IDX") {
+            options.idx = true;
+        } else if args[index].eq_ignore_ascii_case(b"WITHMATCHLEN") {
+            options.with_match_len = true;
+        } else if args[index].eq_ignore_ascii_case(b"MINMATCHLEN") {
+            let value = args.get(index + 1).ok_or("ERR syntax error")?;
+            options.min_match_len = int_arg(value)?.max(0) as usize;
+            index += 1;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+        index += 1;
+    }
+    if options.len && options.idx {
+        return Err("ERR If you want both the length and indexes, please just use IDX.".into());
+    }
+    Ok(options)
+}
+
+fn string_range_bounds(start: i64, stop: i64, length: usize) -> Option<(usize, usize)> {
+    let length = i64::try_from(length).ok()?;
+    if length == 0 {
+        return None;
+    }
+    let start = if start < 0 {
+        length.saturating_add(start)
+    } else {
+        start
+    }
+    .max(0);
+    let stop = if stop < 0 {
+        length.saturating_add(stop)
+    } else {
+        stop
+    }
+    .min(length - 1);
+    if start >= length || start > stop {
+        return None;
+    }
+    Some((start as usize, stop as usize + 1))
+}
+
+fn execute_string_command(
+    name: &[u8],
+    args: &[Bytes],
+    txn: &mut Txn<'_>,
+    now: Instant,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    match name {
+        b"APPEND" => {
+            arity(args, args.len() == 3)?;
+            let old = txn.get_checked(&args[1], now).map_err(store_err)?;
+            let offset = old.as_ref().map_or(0, |value| value.len());
+            let length = txn
+                .set_range(&args[1], offset, &args[2], now)
+                .map_err(store_err)?;
+            resp::int(out, length as i64);
+        }
+        b"STRLEN" => {
+            arity(args, args.len() == 2)?;
+            let value = txn.get_checked(&args[1], now).map_err(store_err)?;
+            resp::int(out, value.map_or(0, |value| value.len()) as i64);
+        }
+        b"GETRANGE" | b"SUBSTR" => {
+            arity(args, args.len() == 4)?;
+            let value = txn
+                .get_checked(&args[1], now)
+                .map_err(store_err)?
+                .unwrap_or_default();
+            match string_range_bounds(int_arg(&args[2])?, int_arg(&args[3])?, value.len()) {
+                Some((start, end)) => resp::bulk(out, &value[start..end]),
+                None => resp::bulk(out, b""),
+            }
+        }
+        b"SETRANGE" => {
+            arity(args, args.len() == 4)?;
+            let offset = int_arg(&args[2])?;
+            if offset < 0 {
+                return Err("ERR offset is out of range".into());
+            }
+            let length = txn
+                .set_range(&args[1], offset as usize, &args[3], now)
+                .map_err(store_err)?;
+            resp::int(out, length as i64);
+        }
+        b"GETSET" => {
+            arity(args, args.len() == 3)?;
+            let old = txn.get_checked(&args[1], now).map_err(store_err)?;
+            txn.set(args[1].clone(), args[2].clone(), SetOpts::default(), now)
+                .map_err(store_err)?;
+            match old {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        b"GETDEL" => {
+            arity(args, args.len() == 2)?;
+            let old = txn.get_checked(&args[1], now).map_err(store_err)?;
+            if old.is_some() {
+                txn.del(&args[1..2], now);
+            }
+            match old {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        b"GETEX" => {
+            let action = parse_getex_options(args, now)?;
+            let value = txn.get_checked(&args[1], now).map_err(store_err)?;
+            if value.is_some() {
+                match action {
+                    GetExAction::None => {}
+                    GetExAction::ExpireAt(at) => {
+                        txn.expire_at(&args[1], at, now);
+                    }
+                    GetExAction::Persist => {
+                        txn.persist(&args[1], now);
+                    }
+                }
+            }
+            match value {
+                Some(value) => resp::bulk(out, &value),
+                None => resp::null(out),
+            }
+        }
+        b"SETNX" => {
+            arity(args, args.len() == 3)?;
+            let (ok, _) = txn
+                .set(
+                    args[1].clone(),
+                    args[2].clone(),
+                    SetOpts {
+                        cond: Cond::Nx,
+                        ..SetOpts::default()
+                    },
+                    now,
+                )
+                .map_err(store_err)?;
+            resp::int(out, if ok { 1 } else { 0 });
+        }
+        b"SETEX" | b"PSETEX" => {
+            arity(args, args.len() == 4)?;
+            let seconds = name == b"SETEX";
+            let expires_at = deadline(
+                now,
+                int_arg(&args[2])?,
+                !seconds,
+                if seconds { "setex" } else { "psetex" },
+            )?;
+            txn.set(
+                args[1].clone(),
+                args[3].clone(),
+                SetOpts {
+                    expires_at: Some(expires_at),
+                    ..SetOpts::default()
+                },
+                now,
+            )
+            .map_err(store_err)?;
+            resp::simple(out, "OK");
+        }
+        b"MSETNX" => {
+            arity(args, args.len() >= 3 && args.len() % 2 == 1)?;
+            let pairs = args[1..]
+                .chunks(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect();
+            let ok = txn.msetnx(pairs, now).map_err(store_err)?;
+            resp::int(out, if ok { 1 } else { 0 });
+        }
+        b"INCRBYFLOAT" => {
+            arity(args, args.len() == 3)?;
+            let current = txn
+                .get_checked(&args[1], now)
+                .map_err(store_err)?
+                .unwrap_or_else(|| Bytes::from_static(b"0"));
+            let value =
+                crate::float::increment(&current, &args[2]).map_err(|error| match error {
+                    crate::float::Error::Invalid => "ERR value is not a valid float",
+                    crate::float::Error::NonFinite => "ERR increment would produce NaN or Infinity",
+                    crate::float::Error::Formatting => "ERR value is not a valid float",
+                })?;
+            txn.set(
+                args[1].clone(),
+                Bytes::copy_from_slice(&value),
+                SetOpts {
+                    keep_ttl: true,
+                    ..SetOpts::default()
+                },
+                now,
+            )
+            .map_err(store_err)?;
+            resp::bulk(out, &value);
+        }
+        b"LCS" => {
+            let options = parse_lcs_options(args)?;
+            let get_value = |txn: &mut Txn<'_>, key: &[u8]| {
+                txn.get_checked(key, now)
+                    .map(|value| value.unwrap_or_default())
+                    .map_err(|error| match error {
+                        StoreError::WrongType => {
+                            "ERR The specified keys must contain string values".into()
+                        }
+                        error => store_err(error),
+                    })
+            };
+            let first = get_value(txn, &args[1])?;
+            let second = get_value(txn, &args[2])?;
+            let computed = crate::lcs::compute(&first, &second, options.idx || !options.len)
+                .map_err(|error| match error {
+                    crate::lcs::Error::TooLong => "ERR String too long for LCS",
+                    crate::lcs::Error::TooMuchMemory => {
+                        "ERR Insufficient memory, transient memory for LCS exceeds proto-max-bulk-len"
+                    }
+                    crate::lcs::Error::Allocation => {
+                        "ERR Insufficient memory, failed allocating transient memory for LCS"
+                    }
+                })?;
+            if options.idx {
+                resp::map_len(out, 2);
+                resp::bulk(out, b"matches");
+                let matches = computed
+                    .matches
+                    .iter()
+                    .filter(|item| item.len >= options.min_match_len)
+                    .collect::<Vec<_>>();
+                resp::array_len(out, matches.len());
+                for item in matches {
+                    resp::array_len(out, if options.with_match_len { 3 } else { 2 });
+                    resp::array_len(out, 2);
+                    resp::int(out, item.a_start as i64);
+                    resp::int(out, item.a_end as i64);
+                    resp::array_len(out, 2);
+                    resp::int(out, item.b_start as i64);
+                    resp::int(out, item.b_end as i64);
+                    if options.with_match_len {
+                        resp::int(out, item.len as i64);
+                    }
+                }
+                resp::bulk(out, b"len");
+                resp::int(out, computed.length as i64);
+            } else if options.len {
+                resp::int(out, computed.length as i64);
+            } else {
+                resp::bulk(out, &computed.value);
+            }
+        }
+        _ => return Err("ERR syntax error".into()),
+    }
+    Ok(())
+}
+
+fn normalize_bitmap_range(start: i64, end: i64, total: usize) -> Option<(usize, usize)> {
+    if total == 0 {
+        return None;
+    }
+    let total = i128::try_from(total).ok()?;
+    let mut start = i128::from(start);
+    let mut end = i128::from(end);
+    if start < 0 {
+        start += total;
+    }
+    if end < 0 {
+        end += total;
+    }
+    start = start.max(0);
+    end = end.max(0).min(total - 1);
+    if start > end || start >= total {
+        return None;
+    }
+    Some((usize::try_from(start).ok()?, usize::try_from(end).ok()?))
+}
+
+fn bitfield_raw(
+    data: &[u8],
+    overlay: &std::collections::BTreeMap<usize, u8>,
+    offset: u64,
+    width: u8,
+) -> u64 {
+    let mut value = 0u64;
+    for index in 0..u64::from(width) {
+        let position = offset + index;
+        let byte_index = (position / 8) as usize;
+        let byte = overlay
+            .get(&byte_index)
+            .copied()
+            .or_else(|| data.get(byte_index).copied())
+            .unwrap_or(0);
+        let bit = (byte >> (7 - (position % 8) as u8)) & 1;
+        value = (value << 1) | u64::from(bit);
+    }
+    value
+}
+
+fn bitfield_value(raw: u64, ty: BitfieldType) -> i64 {
+    if ty.signed {
+        crate::bitmap::signed_value(raw, ty.width)
+    } else {
+        raw as i64
+    }
+}
+
+fn bitfield_result(
+    value: i128,
+    ty: BitfieldType,
+    overflow: BitfieldOverflow,
+) -> Option<(u64, i64)> {
+    let (minimum, maximum) = if ty.signed {
+        let maximum = (1i128 << (ty.width - 1)) - 1;
+        (-maximum - 1, maximum)
+    } else {
+        (0, (1i128 << ty.width) - 1)
+    };
+    let value = if value < minimum || value > maximum {
+        match overflow {
+            BitfieldOverflow::Fail => return None,
+            BitfieldOverflow::Sat => value.clamp(minimum, maximum),
+            BitfieldOverflow::Wrap => {
+                let modulus = 1i128 << ty.width;
+                let raw = value.rem_euclid(modulus) as u64;
+                let signed = crate::bitmap::signed_value(raw, ty.width);
+                return Some((raw, if ty.signed { signed } else { raw as i64 }));
+            }
+        }
+    } else {
+        value
+    };
+    let raw = (value as u64)
+        & if ty.width == 64 {
+            u64::MAX
+        } else {
+            (1u64 << ty.width) - 1
+        };
+    Some((raw, if ty.signed { value as i64 } else { raw as i64 }))
+}
+
+fn execute_bitmap_command(
+    name: &[u8],
+    args: &[Bytes],
+    txn: &mut Txn<'_>,
+    now: Instant,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    match name {
+        b"GETBIT" => {
+            let offset = parse_bit_offset(&args[2])?;
+            let value = txn
+                .get_checked(&args[1], now)
+                .map_err(store_err)?
+                .map_or(0, |data| crate::bitmap::get_bit(&data, offset));
+            resp::int(out, i64::from(value));
+        }
+        b"SETBIT" => {
+            let offset = parse_bit_offset(&args[2])?;
+            let value = int_arg(&args[3])? as u8;
+            let old = txn.get_checked(&args[1], now).map_err(store_err)?;
+            let data = old.as_deref().unwrap_or_default();
+            let old_bit = crate::bitmap::get_bit(data, offset);
+            let byte_index = (offset / 8) as usize;
+            if byte_index >= data.len() || old_bit != value {
+                let mut byte = [data.get(byte_index).copied().unwrap_or(0)];
+                crate::bitmap::set_bit(&mut byte, offset % 8, value);
+                txn.set_range(&args[1], byte_index, &byte, now)
+                    .map_err(store_err)?;
+            }
+            resp::int(out, i64::from(old_bit));
+        }
+        b"BITCOUNT" => {
+            let data = txn
+                .get_checked(&args[1], now)
+                .map_err(store_err)?
+                .unwrap_or_default();
+            let count = if args.len() == 2 {
+                crate::bitmap::count_bytes(&data)
+            } else {
+                let bit_mode = args.len() == 5 && args[4].eq_ignore_ascii_case(b"BIT");
+                let total = if bit_mode {
+                    data.len().saturating_mul(8)
+                } else {
+                    data.len()
+                };
+                normalize_bitmap_range(int_arg(&args[2])?, int_arg(&args[3])?, total).map_or(
+                    0,
+                    |(start, end)| {
+                        if bit_mode {
+                            crate::bitmap::count_bits(&data, start as u64, end as u64)
+                        } else {
+                            crate::bitmap::count_bytes(&data[start..=end])
+                        }
+                    },
+                )
+            };
+            resp::int(out, count as i64);
+        }
+        b"BITPOS" => {
+            let bit = int_arg(&args[2])? as u8;
+            let value = txn.get_checked(&args[1], now).map_err(store_err)?;
+            let Some(data) = value else {
+                resp::int(out, if bit == 0 { 0 } else { -1 });
+                return Ok(());
+            };
+            let bit_mode = args.len() == 6 && args[5].eq_ignore_ascii_case(b"BIT");
+            let units = if bit_mode {
+                data.len().saturating_mul(8)
+            } else {
+                data.len()
+            };
+            let start = if args.len() >= 4 {
+                int_arg(&args[3])?
+            } else {
+                0
+            };
+            let end_given = args.len() >= 5;
+            let end = if end_given {
+                int_arg(&args[4])?
+            } else {
+                i64::try_from(units).unwrap_or(i64::MAX) - 1
+            };
+            let range = normalize_bitmap_range(start, end, units);
+            let found = range.and_then(|(start, end)| {
+                let (start_bit, end_bit) = if bit_mode {
+                    (start as u64, end as u64)
+                } else {
+                    (start as u64 * 8, end as u64 * 8 + 7)
+                };
+                crate::bitmap::find_bit_in_range(&data, start_bit, end_bit, bit)
+                    .map(|offset| offset as i64)
+            });
+            let result = found.unwrap_or_else(|| {
+                if range.is_some() && !end_given && bit == 0 && units > 0 {
+                    (data.len() * 8) as i64
+                } else {
+                    -1
+                }
+            });
+            resp::int(out, result);
+        }
+        b"BITOP" => {
+            let op = args[1].to_ascii_uppercase();
+            let mut sources = Vec::with_capacity(args.len() - 3);
+            for key in &args[3..] {
+                sources.push(
+                    txn.get_checked(key, now)
+                        .map_err(store_err)?
+                        .unwrap_or_default(),
+                );
+            }
+            let length = sources.iter().map(Bytes::len).max().unwrap_or(0);
+            if length == 0 {
+                txn.del(&[args[2].clone()], now);
+            } else {
+                let mut output = vec![0; length];
+                for (index, byte) in output.iter_mut().enumerate() {
+                    *byte = match op.as_slice() {
+                        b"NOT" => !sources[0].get(index).copied().unwrap_or(0),
+                        b"AND" => sources.iter().fold(0xff, |value, source| {
+                            value & source.get(index).copied().unwrap_or(0)
+                        }),
+                        b"OR" => sources.iter().fold(0, |value, source| {
+                            value | source.get(index).copied().unwrap_or(0)
+                        }),
+                        _ => sources.iter().fold(0, |value, source| {
+                            value ^ source.get(index).copied().unwrap_or(0)
+                        }),
+                    };
+                }
+                txn.set(
+                    args[2].clone(),
+                    Bytes::from(output),
+                    SetOpts::default(),
+                    now,
+                )
+                .map_err(store_err)?;
+            }
+            resp::int(out, length as i64);
+        }
+        b"BITFIELD" | b"BITFIELD_RO" => {
+            let operations = parse_bitfield_ops(name, args)?;
+            let data = txn
+                .get_checked(&args[1], now)
+                .map_err(store_err)?
+                .unwrap_or_default();
+            let mut overlay = std::collections::BTreeMap::new();
+            let mut ranges = Vec::<(usize, Bytes)>::new();
+            let mut replies = Vec::<Option<i64>>::with_capacity(operations.len());
+            for operation in operations {
+                match operation {
+                    BitfieldOp::Get { ty, offset } => {
+                        replies.push(Some(bitfield_value(
+                            bitfield_raw(&data, &overlay, offset, ty.width),
+                            ty,
+                        )));
+                    }
+                    BitfieldOp::Set {
+                        ty,
+                        offset,
+                        value,
+                        overflow,
+                    } => {
+                        let old = bitfield_raw(&data, &overlay, offset, ty.width);
+                        let Some((new, _)) = bitfield_result(i128::from(value), ty, overflow)
+                        else {
+                            replies.push(None);
+                            continue;
+                        };
+                        replies.push(Some(bitfield_value(old, ty)));
+                        let start = (offset / 8) as usize;
+                        let end = ((offset + u64::from(ty.width) - 1) / 8) as usize;
+                        let mut span = (start..=end)
+                            .map(|index| {
+                                overlay
+                                    .get(&index)
+                                    .copied()
+                                    .or_else(|| data.get(index).copied())
+                                    .unwrap_or(0)
+                            })
+                            .collect::<Vec<_>>();
+                        crate::bitmap::write_bits(
+                            &mut span,
+                            offset - start as u64 * 8,
+                            ty.width,
+                            new,
+                        );
+                        let changed = (start..=end).any(|index| {
+                            span[index - start]
+                                != overlay
+                                    .get(&index)
+                                    .copied()
+                                    .or_else(|| data.get(index).copied())
+                                    .unwrap_or(0)
+                        });
+                        for (index, byte) in (start..=end).zip(span.iter().copied()) {
+                            overlay.insert(index, byte);
+                        }
+                        if changed || end >= data.len() {
+                            ranges.push((start, Bytes::from(span)));
+                        }
+                    }
+                    BitfieldOp::IncrBy {
+                        ty,
+                        offset,
+                        increment,
+                        overflow,
+                    } => {
+                        let old = bitfield_raw(&data, &overlay, offset, ty.width);
+                        let old_value = if ty.signed {
+                            i128::from(crate::bitmap::signed_value(old, ty.width))
+                        } else {
+                            i128::from(old)
+                        };
+                        let Some((new, result)) =
+                            bitfield_result(old_value + i128::from(increment), ty, overflow)
+                        else {
+                            replies.push(None);
+                            continue;
+                        };
+                        replies.push(Some(result));
+                        let start = (offset / 8) as usize;
+                        let end = ((offset + u64::from(ty.width) - 1) / 8) as usize;
+                        let mut span = (start..=end)
+                            .map(|index| {
+                                overlay
+                                    .get(&index)
+                                    .copied()
+                                    .or_else(|| data.get(index).copied())
+                                    .unwrap_or(0)
+                            })
+                            .collect::<Vec<_>>();
+                        crate::bitmap::write_bits(
+                            &mut span,
+                            offset - start as u64 * 8,
+                            ty.width,
+                            new,
+                        );
+                        let changed = (start..=end).any(|index| {
+                            span[index - start]
+                                != overlay
+                                    .get(&index)
+                                    .copied()
+                                    .or_else(|| data.get(index).copied())
+                                    .unwrap_or(0)
+                        });
+                        for (index, byte) in (start..=end).zip(span.iter().copied()) {
+                            overlay.insert(index, byte);
+                        }
+                        if changed || end >= data.len() {
+                            ranges.push((start, Bytes::from(span)));
+                        }
+                    }
+                }
+            }
+            if !ranges.is_empty() {
+                txn.set_ranges(&args[1], &ranges, now).map_err(store_err)?;
+            }
+            resp::array_len(out, replies.len());
+            for reply in replies {
+                match reply {
+                    Some(value) => resp::int(out, value),
+                    None => resp::null(out),
+                }
+            }
+        }
+        _ => return Err("ERR syntax error".into()),
+    }
+    Ok(())
+}
+
+fn hll_error(error: crate::hll::Error) -> String {
+    match error {
+        crate::hll::Error::WrongType => {
+            "WRONGTYPE Key is not a valid HyperLogLog string value.".into()
+        }
+        crate::hll::Error::InvalidObject => "INVALIDOBJ Corrupted HLL object detected".into(),
+    }
+}
+
+fn execute_hll_command(
+    name: &[u8],
+    args: &[Bytes],
+    txn: &mut Txn<'_>,
+    now: Instant,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    match name {
+        b"PFADD" => {
+            let changed = txn
+                .pfadd(&args[1], &args[2..], now)
+                .map_err(store_err)?
+                .map_err(hll_error)?;
+            resp::int(out, i64::from(changed));
+        }
+        b"PFCOUNT" => {
+            let mut values = Vec::with_capacity(args.len() - 1);
+            for key in &args[1..] {
+                values.push(txn.get_checked(key, now).map_err(store_err)?);
+            }
+            let count = if values.len() == 1 {
+                match values[0].as_deref() {
+                    Some(value) => {
+                        let (count, cached) = crate::hll::cardinality(value).map_err(hll_error)?;
+                        if let Some(cached) = cached {
+                            txn.cache_string(&args[1], cached, now).map_err(store_err)?;
+                        }
+                        count
+                    }
+                    None => 0,
+                }
+            } else {
+                crate::hll::union_cardinality(&values).map_err(hll_error)?
+            };
+            resp::int(out, count.min(i64::MAX as u64) as i64);
+        }
+        b"PFMERGE" => {
+            let mut values = Vec::with_capacity(args.len() - 1);
+            for key in &args[1..] {
+                values.push(txn.get_checked(key, now).map_err(store_err)?);
+            }
+            let inputs = values
+                .iter()
+                .map(|value| value.as_deref())
+                .collect::<Vec<_>>();
+            let (value, changed, created) =
+                crate::hll::merge(&inputs, values[0].as_deref()).map_err(hll_error)?;
+            if changed {
+                txn.set(
+                    args[1].clone(),
+                    value,
+                    SetOpts {
+                        keep_ttl: !created,
+                        ..SetOpts::default()
+                    },
+                    now,
+                )
+                .map_err(store_err)?;
+            }
+            resp::simple(out, "OK");
+        }
+        b"PFDEBUG" => {
+            let subcommand = args[1].to_ascii_uppercase();
+            let value = txn
+                .get_checked(&args[2], now)
+                .map_err(store_err)?
+                .ok_or_else(|| "ERR The specified key does not exist".to_string())?;
+            match subcommand.as_slice() {
+                b"ENCODING" => {
+                    let encoding = crate::hll::encoding(&value).map_err(hll_error)?;
+                    resp::simple(
+                        out,
+                        match encoding {
+                            crate::hll::Encoding::Dense => "dense",
+                            crate::hll::Encoding::Sparse => "sparse",
+                        },
+                    );
+                }
+                b"TODENSE" => {
+                    let (dense, changed) = crate::hll::to_dense(&value).map_err(hll_error)?;
+                    if changed {
+                        txn.set(
+                            args[2].clone(),
+                            dense,
+                            SetOpts {
+                                keep_ttl: true,
+                                ..SetOpts::default()
+                            },
+                            now,
+                        )
+                        .map_err(store_err)?;
+                    }
+                    resp::int(out, i64::from(changed));
+                }
+                b"GETREG" => {
+                    let (dense, changed) = crate::hll::to_dense(&value).map_err(hll_error)?;
+                    if changed {
+                        txn.set(
+                            args[2].clone(),
+                            dense.clone(),
+                            SetOpts {
+                                keep_ttl: true,
+                                ..SetOpts::default()
+                            },
+                            now,
+                        )
+                        .map_err(store_err)?;
+                    }
+                    let registers = crate::hll::registers(&dense).map_err(hll_error)?;
+                    resp::array_len(out, registers.len());
+                    for value in registers {
+                        resp::int(out, i64::from(value));
+                    }
+                }
+                _ => return Err("ERR syntax error".into()),
+            }
+        }
+        _ => return Err("ERR syntax error".into()),
+    }
+    Ok(())
 }
 
 struct ScanArgs {
@@ -2995,6 +4286,22 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
                 | b"INCRBY"
                 | b"DECRBY"
                 | b"MSET"
+                | b"APPEND"
+                | b"SETRANGE"
+                | b"GETSET"
+                | b"GETDEL"
+                | b"GETEX"
+                | b"SETNX"
+                | b"SETEX"
+                | b"PSETEX"
+                | b"MSETNX"
+                | b"INCRBYFLOAT"
+                | b"SETBIT"
+                | b"BITFIELD"
+                | b"BITOP"
+                | b"PFADD"
+                | b"PFMERGE"
+                | b"PFDEBUG"
                 | b"HSET"
                 | b"HSETNX"
                 | b"HDEL"
@@ -3087,9 +4394,19 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
     if is_collection_scan_command(name) {
         return parse_collection_scan_args(name, a).map(|_| ());
     }
+    if is_string_command(name) {
+        return validate_string_command(name, a, cx.now);
+    }
+    if is_bitmap_command(name) {
+        return validate_bitmap_command(name, a);
+    }
+    if is_hll_command(name) {
+        return validate_hll_command(name, a);
+    }
     match name {
         b"PING" => arity(a, a.len() <= 2),
         b"ECHO" => arity(a, a.len() == 2),
+        b"SET" => parse_set_options(a, cx.now).map(|_| ()),
         b"GET" | b"INCR" | b"DECR" | b"TTL" | b"PTTL" | b"PERSIST" => arity(a, a.len() == 2),
         b"TYPE" | b"HLEN" | b"HGETALL" | b"HKEYS" | b"HVALS" => arity(a, a.len() == 2),
         b"LLEN" => arity(a, a.len() == 2),
@@ -3141,7 +4458,6 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
             float_arg(&a[3])?;
             Ok(())
         }
-        b"SET" => parse_set_options(a, cx.now).map(|_| ()),
         b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => arity(a, a.len() >= 2),
         b"INCRBY" | b"DECRBY" => {
             arity(a, a.len() == 3)?;
@@ -3361,7 +4677,22 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
                 (Vec::new(), false)
             }
         }
-        b"MSET" => (a[1..].iter().step_by(2).cloned().collect(), false),
+        b"MSET" | b"MSETNX" => (
+            a.get(1..)
+                .unwrap_or_default()
+                .iter()
+                .step_by(2)
+                .cloned()
+                .collect(),
+            false,
+        ),
+        b"LCS" => (
+            a.get(1..3).map_or_else(Vec::new, |keys| keys.to_vec()),
+            false,
+        ),
+        b"BITOP" => (a.get(2..).unwrap_or_default().to_vec(), false),
+        b"PFCOUNT" | b"PFMERGE" => (a.get(1..).unwrap_or_default().to_vec(), false),
+        b"PFDEBUG" => (a.get(2).cloned().into_iter().collect(), false),
         b"SINTER" | b"SUNION" | b"SDIFF" => (a[1..].to_vec(), false),
         b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE" => (a[1..].to_vec(), false),
         b"SINTERCARD" => {
@@ -3395,7 +4726,10 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
         | b"XPENDING" | b"XCLAIM" | b"XAUTOCLAIM" => {
             (a.get(1).cloned().into_iter().collect(), false)
         }
-        b"SET" | b"GET" | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"PEXPIRE"
+        b"SET" | b"GET" | b"APPEND" | b"STRLEN" | b"GETRANGE" | b"SUBSTR" | b"SETRANGE"
+        | b"GETSET" | b"GETDEL" | b"GETEX" | b"SETNX" | b"SETEX" | b"PSETEX" | b"INCRBYFLOAT"
+        | b"INCR" | b"DECR" | b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"GETBIT" | b"SETBIT"
+        | b"BITCOUNT" | b"BITPOS" | b"BITFIELD" | b"BITFIELD_RO" | b"PFADD" | b"PEXPIRE"
         | b"PERSIST" | b"TTL" | b"PTTL" | b"TYPE" | b"HSET" | b"HSETNX" | b"HGET" | b"HMGET"
         | b"HDEL" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS" | b"HVALS" | b"HSTRLEN"
         | b"HINCRBY" | b"HINCRBYFLOAT" | b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP"
@@ -3422,7 +4756,9 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
                 (Vec::new(), false)
             }
         }
-        b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => (a[1..].to_vec(), false),
+        b"DEL" | b"UNLINK" | b"EXISTS" | b"MGET" => {
+            (a.get(1..).unwrap_or_default().to_vec(), false)
+        }
         b"WATCH" => (a[1..].to_vec(), false),
         b"MIGRATE" => match a.get(3) {
             Some(key) if !key.is_empty() => (vec![key.clone()], false),
@@ -5604,6 +6940,22 @@ fn execute_txn_command(
                 | b"INCRBY"
                 | b"DECRBY"
                 | b"MSET"
+                | b"APPEND"
+                | b"SETRANGE"
+                | b"GETSET"
+                | b"GETDEL"
+                | b"GETEX"
+                | b"SETNX"
+                | b"SETEX"
+                | b"PSETEX"
+                | b"MSETNX"
+                | b"INCRBYFLOAT"
+                | b"SETBIT"
+                | b"BITFIELD"
+                | b"BITOP"
+                | b"PFADD"
+                | b"PFMERGE"
+                | b"PFDEBUG"
                 | b"HSET"
                 | b"HSETNX"
                 | b"HDEL"
@@ -5661,6 +7013,15 @@ fn execute_txn_command(
             name,
             b"GET"
                 | b"MGET"
+                | b"STRLEN"
+                | b"GETRANGE"
+                | b"SUBSTR"
+                | b"LCS"
+                | b"GETBIT"
+                | b"BITCOUNT"
+                | b"BITPOS"
+                | b"BITFIELD_RO"
+                | b"PFCOUNT"
                 | b"EXISTS"
                 | b"TTL"
                 | b"PTTL"
@@ -5725,6 +7086,15 @@ fn execute_txn_command(
     }
     if is_set_command(name) {
         return execute_set_command(name, a, txn, now, out);
+    }
+    if is_string_command(name) {
+        return execute_string_command(name, a, txn, now, out);
+    }
+    if is_bitmap_command(name) {
+        return execute_bitmap_command(name, a, txn, now, out);
+    }
+    if is_hll_command(name) {
+        return execute_hll_command(name, a, txn, now, out);
     }
     match name {
         b"PING" => {
@@ -5880,13 +7250,23 @@ fn execute_txn_command(
         }
         b"SET" => {
             let (opts, get) = parse_set_options(a, now)?;
-            let (ok, old) = txn
+            let old = if get {
+                txn.get_checked(&a[1], now).map_err(store_err)?
+            } else {
+                None
+            };
+            let (ok, _) = txn
                 .set(a[1].clone(), a[2].clone(), opts, now)
                 .map_err(store_err)?;
-            match (get, ok, old) {
-                (true, _, Some(value)) => resp::bulk(out, &value),
-                (true, _, None) | (false, false, _) => resp::null(out),
-                (false, true, _) => resp::simple(out, "OK"),
+            if get {
+                match old {
+                    Some(value) => resp::bulk(out, &value),
+                    None => resp::null(out),
+                }
+            } else if ok {
+                resp::simple(out, "OK");
+            } else {
+                resp::null(out);
             }
         }
         b"DEL" | b"UNLINK" => resp::int(out, txn.del(&a[1..], now)),
@@ -6081,7 +7461,7 @@ fn execute_txn_command(
                 .last_save_unix
                 .load(std::sync::atomic::Ordering::Relaxed) as i64,
         ),
-        b"COMMAND" => resp::array_len(out, 0),
+        b"COMMAND" => command_command(a, out)?,
         b"CONFIG" => config_command(a, cx, out)?,
         _ => return Err("ERR command is not supported in MULTI".into()),
     }
@@ -6122,6 +7502,29 @@ fn script_command(args: &[Bytes], out: &mut dyn resp::ReplyOutput) -> R {
         _ => return Err("ERR Unknown subcommand or wrong number of arguments for SCRIPT".into()),
     }
     Ok(())
+}
+
+fn command_command(args: &[Bytes], out: &mut dyn resp::ReplyOutput) -> R {
+    match args
+        .get(1)
+        .map(|value| value.to_ascii_uppercase())
+        .as_deref()
+    {
+        Some(b"GETKEYS") => {
+            arity(args, args.len() >= 3)?;
+            let name = args[2].to_ascii_uppercase();
+            let keys = command_keys(&name, &args[2..]).0;
+            resp::array_len(out, keys.len());
+            for key in keys {
+                resp::bulk(out, &key);
+            }
+            Ok(())
+        }
+        _ => {
+            resp::array_len(out, 0);
+            Ok(())
+        }
+    }
 }
 
 fn eval_command(
@@ -6411,6 +7814,27 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOut
         drop(txn);
         return result;
     }
+    if is_string_command(name) {
+        let keys = command_keys(name, a).0;
+        let mut txn = st.txn(&keys, false);
+        let result = execute_string_command(name, a, &mut txn, now, out);
+        drop(txn);
+        return result;
+    }
+    if is_bitmap_command(name) {
+        let keys = command_keys(name, a).0;
+        let mut txn = st.txn(&keys, false);
+        let result = execute_bitmap_command(name, a, &mut txn, now, out);
+        drop(txn);
+        return result;
+    }
+    if is_hll_command(name) {
+        let keys = command_keys(name, a).0;
+        let mut txn = st.txn(&keys, false);
+        let result = execute_hll_command(name, a, &mut txn, now, out);
+        drop(txn);
+        return result;
+    }
     match name {
         b"PING" => {
             arity(a, a.len() <= 2)?;
@@ -6492,13 +7916,23 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOut
         }
         b"SET" => {
             let (opts, get) = parse_set_options(a, now)?;
-            let (ok, old) = st
+            let old = if get {
+                st.get_checked(&a[1], now).map_err(store_err)?
+            } else {
+                None
+            };
+            let (ok, _) = st
                 .set(a[1].clone(), a[2].clone(), opts, now)
                 .map_err(store_err)?;
-            match (get, ok, old) {
-                (true, _, Some(v)) => resp::bulk(out, &v),
-                (true, _, None) | (false, false, _) => resp::null(out),
-                (false, true, _) => resp::simple(out, "OK"),
+            if get {
+                match old {
+                    Some(value) => resp::bulk(out, &value),
+                    None => resp::null(out),
+                }
+            } else if ok {
+                resp::simple(out, "OK");
+            } else {
+                resp::null(out);
             }
         }
         b"DEL" | b"UNLINK" => {
@@ -6892,7 +8326,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOut
             let t = &cx.metrics.persist.last_save_unix;
             resp::int(out, t.load(std::sync::atomic::Ordering::Relaxed) as i64);
         }
-        b"COMMAND" => resp::array_len(out, 0),
+        b"COMMAND" => command_command(a, out)?,
         b"CONFIG" => config_command(a, cx, out)?,
         b"QUIT" => resp::simple(out, "OK"),
         _ => {
@@ -6968,7 +8402,12 @@ mod tests {
         for value in values {
             let expires_at = Some(1_700_000_000_000);
             let payload = dump_payload(&value, expires_at).unwrap();
-            assert_eq!(decode_dump_payload(&payload), Ok((value, expires_at)));
+            let decoded_expiry = if matches!(&value, Value::Str(_)) {
+                None
+            } else {
+                expires_at
+            };
+            assert_eq!(decode_dump_payload(&payload), Ok((value, decoded_expiry)));
             let mut corrupt = payload.to_vec();
             corrupt[2] ^= 1;
             assert_eq!(
@@ -6980,6 +8419,20 @@ mod tests {
             decode_dump_payload(b"REDIS0009"),
             Err("ERR DUMP payload version or checksum are wrong".into())
         );
+    }
+
+    #[test]
+    fn string_dump_uses_redis_74_rdb_format() {
+        let value = Value::Str(Bytes::from_static(b"value"));
+        let payload = dump_payload(&value, None).unwrap();
+        assert_eq!(
+            payload.as_ref(),
+            &[
+                0, 5, b'v', b'a', b'l', b'u', b'e', 12, 0, 0x4a, 0x80, 0xf5, 0xf8, 0x3b, 0x80,
+                0x05, 0x27
+            ]
+        );
+        assert_eq!(decode_dump_payload(&payload), Ok((value, None)));
     }
 
     #[test]
@@ -7035,8 +8488,13 @@ mod tests {
             let key = Bytes::from(format!("restore-type-{index}"));
             let payload = dump_payload(&value, expires_at).unwrap();
             let (decoded, decoded_expiry) = decode_dump_payload(&payload).unwrap();
+            let restore_expiry = if matches!(&value, Value::Str(_)) {
+                expires_at
+            } else {
+                decoded_expiry
+            };
             store
-                .restore_value(key.clone(), decoded, decoded_expiry, false, now)
+                .restore_value(key.clone(), decoded, restore_expiry, false, now)
                 .unwrap();
             assert_eq!(
                 store.dump_value(&key, now).unwrap(),
@@ -7379,5 +8837,103 @@ mod tests {
             replies.push(reply);
         }
         assert_eq!(replies.last(), Some(&Reply::Array(None)));
+    }
+
+    #[test]
+    fn string_bitmap_and_hll_commands_execute_with_expected_key_semantics() {
+        let store = Store::new(4);
+        let replies = run(
+            &store,
+            &[
+                &["APPEND", "string", "ab"],
+                &["APPEND", "string", "c"],
+                &["STRLEN", "string"],
+                &["GETRANGE", "string", "-2", "-1"],
+                &["SETBIT", "bitmap", "7", "1"],
+                &["GETBIT", "bitmap", "7"],
+                &["BITCOUNT", "bitmap"],
+                &["PFADD", "hll", "one", "two", "three"],
+                &["PFADD", "hll", "one", "two", "three"],
+                &["PFDEBUG", "ENCODING", "hll"],
+                &["PFCOUNT", "hll"],
+                &["PFDEBUG", "TODENSE", "hll"],
+                &["PFDEBUG", "ENCODING", "hll"],
+                &["PFMERGE", "union", "hll", "missing"],
+                &["PFCOUNT", "union", "hll"],
+                &["SET", "ordinary", "value"],
+                &["PFCOUNT", "ordinary"],
+            ],
+        );
+        assert_eq!(
+            &replies[..10],
+            &[
+                Reply::Int(2),
+                Reply::Int(3),
+                Reply::Int(3),
+                Reply::bulk("bc"),
+                Reply::Int(0),
+                Reply::Int(1),
+                Reply::Int(1),
+                Reply::Int(1),
+                Reply::Int(0),
+                Reply::Simple("sparse".into()),
+            ]
+        );
+        assert!(matches!(&replies[10], Reply::Int(_)));
+        assert_eq!(replies[11], Reply::Int(1));
+        assert_eq!(replies[12], Reply::Simple("dense".into()));
+        assert_eq!(replies[13], Reply::ok());
+        assert!(matches!(&replies[14], Reply::Int(_)));
+        assert_eq!(replies[15], Reply::ok());
+        assert_eq!(
+            replies[16],
+            err("WRONGTYPE Key is not a valid HyperLogLog string value.")
+        );
+        assert_eq!(
+            crate::hll::encoding(&store.get(b"hll", Instant::now()).unwrap()).unwrap(),
+            crate::hll::Encoding::Dense
+        );
+    }
+
+    #[test]
+    fn new_mutation_commands_are_rejected_on_replicas() {
+        for command in [
+            b"APPEND".as_slice(),
+            b"SETRANGE",
+            b"GETSET",
+            b"GETDEL",
+            b"GETEX",
+            b"SETNX",
+            b"SETEX",
+            b"PSETEX",
+            b"MSETNX",
+            b"INCRBYFLOAT",
+            b"SETBIT",
+            b"BITOP",
+            b"BITFIELD",
+            b"PFADD",
+            b"PFMERGE",
+            b"PFDEBUG",
+        ] {
+            assert!(
+                crate::acl::is_write_command(command),
+                "{}",
+                String::from_utf8_lossy(command)
+            );
+        }
+        for command in [
+            b"GETRANGE".as_slice(),
+            b"GETBIT",
+            b"BITCOUNT",
+            b"BITPOS",
+            b"BITFIELD_RO",
+            b"PFCOUNT",
+        ] {
+            assert!(
+                !crate::acl::is_write_command(command),
+                "{}",
+                String::from_utf8_lossy(command)
+            );
+        }
     }
 }

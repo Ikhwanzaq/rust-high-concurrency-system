@@ -142,6 +142,10 @@ known replicas/sentinels after state changes.
   them. Replay and snapshots do not evict; after recovery an over-budget warning means the next
   memory-requiring write applies the configured policy. Replicas do not evict locally, matching Redis
   `replica-ignore-maxmemory yes`, and can use more memory than their local setting.
+- **Large string offsets**: `SETRANGE` and `SETBIT` zero-fill through the requested offset. Their
+  growth counts against the 512 MiB string cap and the shard memory budget; an oversized or
+  over-budget offset is rejected before the zero-filled value is allocated. Prefer compact offsets
+  and monitor `kv_used_memory_bytes` when bitmap keys grow.
 - **Backup**: `redis-cli BGSAVE`, wait for `LASTSAVE` to change, copy `snapshot.*.kvs` and
   `appendonly.*.aof` together. One instance per directory; nothing locks it.
 - **Start refused with "checksum mismatch" / "not a journal record" / "at byte N"**: the files are
