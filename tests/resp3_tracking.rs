@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -124,6 +124,20 @@ async fn read_push(client: &mut Client) -> Vec<Bytes> {
         .await
         .expect("timed out waiting for invalidation push");
     push_keys(reply)
+}
+
+async fn assert_invalidations(tracked: &mut Client, expected: &[&[u8]]) {
+    let expected = expected
+        .iter()
+        .map(|key| Bytes::copy_from_slice(key))
+        .collect::<HashSet<_>>();
+    let mut actual = HashSet::new();
+    while !expected.is_subset(&actual) {
+        let next = read_push(tracked).await;
+        assert!(!next.is_empty(), "timed out waiting for invalidations");
+        actual.extend(next);
+    }
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]
@@ -951,6 +965,80 @@ async fn tracking_invalidates_set_reads_after_sadd() {
         read_push(&mut tracked).await,
         vec![Bytes::from_static(b"tracking:set")]
     );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tracking_invalidates_every_command_coverage_write_key() {
+    let server = start().await;
+    let mut tracked = Client::connect(server.addr).await;
+    let mut writer = Client::connect(server.addr).await;
+    assert!(matches!(
+        tracked.command(&[b"HELLO", b"3"]).await,
+        Reply::Map(_)
+    ));
+    assert_eq!(
+        tracked.command(&[b"CLIENT", b"TRACKING", b"ON"]).await,
+        Reply::ok()
+    );
+
+    assert_eq!(
+        writer.command(&[b"SET", b"rename:src", b"value"]).await,
+        Reply::ok()
+    );
+    tracked.command(&[b"EXISTS", b"rename:src"]).await;
+    tracked.command(&[b"EXISTS", b"rename:dst"]).await;
+    assert_eq!(
+        writer
+            .command(&[b"RENAME", b"rename:src", b"rename:dst"])
+            .await,
+        Reply::ok()
+    );
+    assert_invalidations(&mut tracked, &[b"rename:src", b"rename:dst"]).await;
+
+    writer.command(&[b"ZADD", b"union:a", b"1", b"a"]).await;
+    writer.command(&[b"ZADD", b"union:b", b"2", b"b"]).await;
+    tracked.command(&[b"EXISTS", b"union:dst"]).await;
+    assert_eq!(
+        writer
+            .command(&[b"ZUNIONSTORE", b"union:dst", b"2", b"union:a", b"union:b",])
+            .await,
+        Reply::Int(2)
+    );
+    assert_invalidations(&mut tracked, &[b"union:dst"]).await;
+
+    writer
+        .command(&[b"RPUSH", b"coverage:list", b"a", b"c"])
+        .await;
+    tracked.command(&[b"LLEN", b"coverage:list"]).await;
+    assert_eq!(
+        writer
+            .command(&[b"LINSERT", b"coverage:list", b"BEFORE", b"c", b"b"])
+            .await,
+        Reply::Int(3)
+    );
+    assert_invalidations(&mut tracked, &[b"coverage:list"]).await;
+
+    tracked.command(&[b"LLEN", b"coverage:list"]).await;
+    assert!(matches!(
+        writer
+            .command(&[b"LMPOP", b"1", b"coverage:list", b"LEFT", b"COUNT", b"1",])
+            .await,
+        Reply::Array(Some(_))
+    ));
+    assert_invalidations(&mut tracked, &[b"coverage:list"]).await;
+
+    writer
+        .command(&[b"RPUSH", b"sort:source", b"2", b"1"])
+        .await;
+    tracked.command(&[b"EXISTS", b"sort:dst"]).await;
+    assert_eq!(
+        writer
+            .command(&[b"SORT", b"sort:source", b"STORE", b"sort:dst"])
+            .await,
+        Reply::Int(2)
+    );
+    assert_invalidations(&mut tracked, &[b"sort:dst"]).await;
     server.stop().await;
 }
 

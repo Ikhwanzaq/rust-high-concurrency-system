@@ -216,6 +216,12 @@ pub enum ListSide {
     Right,
 }
 
+struct ListInsertArgs<'a> {
+    before: bool,
+    pivot: &'a [u8],
+    value: Bytes,
+}
+
 struct Entry {
     val: Value,
     exp: Option<Instant>,
@@ -1113,10 +1119,12 @@ enum BlockedOp {
     Pop {
         keys: Vec<Bytes>,
         side: ListSide,
+        count: usize,
     },
     ZPop {
         keys: Vec<Bytes>,
         min: bool,
+        count: usize,
     },
     Move {
         src: Bytes,
@@ -1148,8 +1156,8 @@ pub(crate) type StreamReadEntries = Vec<(Bytes, Vec<crate::stream::StreamEntry>)
 
 #[derive(Clone)]
 pub enum BlockedReply {
-    Pop(Bytes, Bytes, bool),
-    ZPop(Bytes, Bytes, f64, bool),
+    Pop(Bytes, Vec<Bytes>, bool),
+    ZPop(Bytes, Vec<(Bytes, f64)>, bool),
     Move(Bytes, bool, bool),
     StreamRead(StreamReadEntries),
 }
@@ -2979,6 +2987,70 @@ impl Shard {
         Ok(Some(values))
     }
 
+    fn list_insert(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        args: ListInsertArgs<'_>,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Option<usize>, StoreError> {
+        let position = {
+            let Some(entry) = self.live(&key, now, st, sink) else {
+                return Ok(None);
+            };
+            entry.last_access = now;
+            let Value::List(elements) = &entry.val else {
+                return Err(StoreError::WrongType);
+            };
+            let Some(position) = elements.iter().position(|item| item.as_ref() == args.pivot)
+            else {
+                return Ok(Some(0));
+            };
+            position + usize::from(!args.before)
+        };
+        let extra = args
+            .value
+            .len()
+            .checked_add(LIST_ELEMENT_OVERHEAD)
+            .ok_or(StoreError::Oom)?;
+        let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
+        let victims = if let Some(budget) = st.budget {
+            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
+                .ok_or(StoreError::Oom)?
+        } else {
+            Vec::new()
+        };
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.record_evicted(&victims);
+        }
+        sink.stream(
+            st,
+            Effect::ListInsert {
+                key: key.clone(),
+                before: args.before,
+                pivot: Bytes::copy_from_slice(args.pivot),
+                value: args.value.clone(),
+            },
+        );
+        let list_len = {
+            let entry = self.map.get_mut(&key).expect("live list");
+            let Value::List(elements) = &mut entry.val else {
+                unreachable!("list type changed while its shard was locked");
+            };
+            elements.insert(position, args.value);
+            entry.last_access = now;
+            elements.len()
+        };
+        self.used = target_used;
+        self.bump_watch(&key);
+        Ok(Some(list_len))
+    }
+
     fn list_len(
         &mut self,
         st: &Store,
@@ -3498,6 +3570,28 @@ impl Shard {
                 self.insert(key, Value::List(elements), None, now);
             }
         }
+    }
+
+    fn apply_list_insert(&mut self, key: &[u8], before: bool, pivot: &[u8], value: &[u8]) {
+        let Some(entry) = self.map.get_mut(key) else {
+            self.bump_watch(key);
+            return;
+        };
+        let Value::List(elements) = &mut entry.val else {
+            panic!("LINSERT journal record applied to a non-list key");
+        };
+        let Some(position) = elements.iter().position(|item| item.as_ref() == pivot) else {
+            self.bump_watch(key);
+            return;
+        };
+        elements.insert(
+            position + usize::from(!before),
+            Bytes::copy_from_slice(value),
+        );
+        self.used = self
+            .used
+            .saturating_add(value.len().saturating_add(LIST_ELEMENT_OVERHEAD));
+        self.bump_watch(key);
     }
 
     fn apply_list_pop(&mut self, key: &[u8], count: usize, left: bool) {
@@ -4646,6 +4740,17 @@ impl Store {
             Effect::ListPush { key, values, left } => {
                 keep(&key).then_some(Effect::ListPush { key, values, left })
             }
+            Effect::ListInsert {
+                key,
+                before,
+                pivot,
+                value,
+            } => keep(&key).then_some(Effect::ListInsert {
+                key,
+                before,
+                pivot,
+                value,
+            }),
             Effect::ListPop { key, count, left } => {
                 keep(&key).then_some(Effect::ListPop { key, count, left })
             }
@@ -5149,10 +5254,22 @@ impl Store {
         side: ListSide,
         timeout: Option<Duration>,
     ) -> Result<Option<(Bytes, Bytes, bool)>, StoreError> {
-        match self.block(BlockedOp::Pop { keys, side }, timeout).await? {
-            Some(BlockedReply::Pop(key, value, deleted)) => Ok(Some((key, value, deleted))),
+        match self
+            .block(
+                BlockedOp::Pop {
+                    keys,
+                    side,
+                    count: 1,
+                },
+                timeout,
+            )
+            .await?
+        {
+            Some(BlockedReply::Pop(key, values, deleted)) => {
+                Ok(values.into_iter().next().map(|value| (key, value, deleted)))
+            }
             None => Ok(None),
-            Some(BlockedReply::ZPop(_, _, _, _)) => {
+            Some(BlockedReply::ZPop(_, _, _)) => {
                 unreachable!("blocking list pop waiter received sorted-set reply")
             }
             Some(BlockedReply::Move(_, _, _)) => {
@@ -5160,6 +5277,28 @@ impl Store {
             }
             Some(BlockedReply::StreamRead(_)) => {
                 unreachable!("blocking list pop waiter received stream reply")
+            }
+        }
+    }
+
+    pub(crate) async fn blocking_lmpop_with_deleted(
+        &self,
+        keys: Vec<Bytes>,
+        side: ListSide,
+        count: usize,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, Vec<Bytes>, bool)>, StoreError> {
+        match self
+            .block(BlockedOp::Pop { keys, side, count }, timeout)
+            .await?
+        {
+            Some(BlockedReply::Pop(key, values, deleted)) => Ok(Some((key, values, deleted))),
+            None => Ok(None),
+            Some(BlockedReply::ZPop(_, _, _)) | Some(BlockedReply::Move(_, _, _)) => {
+                unreachable!("blocking list multipop waiter received another reply")
+            }
+            Some(BlockedReply::StreamRead(_)) => {
+                unreachable!("blocking list multipop waiter received stream reply")
             }
         }
     }
@@ -5241,7 +5380,7 @@ impl Store {
             Some(BlockedReply::Pop(_, _, _)) => {
                 unreachable!("blocking move waiter received pop")
             }
-            Some(BlockedReply::ZPop(_, _, _, _)) => {
+            Some(BlockedReply::ZPop(_, _, _)) => {
                 unreachable!("blocking move waiter received sorted-set reply")
             }
             Some(BlockedReply::StreamRead(_)) => {
@@ -5268,16 +5407,49 @@ impl Store {
         min: bool,
         timeout: Option<Duration>,
     ) -> Result<Option<(Bytes, Bytes, f64, bool)>, StoreError> {
-        match self.block(BlockedOp::ZPop { keys, min }, timeout).await? {
-            Some(BlockedReply::ZPop(key, member, score, deleted)) => {
-                Ok(Some((key, member, score, deleted)))
-            }
+        match self
+            .block(
+                BlockedOp::ZPop {
+                    keys,
+                    min,
+                    count: 1,
+                },
+                timeout,
+            )
+            .await?
+        {
+            Some(BlockedReply::ZPop(key, values, deleted)) => Ok(values
+                .into_iter()
+                .next()
+                .map(|(member, score)| (key, member, score, deleted))),
             None => Ok(None),
             Some(BlockedReply::Pop(_, _, _)) | Some(BlockedReply::Move(_, _, _)) => {
                 unreachable!("blocking sorted-set pop waiter received another reply")
             }
             Some(BlockedReply::StreamRead(_)) => {
                 unreachable!("blocking sorted-set pop waiter received stream reply")
+            }
+        }
+    }
+
+    pub(crate) async fn blocking_zmpop_with_deleted(
+        &self,
+        keys: Vec<Bytes>,
+        min: bool,
+        count: usize,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, Vec<(Bytes, f64)>, bool)>, StoreError> {
+        match self
+            .block(BlockedOp::ZPop { keys, min, count }, timeout)
+            .await?
+        {
+            Some(BlockedReply::ZPop(key, values, deleted)) => Ok(Some((key, values, deleted))),
+            None => Ok(None),
+            Some(BlockedReply::Pop(_, _, _)) | Some(BlockedReply::Move(_, _, _)) => {
+                unreachable!("blocking sorted-set multipop waiter received another reply")
+            }
+            Some(BlockedReply::StreamRead(_)) => {
+                unreachable!("blocking sorted-set multipop waiter received stream reply")
             }
         }
     }
@@ -5353,28 +5525,26 @@ impl Store {
                 None
             } else {
                 match &op {
-                    BlockedOp::Pop { keys, side } => {
+                    BlockedOp::Pop { keys, side, count } => {
                         let mut result = None;
                         for key in keys {
-                            if let Some(values) = txn.list_pop(key, 1, *side, now)? {
-                                if let Some(value) = values.into_iter().next() {
+                            if let Some(values) = txn.list_pop(key, *count, *side, now)? {
+                                if !values.is_empty() {
                                     let deleted = txn.list_len(key, now)? == 0;
-                                    result = Some(BlockedReply::Pop(key.clone(), value, deleted));
+                                    result = Some(BlockedReply::Pop(key.clone(), values, deleted));
                                     break;
                                 }
                             }
                         }
                         result
                     }
-                    BlockedOp::ZPop { keys, min } => {
+                    BlockedOp::ZPop { keys, min, count } => {
                         let mut result = None;
                         for key in keys {
-                            if let Some((member, score)) =
-                                txn.zpop(key, 1, *min, now)?.into_iter().next()
-                            {
+                            let values = txn.zpop(key, *count, *min, now)?;
+                            if !values.is_empty() {
                                 let deleted = txn.zcard(key, now)? == 0;
-                                result =
-                                    Some(BlockedReply::ZPop(key.clone(), member, score, deleted));
+                                result = Some(BlockedReply::ZPop(key.clone(), values, deleted));
                                 break;
                             }
                         }
@@ -5495,7 +5665,7 @@ impl Store {
             let base = txn.effects.len();
             let now = Instant::now();
             let operation = match &waiter.op {
-                BlockedOp::Pop { keys, side } => {
+                BlockedOp::Pop { keys, side, count } => {
                     let mut result = None;
                     for key in keys {
                         let queue_head = txn
@@ -5508,14 +5678,13 @@ impl Store {
                         if !queue_head {
                             continue;
                         }
-                        match txn.list_pop(key, 1, *side, now) {
-                            Ok(Some(mut values)) if !values.is_empty() => {
-                                let value = values.remove(0);
+                        match txn.list_pop(key, *count, *side, now) {
+                            Ok(Some(values)) if !values.is_empty() => {
                                 let deleted = txn
                                     .list_len(key, now)
                                     .expect("popped list remains readable")
                                     == 0;
-                                result = Some((BlockedReply::Pop(key.clone(), value, deleted), 0));
+                                result = Some((BlockedReply::Pop(key.clone(), values, deleted), 0));
                                 break;
                             }
                             Ok(_) => {}
@@ -5532,7 +5701,7 @@ impl Store {
                     }
                     result.map(|(reply, _)| reply)
                 }
-                BlockedOp::ZPop { keys, min } => {
+                BlockedOp::ZPop { keys, min, count } => {
                     let mut result = None;
                     for key in keys {
                         let queue_head = txn
@@ -5545,15 +5714,13 @@ impl Store {
                         if !queue_head {
                             continue;
                         }
-                        match txn.zpop(key, 1, *min, now) {
-                            Ok(mut values) if !values.is_empty() => {
-                                let (member, score) = values.remove(0);
+                        match txn.zpop(key, *count, *min, now) {
+                            Ok(values) if !values.is_empty() => {
                                 let deleted = txn
                                     .zcard(key, now)
                                     .expect("popped sorted set remains readable")
                                     == 0;
-                                result =
-                                    Some(BlockedReply::ZPop(key.clone(), member, score, deleted));
+                                result = Some(BlockedReply::ZPop(key.clone(), values, deleted));
                                 break;
                             }
                             Ok(_) => {}
@@ -5636,14 +5803,20 @@ impl Store {
             };
             if !sent && !matches!(&waiter.op, BlockedOp::StreamGroupRead { .. }) {
                 match (&waiter.op, reply) {
-                    (BlockedOp::Pop { side, .. }, BlockedReply::Pop(key, value, _)) => {
-                        let _ = txn.list_push(key, vec![value], *side, false, now);
+                    (BlockedOp::Pop { side, .. }, BlockedReply::Pop(key, values, _)) => {
+                        for value in values.into_iter().rev() {
+                            let _ = txn.list_push(key.clone(), vec![value], *side, false, now);
+                        }
                     }
                     (BlockedOp::Move { src, dst, from, to }, BlockedReply::Move(_, _, _)) => {
                         let _ = txn.list_move(dst, src, *to, *from, now);
                     }
-                    (BlockedOp::ZPop { .. }, BlockedReply::ZPop(key, member, score, _)) => {
-                        let _ = txn.zadd(key, &[(score, member)], ZAddOptions::default(), now);
+                    (BlockedOp::ZPop { .. }, BlockedReply::ZPop(key, values, _)) => {
+                        let pairs = values
+                            .into_iter()
+                            .map(|(member, score)| (score, member))
+                            .collect::<Vec<_>>();
+                        let _ = txn.zadd(key, &pairs, ZAddOptions::default(), now);
                     }
                     (BlockedOp::StreamRead { .. }, BlockedReply::StreamRead(_)) => {}
                     _ => unreachable!("waiter reply and operation differ"),
@@ -6225,6 +6398,23 @@ impl Store {
                 self.log(|j| j.list_push(&key, &values, left));
                 s.apply_list_push(key, &values, left, Instant::now());
             }
+            Effect::ListInsert {
+                key,
+                before,
+                pivot,
+                value,
+            } => {
+                let mut s = self.lock(&key);
+                s.apply_list_insert(&key, before, &pivot, &value);
+                self.log(|j| {
+                    j.effect(Effect::ListInsert {
+                        key,
+                        before,
+                        pivot,
+                        value,
+                    })
+                });
+            }
             Effect::ListPop { key, count, left } => {
                 let mut s = self.lock(&key);
                 self.log(|j| j.list_pop(&key, count, left));
@@ -6315,6 +6505,7 @@ impl Store {
                 | Effect::ZAdd { key, .. }
                 | Effect::ZRem { key, .. }
                 | Effect::ListPush { key, .. }
+                | Effect::ListInsert { key, .. }
                 | Effect::ListPop { key, .. }
                 | Effect::ListSet { key, .. }
                 | Effect::ListTrim { key, .. }
@@ -6742,6 +6933,212 @@ impl Txn<'_> {
         self.locked
             .shard_id(store.shard_of(key))
             .key_type(store, key, now, &mut sink)
+    }
+
+    pub fn object_info(
+        &mut self,
+        key: &[u8],
+        now: Instant,
+    ) -> Option<(Value, Option<u64>, Duration)> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let entry = self
+            .locked
+            .shard_id(store.shard_of(key))
+            .live(key, now, store, &mut sink)?;
+        Some((
+            entry.val.clone(),
+            entry.exp.map(|expires_at| clock().unix_ms(expires_at)),
+            now.saturating_duration_since(entry.last_access),
+        ))
+    }
+
+    pub fn expiration_ms(&mut self, key: &[u8], now: Instant) -> Option<Option<u64>> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let entry = self
+            .locked
+            .shard_id(store.shard_of(key))
+            .live(key, now, store, &mut sink)?;
+        Some(entry.exp.map(|expires_at| clock().unix_ms(expires_at)))
+    }
+
+    pub fn touch(&mut self, keys: &[Bytes], now: Instant) -> usize {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        keys.iter()
+            .filter(|key| {
+                let shard = self.locked.shard_id(store.shard_of(key));
+                let Some(entry) = shard.live(key, now, store, &mut sink) else {
+                    return false;
+                };
+                entry.last_access = now;
+                true
+            })
+            .count()
+    }
+
+    pub fn replace_value(
+        &mut self,
+        key: Bytes,
+        value: Value,
+        expires_at: Option<u64>,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        self.del(std::slice::from_ref(&key), now);
+        self.effects.push(Effect::Del(vec![key.clone()]));
+        match value {
+            Value::Str(value) => {
+                self.set(
+                    key.clone(),
+                    value,
+                    SetOpts {
+                        expires_at: expires_at.map(|at| clock().instant(at)),
+                        ..SetOpts::default()
+                    },
+                    now,
+                )?;
+            }
+            Value::Hash(fields) => {
+                let fields = fields.into_iter().collect::<Vec<_>>();
+                for chunk in fields.chunks(1024) {
+                    self.hset(key.clone(), chunk.to_vec(), now)?;
+                }
+            }
+            Value::Set(members) => {
+                let mut members = members.into_iter().collect::<Vec<_>>();
+                members.sort_unstable();
+                for chunk in members.chunks(1024) {
+                    self.sadd(key.clone(), chunk, now)?;
+                }
+            }
+            Value::List(values) => {
+                let values = values.into_iter().collect::<Vec<_>>();
+                for chunk in values.chunks(1024) {
+                    self.list_push(key.clone(), chunk.to_vec(), ListSide::Right, false, now)?;
+                }
+            }
+            Value::ZSet(zset) => {
+                let pairs = zset
+                    .ordered()
+                    .into_iter()
+                    .map(|(member, score)| (score, member))
+                    .collect::<Vec<_>>();
+                for chunk in pairs.chunks(1024) {
+                    self.zadd(key.clone(), chunk, ZAddOptions::default(), now)?;
+                }
+            }
+            Value::Stream(stream) => {
+                let now_ms = clock().unix_ms(now);
+                for (id, fields) in &stream.entries {
+                    self.stream_add(
+                        key.clone(),
+                        StreamIdSpec::Explicit(*id),
+                        fields.clone(),
+                        now_ms,
+                        now,
+                    )?;
+                }
+                if stream.entries.is_empty() && stream.groups.is_empty() {
+                    let temporary = Bytes::from_static(b"\0kvd-restore-empty");
+                    self.stream_create_group(
+                        key.clone(),
+                        temporary.clone(),
+                        StreamId::ZERO,
+                        None,
+                        true,
+                        now,
+                    )?;
+                    self.stream_group_destroy(&key, &temporary, now)?;
+                }
+                for (group_name, group) in &stream.groups {
+                    self.stream_create_group(
+                        key.clone(),
+                        group_name.clone(),
+                        group.last_delivered,
+                        group.entries_read,
+                        true,
+                        now,
+                    )?;
+                    for consumer_name in group.consumers.keys() {
+                        self.stream_create_consumer(
+                            &key,
+                            group_name,
+                            consumer_name.clone(),
+                            now_ms,
+                            now,
+                        )?;
+                    }
+                    for (id, pending) in &group.pel {
+                        self.stream_claim_set(
+                            &key,
+                            group_name,
+                            pending.consumer.clone(),
+                            pending.delivery_ms,
+                            &[(*id, pending.count)],
+                            true,
+                            now,
+                        )?;
+                    }
+                    self.stream_group_set_id(
+                        &key,
+                        group_name,
+                        group.last_delivered,
+                        group.entries_read,
+                        now,
+                    )?;
+                    for (consumer_name, consumer) in &group.consumers {
+                        self.stream_restore_consumer_state(
+                            &key,
+                            group_name,
+                            consumer_name,
+                            consumer.seen_ms,
+                            consumer.active_ms,
+                            now,
+                        )?;
+                    }
+                }
+                self.stream_restore_metadata(
+                    &key,
+                    stream.last_id,
+                    stream.entries_added,
+                    stream.max_deleted_id,
+                    now,
+                )?;
+            }
+        }
+        if let Some(expires_at) = expires_at {
+            self.expire_at(&key, clock().instant(expires_at), now);
+        }
+        Ok(())
+    }
+
+    pub fn replace_zset(
+        &mut self,
+        key: Bytes,
+        pairs: &[(f64, Bytes)],
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        self.del(std::slice::from_ref(&key), now);
+        self.effects.push(Effect::Del(vec![key.clone()]));
+        if !pairs.is_empty() {
+            self.zadd(key, pairs, ZAddOptions::default(), now)?;
+        }
+        Ok(())
+    }
+
+    pub fn replace_list(
+        &mut self,
+        key: Bytes,
+        values: &[Bytes],
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        self.del(std::slice::from_ref(&key), now);
+        self.effects.push(Effect::Del(vec![key.clone()]));
+        if !values.is_empty() {
+            self.list_push(key, values.to_vec(), ListSide::Right, false, now)?;
+        }
+        Ok(())
     }
 
     pub fn scan(
@@ -8089,6 +8486,29 @@ impl Txn<'_> {
         )
     }
 
+    pub fn list_insert(
+        &mut self,
+        key: Bytes,
+        before: bool,
+        pivot: &[u8],
+        value: Bytes,
+        now: Instant,
+    ) -> Result<Option<usize>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked.shard_id(store.shard_of(&key)).list_insert(
+            store,
+            key,
+            ListInsertArgs {
+                before,
+                pivot,
+                value,
+            },
+            now,
+            &mut sink,
+        )
+    }
+
     pub fn list_pop(
         &mut self,
         key: &[u8],
@@ -8687,6 +9107,15 @@ impl Txn<'_> {
                     .locked
                     .shard_id(self.store.shard_of(key))
                     .apply_list_push(key.clone(), values, *left, now),
+                Effect::ListInsert {
+                    key,
+                    before,
+                    pivot,
+                    value,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_list_insert(key, *before, pivot, value),
                 Effect::ListPop { key, count, left } => self
                     .locked
                     .shard_id(self.store.shard_of(key))

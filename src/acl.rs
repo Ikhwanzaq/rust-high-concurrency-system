@@ -68,8 +68,10 @@ pub const COMMANDS: &[&str] = &[
     "bitop",
     "bitpos",
     "blmove",
+    "blmpop",
     "blpop",
     "brpop",
+    "bzmpop",
     "bzpopmax",
     "bzpopmin",
     "client",
@@ -91,6 +93,7 @@ pub const COMMANDS: &[&str] = &[
     "exec",
     "exists",
     "expire",
+    "expiretime",
     "flushall",
     "flushdb",
     "get",
@@ -114,6 +117,7 @@ pub const COMMANDS: &[&str] = &[
     "hvals",
     "hincrby",
     "hincrbyfloat",
+    "hrandfield",
     "incr",
     "incrby",
     "incrbyfloat",
@@ -121,9 +125,12 @@ pub const COMMANDS: &[&str] = &[
     "lastsave",
     "lcs",
     "lindex",
+    "linsert",
     "llen",
     "lmove",
+    "lmpop",
     "lpop",
+    "lpos",
     "lpush",
     "lpushx",
     "lrange",
@@ -135,12 +142,14 @@ pub const COMMANDS: &[&str] = &[
     "multi",
     "mset",
     "msetnx",
+    "object",
     "pfadd",
     "pfcount",
     "pfdebug",
     "pfmerge",
     "persist",
     "pexpire",
+    "pexpiretime",
     "ping",
     "psetex",
     "psubscribe",
@@ -152,6 +161,8 @@ pub const COMMANDS: &[&str] = &[
     "quit",
     "readonly",
     "readwrite",
+    "rename",
+    "renamenx",
     "replicaof",
     "restore",
     "reset",
@@ -184,6 +195,8 @@ pub const COMMANDS: &[&str] = &[
     "spop",
     "srandmember",
     "srem",
+    "sort",
+    "sort_ro",
     "sunion",
     "sunionstore",
     "subscribe",
@@ -191,6 +204,7 @@ pub const COMMANDS: &[&str] = &[
     "zscan",
     "ttl",
     "type",
+    "touch",
     "unlink",
     "unwatch",
     "unsubscribe",
@@ -215,14 +229,22 @@ pub const COMMANDS: &[&str] = &[
     "zadd",
     "zcard",
     "zcount",
+    "zdiff",
+    "zdiffstore",
+    "zinter",
+    "zintercard",
+    "zinterstore",
     "zlexcount",
     "zincrby",
     "zmscore",
+    "zmpop",
     "zpopmax",
     "zpopmin",
     "zrange",
     "zrangebylex",
     "zrangebyscore",
+    "zrangestore",
+    "zrandmember",
     "zrank",
     "zrem",
     "zremrangebylex",
@@ -233,7 +255,17 @@ pub const COMMANDS: &[&str] = &[
     "zrevrangebyscore",
     "zrevrank",
     "zscore",
+    "zunion",
+    "zunionstore",
     "zscan",
+];
+
+const OBJECT_SUBCOMMANDS: &[&str] = &[
+    "object|encoding",
+    "object|freq",
+    "object|help",
+    "object|idletime",
+    "object|refcount",
 ];
 
 #[derive(Clone, Debug)]
@@ -764,7 +796,7 @@ impl Acl {
         }
         for (key, access) in keys {
             if !user.allows_key(key, *access) {
-                return Err("NOPERM No permissions to access a key".into());
+                return Err(key_permission_error(username, key));
             }
         }
         Ok(())
@@ -774,6 +806,7 @@ impl Acl {
         if let Some(category) = category {
             if category.trim_start_matches('@') == "all" {
                 let mut commands = COMMANDS.to_vec();
+                commands.extend_from_slice(OBJECT_SUBCOMMANDS);
                 commands.sort_unstable();
                 return Ok(commands);
             }
@@ -786,6 +819,21 @@ impl Acl {
                 .filter(|command| command_categories(command) & bit != 0)
                 .copied()
                 .collect::<Vec<_>>();
+            if matches!(category, "keyspace" | "read") {
+                commands.retain(|command| *command != "object");
+                if category == "read" {
+                    commands.extend(
+                        OBJECT_SUBCOMMANDS
+                            .iter()
+                            .copied()
+                            .filter(|command| *command != "object|help"),
+                    );
+                } else {
+                    commands.extend_from_slice(OBJECT_SUBCOMMANDS);
+                }
+            } else if category == "slow" {
+                commands.extend_from_slice(OBJECT_SUBCOMMANDS);
+            }
             commands.sort_unstable();
             return Ok(commands);
         }
@@ -1012,16 +1060,22 @@ fn command_categories(command: &str) -> u32 {
             | "dump"
             | "exists"
             | "expire"
+            | "expiretime"
             | "flushall"
             | "flushdb"
             | "migrate"
+            | "object"
             | "persist"
             | "pexpire"
+            | "pexpiretime"
             | "pttl"
             | "restore"
             | "scan"
             | "ttl"
             | "type"
+            | "touch"
+            | "rename"
+            | "renamenx"
             | "unlink"
     );
     let read = matches!(
@@ -1033,6 +1087,7 @@ fn command_categories(command: &str) -> u32 {
             | "getbit"
             | "getrange"
             | "hscan"
+            | "hrandfield"
             | "hexists"
             | "hget"
             | "hgetall"
@@ -1044,6 +1099,7 @@ fn command_categories(command: &str) -> u32 {
             | "lindex"
             | "llen"
             | "lrange"
+            | "lpos"
             | "mget"
             | "lcs"
             | "strlen"
@@ -1085,12 +1141,24 @@ fn command_categories(command: &str) -> u32 {
             | "zrevrank"
             | "zscore"
             | "zscan"
+            | "zunion"
+            | "zinter"
+            | "zdiff"
+            | "zintercard"
+            | "zrandmember"
+            | "sort_ro"
+            | "expiretime"
+            | "pexpiretime"
+            | "touch"
+            | "object"
     );
     let write = matches!(
         command,
         "blmove"
+            | "blmpop"
             | "blpop"
             | "brpop"
+            | "bzmpop"
             | "bzpopmax"
             | "bzpopmin"
             | "decr"
@@ -1109,6 +1177,8 @@ fn command_categories(command: &str) -> u32 {
             | "incrby"
             | "incrbyfloat"
             | "lmove"
+            | "linsert"
+            | "lmpop"
             | "lpop"
             | "lpush"
             | "lpushx"
@@ -1157,6 +1227,14 @@ fn command_categories(command: &str) -> u32 {
             | "zincrby"
             | "zpopmax"
             | "zpopmin"
+            | "zunionstore"
+            | "zinterstore"
+            | "zdiffstore"
+            | "zrangestore"
+            | "zmpop"
+            | "rename"
+            | "renamenx"
+            | "sort"
             | "zrem"
             | "zremrangebylex"
             | "zremrangebyrank"
@@ -1165,6 +1243,7 @@ fn command_categories(command: &str) -> u32 {
     let kind = if matches!(
         command,
         "hdel"
+            | "hrandfield"
             | "hexists"
             | "hget"
             | "hgetall"
@@ -1204,10 +1283,14 @@ fn command_categories(command: &str) -> u32 {
     } else if matches!(
         command,
         "blmove"
+            | "blmpop"
             | "blpop"
             | "brpop"
+            | "linsert"
+            | "lmpop"
             | "lindex"
             | "llen"
+            | "lpos"
             | "lmove"
             | "lpop"
             | "lpush"
@@ -1221,7 +1304,7 @@ fn command_categories(command: &str) -> u32 {
             | "rpushx"
     ) {
         LIST
-    } else if command.starts_with('z') || command.starts_with("bzpop") {
+    } else if command.starts_with('z') || command.starts_with("bzpop") || command == "bzmpop" {
         SORTEDSET
     } else if matches!(
         command,
@@ -1286,6 +1369,9 @@ fn command_categories(command: &str) -> u32 {
         categories |= WRITE;
     }
     categories |= kind;
+    if matches!(command, "sort" | "sort_ro") {
+        categories |= SET | SORTEDSET | LIST;
+    }
     if matches!(
         command,
         "asking"
@@ -1322,7 +1408,7 @@ fn command_categories(command: &str) -> u32 {
     ) {
         categories |= ADMIN;
     }
-    if matches!(command, "pfdebug") {
+    if matches!(command, "pfdebug" | "sort" | "sort_ro") {
         categories |= DANGEROUS;
     }
     if matches!(
@@ -1347,7 +1433,16 @@ fn command_categories(command: &str) -> u32 {
     }
     if matches!(
         command,
-        "blmove" | "blpop" | "brpop" | "bzpopmax" | "bzpopmin" | "wait" | "xread" | "xreadgroup"
+        "blmove"
+            | "blmpop"
+            | "blpop"
+            | "brpop"
+            | "bzmpop"
+            | "bzpopmax"
+            | "bzpopmin"
+            | "wait"
+            | "xread"
+            | "xreadgroup"
     ) {
         categories |= BLOCKING;
     }
@@ -1389,6 +1484,9 @@ fn command_categories(command: &str) -> u32 {
             | "psetex"
             | "setex"
             | "lindex"
+            | "linsert"
+            | "lmpop"
+            | "lpos"
             | "lrange"
             | "lmove"
             | "lrem"
@@ -1453,6 +1551,23 @@ fn command_categories(command: &str) -> u32 {
             | "zremrangebylex"
             | "zremrangebyrank"
             | "zremrangebyscore"
+            | "zunion"
+            | "zinter"
+            | "zdiff"
+            | "zunionstore"
+            | "zinterstore"
+            | "zdiffstore"
+            | "zintercard"
+            | "zrangestore"
+            | "zrandmember"
+            | "zmpop"
+            | "bzmpop"
+            | "blmpop"
+            | "hrandfield"
+            | "sort"
+            | "sort_ro"
+            | "rename"
+            | "object"
     ) {
         categories |= SLOW;
     } else {
@@ -1468,8 +1583,27 @@ pub fn command_key_access(name: &[u8], args: &[Bytes], key: &[u8]) -> u8 {
     if matches!(name, b"EVAL" | b"EVALSHA") {
         return KEY_READ | KEY_WRITE;
     }
+    if matches!(name, b"LMPOP" | b"BLMPOP" | b"ZMPOP" | b"BZMPOP") {
+        return KEY_READ | KEY_WRITE;
+    }
+    if name == b"TOUCH" {
+        return KEY_READ;
+    }
     if matches!(name, b"LMOVE" | b"BLMOVE" | b"SMOVE") {
         return KEY_READ | KEY_WRITE;
+    }
+    if matches!(name, b"RENAME" | b"RENAMENX") {
+        if args.get(1).is_some_and(|source| source.as_ref() == key) {
+            return KEY_READ | KEY_WRITE;
+        }
+        return if args
+            .get(2)
+            .is_some_and(|destination| destination.as_ref() == key)
+        {
+            KEY_WRITE
+        } else {
+            0
+        };
     }
     if matches!(name, b"BITFIELD") {
         return KEY_READ | KEY_WRITE;
@@ -1514,6 +1648,36 @@ pub fn command_key_access(name: &[u8], args: &[Bytes], key: &[u8]) -> u8 {
             .is_some_and(|sources| sources.iter().any(|source| source.as_ref() == key));
         return (u8::from(destination) * KEY_WRITE) | (u8::from(source) * KEY_READ);
     }
+    if matches!(
+        name,
+        b"ZUNIONSTORE" | b"ZINTERSTORE" | b"ZDIFFSTORE" | b"ZRANGESTORE"
+    ) {
+        let destination = args
+            .get(1)
+            .is_some_and(|destination| destination.as_ref() == key);
+        let source = if name == b"ZRANGESTORE" {
+            args.get(2).is_some_and(|source| source.as_ref() == key)
+        } else {
+            let count_at = 2;
+            let count = args
+                .get(count_at)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            args.get(count_at + 1..count_at + 1 + count)
+                .is_some_and(|sources| sources.iter().any(|source| source.as_ref() == key))
+        };
+        return (u8::from(destination) * KEY_WRITE) | (u8::from(source) * KEY_READ);
+    }
+    if matches!(name, b"SORT" | b"SORT_RO") {
+        let source = args.get(1).is_some_and(|source| source.as_ref() == key);
+        let destination = name == b"SORT"
+            && args.iter().enumerate().any(|(index, arg)| {
+                arg.eq_ignore_ascii_case(b"STORE")
+                    && args.get(index + 1).is_some_and(|dest| dest.as_ref() == key)
+            });
+        return (u8::from(source) * KEY_READ) | (u8::from(destination) * KEY_WRITE);
+    }
     if matches!(name, b"WATCH" | b"XINFO") {
         return KEY_READ;
     }
@@ -1524,6 +1688,13 @@ pub fn command_key_access(name: &[u8], args: &[Bytes], key: &[u8]) -> u8 {
     } else {
         KEY_WRITE
     }
+}
+
+fn key_permission_error(username: &str, key: &[u8]) -> String {
+    format!(
+        "NOPERM User {username} has no permissions to access the '{}' key",
+        String::from_utf8_lossy(key)
+    )
 }
 
 pub fn is_write_command(name: &[u8]) -> bool {

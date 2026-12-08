@@ -833,6 +833,69 @@ fn full_resync_transfers_one_million_set_members_in_idempotent_chunks() {
 }
 
 #[test]
+fn full_resync_transfers_command_coverage_effects() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    assert_eq!(lc.cmd(&["RPUSH", "coverage:list", "a", "c"]), Reply::Int(2));
+    assert_eq!(
+        lc.cmd(&["LINSERT", "coverage:list", "BEFORE", "c", "b"]),
+        Reply::Int(3)
+    );
+    assert_eq!(
+        lc.cmd(&["LMPOP", "1", "coverage:list", "LEFT", "COUNT", "1"]),
+        Reply::Array(Some(vec![
+            Reply::bulk("coverage:list"),
+            Reply::Array(Some(vec![Reply::bulk("a")]))
+        ]))
+    );
+    assert_eq!(
+        lc.cmd(&["ZADD", "coverage:z1", "1", "a", "2", "b"]),
+        Reply::Int(2)
+    );
+    assert_eq!(lc.cmd(&["ZADD", "coverage:z2", "3", "c"]), Reply::Int(1));
+    assert_eq!(
+        lc.cmd(&[
+            "ZUNIONSTORE",
+            "coverage:union",
+            "2",
+            "coverage:z1",
+            "coverage:z2"
+        ]),
+        Reply::Int(3)
+    );
+    assert_eq!(
+        lc.cmd(&["PEXPIRE", "coverage:union", "600000"]),
+        Reply::Int(1)
+    );
+    assert_eq!(
+        lc.cmd(&["RENAME", "coverage:union", "coverage:renamed"]),
+        Reply::ok()
+    );
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("command coverage full resync", || link_up(&mut fc));
+    assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(lc.info("sync_full"), "1");
+    assert_eq!(
+        fc.cmd(&["LRANGE", "coverage:list", "0", "-1"]),
+        Reply::Array(Some(vec![Reply::bulk("b"), Reply::bulk("c")]))
+    );
+    assert_eq!(
+        fc.cmd(&["ZRANGE", "coverage:renamed", "0", "-1", "WITHSCORES"]),
+        Reply::Array(Some(vec![
+            Reply::bulk("a"),
+            Reply::bulk("1"),
+            Reply::bulk("b"),
+            Reply::bulk("2"),
+            Reply::bulk("c"),
+            Reply::bulk("3"),
+        ]))
+    );
+    assert_eq!(fc.cmd(&["EXISTS", "coverage:union"]), Reply::Int(0));
+}
+
+#[test]
 fn full_resync_preserves_stream_group_and_pending_entries() {
     let leader = node(&[]);
     let mut lc = leader.client();
