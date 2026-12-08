@@ -24,8 +24,9 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use parking_lot::{Mutex, MutexGuard};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify};
 
+use crate::cluster::key_slot;
 use crate::journal::{clock, Effect, Journal};
 use crate::zset::{ZAddOptions, ZAddResult, ZSet};
 
@@ -40,7 +41,9 @@ pub enum StoreError {
     HashFloatNonFinite,
     ZsetNan,
     NoSuchKey,
+    BusyKey,
     IndexOutOfRange,
+    Migrating,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
@@ -74,6 +77,7 @@ impl fmt::Display for Eviction {
 }
 
 const ENTRY_OVERHEAD: usize = 64;
+pub const SLOT_INDEX_OVERHEAD: usize = 32;
 const FIELD_OVERHEAD: usize = 48;
 const LIST_ELEMENT_OVERHEAD: usize = 16;
 const ZSET_OVERHEAD: usize = 64;
@@ -237,7 +241,9 @@ struct Shard {
     rng: u64,
     eviction_pool: Vec<(Bytes, Instant)>,
     watches: HashMap<Bytes, WatchSlot>,
+    migrations: HashMap<Bytes, MigrationKeyState>,
     blocked: HashMap<Bytes, VecDeque<Arc<ListWaiter>>>,
+    slot_keys: Option<HashMap<u16, HashSet<Bytes>>>,
 }
 
 impl Shard {
@@ -250,7 +256,9 @@ impl Shard {
             rng: if rng == 0 { 0x9e37_79b9_7f4a_7c15 } else { rng },
             eviction_pool: Vec::new(),
             watches: HashMap::new(),
+            migrations: HashMap::new(),
             blocked: HashMap::new(),
+            slot_keys: None,
         }
     }
 
@@ -304,10 +312,39 @@ impl Shard {
         key.len() + Self::value_size(value) + ENTRY_OVERHEAD
     }
 
+    fn accounted_entry_size(&self, key: &[u8], value: &Value) -> usize {
+        Self::entry_size(key, value) + usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD
+    }
+
+    fn index_add(&mut self, key: &Bytes) {
+        let Some(slot_keys) = self.slot_keys.as_mut() else {
+            return;
+        };
+        let slot = key_slot(key);
+        slot_keys.entry(slot).or_default().insert(key.clone());
+    }
+
+    fn index_remove(&mut self, key: &[u8]) {
+        let Some(slot_keys) = self.slot_keys.as_mut() else {
+            return;
+        };
+        let slot = key_slot(key);
+        let removed = slot_keys
+            .get_mut(&slot)
+            .is_some_and(|keys| keys.remove(key));
+        if removed {
+            let empty = slot_keys.get(&slot).is_some_and(HashSet::is_empty);
+            if empty {
+                slot_keys.remove(&slot);
+            }
+        }
+    }
+
     fn remove(&mut self, key: &[u8]) -> Option<Entry> {
         let entry = self.map.remove(key)?;
         self.bump_watch(key);
-        self.used -= Self::entry_size(key, &entry.val);
+        self.used -= self.accounted_entry_size(key, &entry.val);
+        self.index_remove(key);
         let slot = entry.slot as usize;
         self.keys.swap_remove(slot);
         if slot < self.keys.len() {
@@ -322,10 +359,29 @@ impl Shard {
     }
 
     fn insert(&mut self, key: Bytes, val: Value, exp: Option<Instant>, now: Instant) {
-        self.remove(&key);
+        if self.map.get(&key).is_some_and(|entry| entry.dead(now)) {
+            self.remove(&key);
+        }
+        let index_overhead = usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD;
+        if let Some(entry) = self.map.get_mut(&key) {
+            let old_size = Self::entry_size(&key, &entry.val) + index_overhead;
+            let new_size = Self::entry_size(&key, &val) + index_overhead;
+            self.used = self.used - old_size + new_size;
+            entry.val = val;
+            entry.exp = exp;
+            entry.last_access = now;
+            self.bump_watch(&key);
+            self.eviction_pool
+                .retain(|(candidate, _)| candidate != &key);
+            if let Some(at) = exp {
+                self.push_deadline(at, key);
+            }
+            return;
+        }
         self.bump_watch(&key);
         let slot = u32::try_from(self.keys.len()).expect("shard contains more than u32::MAX keys");
-        self.used += Self::entry_size(&key, &val);
+        self.used += self.accounted_entry_size(&key, &val);
+        self.index_add(&key);
         self.keys.push(key.clone());
         self.map.insert(
             key,
@@ -353,6 +409,9 @@ impl Shard {
     }
 
     fn clear(&mut self) {
+        if let Some(slot_keys) = self.slot_keys.as_mut() {
+            slot_keys.clear();
+        }
         self.map.clear();
         self.keys.clear();
         self.deadlines.clear();
@@ -469,7 +528,7 @@ impl Shard {
                         })?
                         .0;
                     let entry = self.map.get(&victim).expect("sampled key");
-                    freed += Self::entry_size(&victim, &entry.val);
+                    freed += self.accounted_entry_size(&victim, &entry.val);
                     victims.push(victim);
                     continue 'evict;
                 }
@@ -497,7 +556,7 @@ impl Shard {
                 self.eviction_pool.remove(0).0
             };
             let entry = self.map.get(&victim).expect("sampled key");
-            freed += Self::entry_size(&victim, &entry.val);
+            freed += self.accounted_entry_size(&victim, &entry.val);
             victims.push(victim);
         }
         Some(victims)
@@ -523,6 +582,81 @@ pub struct Store {
     blocked_clients: AtomicU64,
     blocked_served_total: AtomicU64,
     blocked_timeouts_total: AtomicU64,
+    cluster_index_enabled: bool,
+}
+
+struct MigrationKeyState {
+    writers: usize,
+    migrating: bool,
+    changed: Arc<Notify>,
+}
+
+pub struct WritePermit<'a> {
+    store: &'a Store,
+    keys: Vec<Bytes>,
+}
+
+pub struct MigrationFence<'a> {
+    store: &'a Store,
+    key: Bytes,
+}
+
+impl MigrationKeyState {
+    fn new() -> MigrationKeyState {
+        MigrationKeyState {
+            writers: 0,
+            migrating: false,
+            changed: Arc::new(Notify::new()),
+        }
+    }
+}
+
+impl MigrationFence<'_> {
+    pub fn delete(&self, now: Instant) -> bool {
+        let mut shard = self.store.lock(&self.key);
+        let mut sink = EffectSink::Journal;
+        let deleted = shard.del_key(self.store, &self.key, now, &mut sink);
+        if deleted {
+            sink.del(self.store, std::slice::from_ref(&self.key));
+        }
+        deleted
+    }
+}
+
+impl Drop for WritePermit<'_> {
+    fn drop(&mut self) {
+        let mut locked = self.store.lock_many(&self.keys);
+        for (index, key) in self.keys.iter().enumerate() {
+            let shard = locked.shard(index);
+            let remove = if let Some(entry) = shard.migrations.get_mut(key) {
+                entry.writers -= 1;
+                if entry.migrating && entry.writers == 0 {
+                    entry.changed.notify_one();
+                }
+                entry.writers == 0 && !entry.migrating
+            } else {
+                false
+            };
+            if remove {
+                shard.migrations.remove(key);
+            }
+        }
+    }
+}
+
+impl Drop for MigrationFence<'_> {
+    fn drop(&mut self) {
+        let mut shard = self.store.lock(&self.key);
+        let remove = if let Some(entry) = shard.migrations.get_mut(&self.key) {
+            entry.migrating = false;
+            entry.writers == 0
+        } else {
+            false
+        };
+        if remove {
+            shard.migrations.remove(&self.key);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -854,13 +988,13 @@ impl Shard {
             };
             if let Some(budget) = st.budget {
                 let old_size = old.as_ref().map_or(0, |(old_val, _)| {
-                    Shard::entry_size(&key, &Value::Str(old_val.clone()))
+                    self.accounted_entry_size(&key, &Value::Str(old_val.clone()))
                 });
                 let target_used = self
                     .used
                     .checked_sub(old_size)
                     .and_then(|used| {
-                        used.checked_add(Shard::entry_size(&key, &Value::Str(val.clone())))
+                        used.checked_add(self.accounted_entry_size(&key, &Value::Str(val.clone())))
                     })
                     .ok_or(StoreError::Oom)?;
                 let protected = [key.clone()];
@@ -911,11 +1045,13 @@ impl Shard {
             let old_size = self
                 .map
                 .get(key)
-                .map_or(0, |entry| Shard::entry_size(key, &entry.val));
+                .map_or(0, |entry| self.accounted_entry_size(key, &entry.val));
             let target_used = self
                 .used
                 .checked_sub(old_size)
-                .and_then(|used| used.checked_add(Shard::entry_size(key, &Value::Str(val.clone()))))
+                .and_then(|used| {
+                    used.checked_add(self.accounted_entry_size(key, &Value::Str(val.clone())))
+                })
                 .ok_or(StoreError::Oom)?;
             let protected = [Bytes::copy_from_slice(key)];
             let victims = self
@@ -1108,6 +1244,7 @@ impl Shard {
                 }
                 let add = key.len()
                     + ENTRY_OVERHEAD
+                    + usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD
                     + changes
                         .iter()
                         .map(|(field, val)| field.len() + val.len() + FIELD_OVERHEAD)
@@ -1296,7 +1433,11 @@ impl Shard {
         }
         if !exists {
             extra = extra
-                .checked_add(key.len() + ENTRY_OVERHEAD)
+                .checked_add(
+                    key.len()
+                        + ENTRY_OVERHEAD
+                        + usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD,
+                )
                 .ok_or(StoreError::Oom)?;
         }
         let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
@@ -1453,6 +1594,9 @@ impl Shard {
         } else {
             key.len()
                 .checked_add(ENTRY_OVERHEAD)
+                .and_then(|size| {
+                    size.checked_add(usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD)
+                })
                 .and_then(|size| size.checked_add(extra))
                 .ok_or(StoreError::Oom)?
         };
@@ -2318,6 +2462,7 @@ impl Store {
             blocked_clients: AtomicU64::new(0),
             blocked_served_total: AtomicU64::new(0),
             blocked_timeouts_total: AtomicU64::new(0),
+            cluster_index_enabled: false,
         }
     }
 
@@ -2333,6 +2478,71 @@ impl Store {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    pub fn enable_cluster_index(&mut self) {
+        if self.cluster_index_enabled {
+            return;
+        }
+        for shard in &mut self.shards {
+            let shard = shard.0.get_mut();
+            shard.slot_keys = Some(HashMap::new());
+            for key in shard.map.keys() {
+                let slot = key_slot(key);
+                shard
+                    .slot_keys
+                    .as_mut()
+                    .expect("cluster index enabled")
+                    .entry(slot)
+                    .or_default()
+                    .insert(key.clone());
+            }
+            shard.used += shard.map.len() * SLOT_INDEX_OVERHEAD;
+        }
+        self.cluster_index_enabled = true;
+    }
+
+    pub fn slot_index_enabled(&self) -> bool {
+        self.cluster_index_enabled
+    }
+
+    pub fn count_keys_in_slot(&self, slot: u16) -> Option<u32> {
+        if !self.cluster_index_enabled {
+            return None;
+        }
+        let guards: Vec<_> = self.shards.iter().map(|shard| shard.0.lock()).collect();
+        Some(
+            guards
+                .iter()
+                .map(|shard| {
+                    shard
+                        .slot_keys
+                        .as_ref()
+                        .and_then(|keys| keys.get(&slot))
+                        .map_or(0, HashSet::len)
+                })
+                .sum::<usize>()
+                .min(u32::MAX as usize) as u32,
+        )
+    }
+
+    pub fn keys_in_slot(&self, slot: u16, limit: usize) -> Option<Vec<Bytes>> {
+        if !self.cluster_index_enabled {
+            return None;
+        }
+        let mut keys = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.0.lock();
+            if let Some(slot_keys) = &guard.slot_keys {
+                if let Some(set) = slot_keys.get(&slot) {
+                    keys.extend(set.iter().take(limit.saturating_sub(keys.len())).cloned());
+                }
+            }
+            if keys.len() >= limit {
+                break;
+            }
+        }
+        Some(keys)
     }
 
     pub fn maxmemory(&self) -> usize {
@@ -2489,6 +2699,77 @@ impl Store {
             store: self,
             locked: Multi { idx, guards },
             effects: Vec::new(),
+        }
+    }
+
+    pub fn try_write_permit(&self, keys: &[Bytes]) -> Result<WritePermit<'_>, StoreError> {
+        let mut unique = keys.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        let mut locked = self.lock_many(&unique);
+        for (index, key) in unique.iter().enumerate() {
+            if locked
+                .shard(index)
+                .migrations
+                .get(key)
+                .is_some_and(|entry| entry.migrating)
+            {
+                return Err(StoreError::Migrating);
+            }
+        }
+        for (index, key) in unique.iter().enumerate() {
+            let entry = locked
+                .shard(index)
+                .migrations
+                .entry(key.clone())
+                .or_insert_with(MigrationKeyState::new);
+            entry.writers += 1;
+        }
+        Ok(WritePermit {
+            store: self,
+            keys: unique,
+        })
+    }
+
+    pub async fn begin_migration(
+        &self,
+        key: &[u8],
+        timeout: Duration,
+    ) -> Result<MigrationFence<'_>, StoreError> {
+        let key = Bytes::copy_from_slice(key);
+        let changed = {
+            let mut shard = self.lock(&key);
+            let entry = shard
+                .migrations
+                .entry(key.clone())
+                .or_insert_with(MigrationKeyState::new);
+            if entry.migrating {
+                return Err(StoreError::Migrating);
+            }
+            entry.migrating = true;
+            entry.changed.clone()
+        };
+        let fence = MigrationFence {
+            store: self,
+            key: key.clone(),
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let notified = changed.notified();
+            let ready = {
+                let shard = self.lock(&key);
+                shard
+                    .migrations
+                    .get(&key)
+                    .is_some_and(|entry| entry.writers == 0)
+            };
+            if ready {
+                return Ok(fence);
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                drop(fence);
+                return Err(StoreError::Migrating);
+            }
         }
     }
 
@@ -2700,6 +2981,7 @@ impl Store {
             BlockedOp::Move { src, .. } => vec![src.clone()],
         };
         let (waiter, mut receiver) = {
+            let _write_permit = self.try_write_permit(&lock_keys)?;
             let mut txn = self.txn(&lock_keys, false);
             let now = Instant::now();
             let has_waiters = queue_keys.iter().any(|key| {
@@ -3295,11 +3577,11 @@ impl Store {
                 let old_size = shard
                     .map
                     .get(key)
-                    .map_or(0, |e| Shard::entry_size(key, &e.val));
+                    .map_or(0, |e| shard.accounted_entry_size(key, &e.val));
                 target_used = target_used
                     .checked_sub(old_size)
                     .and_then(|used| {
-                        used.checked_add(Shard::entry_size(key, &Value::Str(val.clone())))
+                        used.checked_add(shard.accounted_entry_size(key, &Value::Str(val.clone())))
                     })
                     .ok_or(StoreError::Oom)?;
             }
@@ -3368,6 +3650,24 @@ impl Store {
         for s in all.iter_mut() {
             s.clear();
         }
+    }
+
+    pub fn flush_checked(&self) -> Result<(), StoreError> {
+        let mut all: Vec<_> = self.shards.iter().map(|s| s.0.lock()).collect();
+        if all.iter().any(|shard| {
+            shard
+                .migrations
+                .values()
+                .any(|entry| entry.writers > 0 || entry.migrating)
+        }) {
+            return Err(StoreError::Migrating);
+        }
+        let mut sink = EffectSink::Journal;
+        sink.flush(self);
+        for shard in all.iter_mut() {
+            shard.clear();
+        }
+        Ok(())
     }
 
     /// Active expiry: removes up to `budget` due keys per shard. Each shard is
@@ -3592,6 +3892,102 @@ impl Store {
         self.lock(&key).insert(key, val, exp, Instant::now());
     }
 
+    pub fn dump_value(
+        &self,
+        key: &[u8],
+        now: Instant,
+    ) -> Result<Option<(Value, Option<u64>)>, StoreError> {
+        let shard_id = self.shard_of(key);
+        let mut shard = self.shards[shard_id].0.lock();
+        let mut sink = EffectSink::Journal;
+        let Some(entry) = shard.live(key, now, self, &mut sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        Ok(Some((
+            entry.val.clone(),
+            entry.exp.map(|expires_at| clock().unix_ms(expires_at)),
+        )))
+    }
+
+    pub fn restore_value(
+        &self,
+        key: Bytes,
+        value: Value,
+        expires_at: Option<u64>,
+        replace: bool,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let mut txn = self.txn(std::slice::from_ref(&key), false);
+        if txn.exists(std::slice::from_ref(&key), now) > 0 && !replace {
+            return Err(StoreError::BusyKey);
+        }
+
+        let victims = {
+            let shard = txn.locked.shard_id(self.shard_of(&key));
+            if let Some(budget) = self.budget {
+                let old_size = shard
+                    .map
+                    .get(&key)
+                    .map_or(0, |entry| shard.accounted_entry_size(&key, &entry.val));
+                let target_used = shard
+                    .used
+                    .checked_sub(old_size)
+                    .and_then(|used| used.checked_add(shard.accounted_entry_size(&key, &value)))
+                    .ok_or(StoreError::Oom)?;
+                let protected = [key.clone()];
+                let victims = shard
+                    .eviction_plan(target_used, &protected, budget, self.eviction)
+                    .ok_or(StoreError::Oom)?;
+                for victim in &victims {
+                    shard.remove(victim);
+                }
+                victims
+            } else {
+                Vec::new()
+            }
+        };
+        if !victims.is_empty() {
+            txn.effects.push(Effect::Del(victims.clone()));
+            self.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        if replace {
+            txn.del(std::slice::from_ref(&key), now);
+        }
+
+        match value {
+            Value::Str(value) => {
+                txn.set(key.clone(), value, SetOpts::default(), now)?;
+            }
+            Value::Hash(fields) => {
+                let fields: Vec<_> = fields.into_iter().collect();
+                for chunk in fields.chunks(1024) {
+                    txn.hset(key.clone(), chunk.to_vec(), now)?;
+                }
+            }
+            Value::List(values) => {
+                let values: Vec<_> = values.into_iter().collect();
+                for chunk in values.chunks(1024) {
+                    txn.list_push(key.clone(), chunk.to_vec(), ListSide::Right, false, now)?;
+                }
+            }
+            Value::ZSet(zset) => {
+                let pairs = zset
+                    .ordered()
+                    .into_iter()
+                    .map(|(member, score)| (score, member))
+                    .collect::<Vec<_>>();
+                for chunk in pairs.chunks(1024) {
+                    txn.zadd(key.clone(), chunk, ZAddOptions::default(), now)?;
+                }
+            }
+        }
+        if let Some(expires_at) = expires_at {
+            txn.expire_at(&key, clock().instant(expires_at), now);
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     fn deadlines(&self) -> usize {
         self.shards.iter().map(|s| s.0.lock().deadlines.len()).sum()
@@ -3599,15 +3995,26 @@ impl Store {
 
     #[cfg(test)]
     fn check_invariants(&self) {
-        for shard in &self.shards {
+        for (shard_id, shard) in self.shards.iter().enumerate() {
             let shard = shard.0.lock();
             assert_eq!(shard.keys.len(), shard.map.len());
+            assert!(shard.map.keys().all(|key| self.shard_of(key) == shard_id));
             let used: usize = shard
                 .map
                 .iter()
-                .map(|(key, entry)| Shard::entry_size(key, &entry.val))
+                .map(|(key, entry)| shard.accounted_entry_size(key, &entry.val))
                 .sum();
             assert_eq!(shard.used, used);
+            if let Some(slot_keys) = &shard.slot_keys {
+                let mut expected: HashMap<u16, HashSet<Bytes>> = HashMap::new();
+                for key in shard.map.keys() {
+                    expected
+                        .entry(key_slot(key))
+                        .or_default()
+                        .insert(key.clone());
+                }
+                assert_eq!(slot_keys, &expected);
+            }
             for (key, entry) in &shard.map {
                 assert_eq!(shard.keys[entry.slot as usize], *key);
             }
@@ -4160,6 +4567,11 @@ impl Txn<'_> {
                     } else {
                         dst.len()
                             .checked_add(ENTRY_OVERHEAD)
+                            .and_then(|entry| {
+                                entry.checked_add(
+                                    usize::from(shard.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD,
+                                )
+                            })
                             .and_then(|entry| entry.checked_add(size))
                     }
                 })
@@ -4169,9 +4581,15 @@ impl Txn<'_> {
                     .len()
                     .checked_add(LIST_ELEMENT_OVERHEAD)
                     .and_then(|size| {
-                        if source_len == 1 {
+                        if source_len == 1 && src != dst {
                             src.len()
                                 .checked_add(ENTRY_OVERHEAD)
+                                .and_then(|entry| {
+                                    entry.checked_add(
+                                        usize::from(shard.slot_keys.is_some())
+                                            * SLOT_INDEX_OVERHEAD,
+                                    )
+                                })
                                 .and_then(|entry| size.checked_add(entry))
                         } else {
                             Some(size)
@@ -4403,6 +4821,19 @@ impl Txn<'_> {
             }
         }
         (count, digest)
+    }
+
+    pub fn check_no_active_writes(&self) -> Result<(), StoreError> {
+        if self.locked.guards.iter().any(|(_, shard)| {
+            shard
+                .migrations
+                .values()
+                .any(|entry| entry.writers > 0 || entry.migrating)
+        }) {
+            Err(StoreError::Migrating)
+        } else {
+            Ok(())
+        }
     }
 
     pub fn watches_valid(&mut self, tokens: &[WatchToken]) -> bool {
@@ -5149,6 +5580,59 @@ mod tests {
     }
 
     proptest! {
+        #[test]
+        fn cluster_slot_index_matches_scan_after_mutations(
+            ops in prop::collection::vec((0u8..6, 0u8..16, 0u8..8), 0..200)
+        ) {
+            let mut st = Store::new(8);
+            st.enable_cluster_index();
+            let now = Instant::now();
+            let slots: HashSet<u16> = (0u8..16)
+                .map(|id| key_slot(format!("idx{{{id}}}").as_bytes()))
+                .collect();
+            for (op, id, value_id) in ops {
+                let key = b(&format!("idx{{{id}}}"));
+                let value = b(&format!("value-{value_id}"));
+                match op {
+                    0 => { let _ = st.set(key, value, SetOpts::default(), now); }
+                    1 => { st.del(&[key], now); }
+                    2 => {
+                        st.apply(Effect::Set { key, val: value, exp: None });
+                    }
+                    3 => {
+                        st.apply(Effect::Del(vec![key]));
+                    }
+                    4 => {
+                        let _ = st.set(
+                            key.clone(),
+                            value,
+                            SetOpts {
+                                expires_at: Some(now - Duration::from_millis(1)),
+                                ..Default::default()
+                            },
+                            now,
+                        );
+                        let _ = st.get(&key, now);
+                    }
+                    _ => st.flush(),
+                }
+                st.check_invariants();
+                for slot in &slots {
+                    let indexed: HashSet<Bytes> = st
+                        .keys_in_slot(*slot, usize::MAX)
+                        .unwrap()
+                        .into_iter()
+                        .collect();
+                    let scanned: HashSet<Bytes> = (0..st.shard_count())
+                        .flat_map(|shard| st.dump_shard(shard).into_iter().map(|entry| entry.0))
+                        .filter(|key| key_slot(key) == *slot)
+                        .collect();
+                    assert_eq!(indexed, scanned);
+                    assert_eq!(st.count_keys_in_slot(*slot), Some(indexed.len() as u32));
+                }
+            }
+        }
+
         #[test]
         fn accounting_invariants_hold_after_random_operations(
             ops in prop::collection::vec((0u8..11, 0u8..8, 0u8..32), 0..250)

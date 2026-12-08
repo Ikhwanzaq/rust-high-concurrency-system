@@ -69,6 +69,9 @@ struct Args {
     /// reconnects can continue instead of copying everything again.
     #[arg(long, default_value_t = 16 << 20)]
     repl_backlog_size: usize,
+    /// Enable Redis Cluster slot routing and persistent node metadata.
+    #[arg(long)]
+    cluster_enabled: bool,
     /// Seconds without a byte from the leader before a replica reconnects.
     #[arg(long, default_value_t = 5)]
     repl_timeout: u64,
@@ -131,6 +134,7 @@ fn main() -> std::io::Result<()> {
             replicaof: a.replicaof,
             timeout: Duration::from_secs(a.repl_timeout.max(1)),
         };
+        cfg.cluster_enabled = a.cluster_enabled;
         if let Some(s) = a.shards {
             cfg.shards = s;
         }
