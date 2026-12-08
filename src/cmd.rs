@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1512,7 +1512,7 @@ fn parse_blocking_stream_options(
             )?);
             index += 2;
         } else if args[index].eq_ignore_ascii_case(b"BLOCK") && !has_block {
-            timeout = blocking_timeout(args.get(index + 1).ok_or("ERR syntax error")?)?;
+            timeout = stream_block_timeout(args.get(index + 1).ok_or("ERR syntax error")?)?;
             has_block = true;
             index += 2;
         } else if is_group && args[index].eq_ignore_ascii_case(b"NOACK") && !noack {
@@ -2339,6 +2339,26 @@ pub(crate) fn blocking_timeout(value: &[u8]) -> Result<Option<Duration>, String>
     Duration::try_from_secs_f64(seconds)
         .map(Some)
         .map_err(|_| "ERR timeout is not a float or out of range".into())
+}
+
+fn stream_block_timeout(value: &[u8]) -> Result<Option<Duration>, String> {
+    let timeout = parse_i64(value)
+        .ok_or_else(|| "ERR timeout is not an integer or out of range".to_string())?;
+    if timeout < 0 {
+        return Err("ERR timeout is negative".into());
+    }
+    if timeout == 0 {
+        return Ok(None);
+    }
+    let timeout_ms = timeout as u64;
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    if now_ms.saturating_add(u128::from(timeout_ms)) > i64::MAX as u128 {
+        return Err("ERR timeout is out of range".into());
+    }
+    Ok(Some(Duration::from_millis(timeout_ms)))
 }
 
 fn validate_block_timeout(value: &[u8]) -> Result<(), String> {
@@ -4413,7 +4433,7 @@ fn execute_stream_read(
             count = Some(stream_count(a.get(index + 1).ok_or("ERR syntax error")?)?);
             index += 2;
         } else if a[index].eq_ignore_ascii_case(b"BLOCK") {
-            let _ = blocking_timeout(a.get(index + 1).ok_or("ERR syntax error")?)?;
+            let _ = stream_block_timeout(a.get(index + 1).ok_or("ERR syntax error")?)?;
             index += 2;
         } else if is_group && a[index].eq_ignore_ascii_case(b"NOACK") && !noack {
             noack = true;
