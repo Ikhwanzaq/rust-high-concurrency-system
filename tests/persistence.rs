@@ -448,6 +448,55 @@ fn sorted_set_aof_restart_preserves_digest() {
 }
 
 #[test]
+fn stream_aof_restart_preserves_group_pel_and_last_delivered() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut client = server.client();
+    assert_eq!(
+        client.cmd(&["XADD", "orders", "1-0", "id", "one"]),
+        Reply::bulk("1-0")
+    );
+    assert_eq!(
+        client.cmd(&["XADD", "orders", "2-0", "id", "two"]),
+        Reply::bulk("2-0")
+    );
+    assert_eq!(
+        client.cmd(&["XGROUP", "CREATE", "orders", "workers", "0-0"]),
+        Reply::ok()
+    );
+    assert!(matches!(
+        client.cmd(&[
+            "XREADGROUP",
+            "GROUP",
+            "workers",
+            "consumer",
+            "COUNT",
+            "2",
+            "STREAMS",
+            "orders",
+            ">"
+        ]),
+        Reply::Array(Some(_))
+    ));
+    let expected_digest = client.cmd(&["DEBUG", "DIGEST"]);
+    let expected_pending = client.cmd(&["XPENDING", "orders", "workers"]);
+    let expected_groups = client.cmd(&["XINFO", "GROUPS", "orders"]);
+    drop(client);
+    server.kill9();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected_digest);
+    assert_eq!(
+        client.cmd(&["XPENDING", "orders", "workers"]),
+        expected_pending
+    );
+    assert_eq!(client.cmd(&["XINFO", "GROUPS", "orders"]), expected_groups);
+    restarted.stop();
+}
+
+#[test]
 fn blocking_list_conservation_aof_always_restart_digest() {
     const CLIENTS: usize = 32;
     const ITEMS_PER_CLIENT: usize = 32;

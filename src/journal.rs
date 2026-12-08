@@ -27,6 +27,7 @@ use parking_lot::{Condvar, Mutex};
 use tokio::sync::watch;
 
 use crate::resp;
+use crate::stream::StreamId;
 
 /// Maps the store's monotonic deadlines to wall-clock milliseconds and back.
 /// Anchored once per process, so later wall-clock jumps do not move deadlines.
@@ -126,6 +127,77 @@ pub enum Effect {
         count: i64,
         value: Bytes,
     },
+    XAdd {
+        key: Bytes,
+        id: StreamId,
+        fields: Vec<(Bytes, Bytes)>,
+    },
+    XDel {
+        key: Bytes,
+        ids: Vec<StreamId>,
+    },
+    XGroupCreate {
+        key: Bytes,
+        group: Bytes,
+        id: StreamId,
+        entries_read: Option<u64>,
+        mkstream: bool,
+    },
+    XGroupSetId {
+        key: Bytes,
+        group: Bytes,
+        id: StreamId,
+        entries_read: Option<u64>,
+    },
+    XGroupDestroy {
+        key: Bytes,
+        group: Bytes,
+    },
+    XConsumerCreate {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+        now_ms: u64,
+    },
+    XConsumerDel {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+    },
+    XDeliver {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+        now_ms: u64,
+        last_delivered: StreamId,
+        entries_read: Option<u64>,
+        ids: Vec<StreamId>,
+    },
+    XAck {
+        key: Bytes,
+        group: Bytes,
+        ids: Vec<StreamId>,
+    },
+    XClaimSet {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+        delivery_ms: u64,
+        ids: Vec<(StreamId, u64)>,
+    },
+    XStreamMeta {
+        key: Bytes,
+        last_id: StreamId,
+        entries_added: u64,
+        max_deleted_id: StreamId,
+    },
+    XConsumerState {
+        key: Bytes,
+        group: Bytes,
+        consumer: Bytes,
+        seen_ms: u64,
+        active_ms: u64,
+    },
     Del(Vec<Bytes>),
     ExpireAt(Bytes, u64),
     Persist(Bytes),
@@ -147,6 +219,18 @@ impl Effect {
             Effect::ListPush { values, .. } => 2 + values.len(),
             Effect::ListPop { .. } => 3,
             Effect::ListSet { .. } | Effect::ListTrim { .. } | Effect::ListRem { .. } => 4,
+            Effect::XAdd { fields, .. } => 3 + fields.len() * 2,
+            Effect::XDel { ids, .. } => 2 + ids.len(),
+            Effect::XAck { ids, .. } => 3 + ids.len(),
+            Effect::XGroupCreate { .. } => 6,
+            Effect::XGroupSetId { .. } => 5,
+            Effect::XGroupDestroy { .. } => 3,
+            Effect::XConsumerCreate { .. } => 5,
+            Effect::XConsumerDel { .. } => 4,
+            Effect::XDeliver { ids, .. } => 7 + ids.len(),
+            Effect::XClaimSet { ids, .. } => 5 + ids.len() * 2,
+            Effect::XStreamMeta { .. } => 5,
+            Effect::XConsumerState { .. } => 6,
             Effect::Del(keys) => 1 + keys.len(),
             Effect::ExpireAt(_, _) => 3,
             Effect::Persist(_) => 2,
@@ -240,6 +324,179 @@ impl Effect {
                 resp::bulk(out, b.format(*count).as_bytes());
                 resp::bulk(out, value);
             }
+            Effect::XAdd { key, id, fields } => {
+                resp::bulk(out, b"XADD");
+                resp::bulk(out, key);
+                let id = format!("{}-{}", id.ms, id.seq);
+                resp::bulk(out, id.as_bytes());
+                for (field, value) in fields {
+                    resp::bulk(out, field);
+                    resp::bulk(out, value);
+                }
+            }
+            Effect::XDel { key, ids } | Effect::XAck { key, group: _, ids } => {
+                resp::bulk(
+                    out,
+                    if matches!(self, Effect::XDel { .. }) {
+                        b"XDEL"
+                    } else {
+                        b"XACK"
+                    },
+                );
+                resp::bulk(out, key);
+                if let Effect::XAck { group, .. } = self {
+                    resp::bulk(out, group);
+                }
+                for id in ids {
+                    let id = format!("{}-{}", id.ms, id.seq);
+                    resp::bulk(out, id.as_bytes());
+                }
+            }
+            Effect::XGroupCreate {
+                key,
+                group,
+                id,
+                entries_read,
+                mkstream,
+            } => {
+                resp::bulk(out, b"XGROUPCREATE");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                let id = format!("{}-{}", id.ms, id.seq);
+                resp::bulk(out, id.as_bytes());
+                resp::bulk(
+                    out,
+                    entries_read
+                        .map_or_else(|| "-1".into(), |n| n.to_string())
+                        .as_bytes(),
+                );
+                resp::bulk(out, if *mkstream { b"1" } else { b"0" });
+            }
+            Effect::XGroupSetId {
+                key,
+                group,
+                id,
+                entries_read,
+            } => {
+                resp::bulk(out, b"XGROUPSETID");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                let id = format!("{}-{}", id.ms, id.seq);
+                resp::bulk(out, id.as_bytes());
+                resp::bulk(
+                    out,
+                    entries_read
+                        .map_or_else(|| "-1".into(), |n| n.to_string())
+                        .as_bytes(),
+                );
+            }
+            Effect::XGroupDestroy { key, group } => {
+                resp::bulk(out, b"XGROUPDESTROY");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+            }
+            Effect::XConsumerCreate {
+                key,
+                group,
+                consumer,
+                now_ms,
+            } => {
+                resp::bulk(out, b"XCONSUMERCREATE");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*now_ms).as_bytes());
+            }
+            Effect::XConsumerDel {
+                key,
+                group,
+                consumer,
+            } => {
+                resp::bulk(out, b"XCONSUMERDEL");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+            }
+            Effect::XDeliver {
+                key,
+                group,
+                consumer,
+                now_ms,
+                last_delivered,
+                entries_read,
+                ids,
+            } => {
+                resp::bulk(out, b"XDELIVER");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*now_ms).as_bytes());
+                let last_delivered = format!("{}-{}", last_delivered.ms, last_delivered.seq);
+                resp::bulk(out, last_delivered.as_bytes());
+                resp::bulk(
+                    out,
+                    entries_read
+                        .map_or_else(|| "-1".into(), |n| n.to_string())
+                        .as_bytes(),
+                );
+                for id in ids {
+                    let id = format!("{}-{}", id.ms, id.seq);
+                    resp::bulk(out, id.as_bytes());
+                }
+            }
+            Effect::XClaimSet {
+                key,
+                group,
+                consumer,
+                delivery_ms,
+                ids,
+            } => {
+                resp::bulk(out, b"XCLAIMSET");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*delivery_ms).as_bytes());
+                for (id, count) in ids {
+                    let id = format!("{}-{}", id.ms, id.seq);
+                    resp::bulk(out, id.as_bytes());
+                    let mut b = itoa::Buffer::new();
+                    resp::bulk(out, b.format(*count).as_bytes());
+                }
+            }
+            Effect::XStreamMeta {
+                key,
+                last_id,
+                entries_added,
+                max_deleted_id,
+            } => {
+                resp::bulk(out, b"XSTREAMMETA");
+                resp::bulk(out, key);
+                let last_id = format!("{}-{}", last_id.ms, last_id.seq);
+                resp::bulk(out, last_id.as_bytes());
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*entries_added).as_bytes());
+                let max_deleted_id = format!("{}-{}", max_deleted_id.ms, max_deleted_id.seq);
+                resp::bulk(out, max_deleted_id.as_bytes());
+            }
+            Effect::XConsumerState {
+                key,
+                group,
+                consumer,
+                seen_ms,
+                active_ms,
+            } => {
+                resp::bulk(out, b"XCONSUMERSTATE");
+                resp::bulk(out, key);
+                resp::bulk(out, group);
+                resp::bulk(out, consumer);
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*seen_ms).as_bytes());
+                let mut b = itoa::Buffer::new();
+                resp::bulk(out, b.format(*active_ms).as_bytes());
+            }
             Effect::Del(keys) => {
                 resp::bulk(out, b"DEL");
                 for key in keys {
@@ -267,6 +524,10 @@ impl Effect {
     pub fn parse(a: &[Bytes]) -> Option<Effect> {
         let ms = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<u64>().ok();
         let signed = |b: &Bytes| std::str::from_utf8(b).ok()?.parse::<i64>().ok();
+        let entries_read = |b: &Bytes| match &b[..] {
+            b"-1" => Some(None),
+            _ => Some(Some(ms(b)?)),
+        };
         Some(match (&a.first()?[..], a.len()) {
             (b"SET", 3) => Effect::Set {
                 key: a[1].clone(),
@@ -336,6 +597,94 @@ impl Effect {
                 key: a[1].clone(),
                 count: signed(&a[2])?,
                 value: a[3].clone(),
+            },
+            (b"XADD", n) if n >= 5 && n % 2 == 1 => Effect::XAdd {
+                key: a[1].clone(),
+                id: StreamId::parse(&a[2])?,
+                fields: a[3..]
+                    .chunks(2)
+                    .map(|pair| (pair[0].clone(), pair[1].clone()))
+                    .collect(),
+            },
+            (b"XDEL", n) if n >= 3 => Effect::XDel {
+                key: a[1].clone(),
+                ids: a[2..]
+                    .iter()
+                    .map(|id| StreamId::parse(id))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+            (b"XGROUPCREATE", 6) if &a[5][..] == b"0" || &a[5][..] == b"1" => {
+                Effect::XGroupCreate {
+                    key: a[1].clone(),
+                    group: a[2].clone(),
+                    id: StreamId::parse(&a[3])?,
+                    entries_read: entries_read(&a[4])?,
+                    mkstream: &a[5][..] == b"1",
+                }
+            }
+            (b"XGROUPSETID", 5) => Effect::XGroupSetId {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                id: StreamId::parse(&a[3])?,
+                entries_read: entries_read(&a[4])?,
+            },
+            (b"XGROUPDESTROY", 3) => Effect::XGroupDestroy {
+                key: a[1].clone(),
+                group: a[2].clone(),
+            },
+            (b"XCONSUMERCREATE", 5) => Effect::XConsumerCreate {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+                now_ms: ms(&a[4])?,
+            },
+            (b"XCONSUMERDEL", 4) => Effect::XConsumerDel {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+            },
+            (b"XDELIVER", n) if n >= 7 => Effect::XDeliver {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+                now_ms: ms(&a[4])?,
+                last_delivered: StreamId::parse(&a[5])?,
+                entries_read: entries_read(&a[6])?,
+                ids: a[7..]
+                    .iter()
+                    .map(|id| StreamId::parse(id))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+            (b"XACK", n) if n >= 4 => Effect::XAck {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                ids: a[3..]
+                    .iter()
+                    .map(|id| StreamId::parse(id))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+            (b"XCLAIMSET", n) if n >= 7 && n % 2 == 1 => Effect::XClaimSet {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+                delivery_ms: ms(&a[4])?,
+                ids: a[5..]
+                    .chunks(2)
+                    .map(|pair| Some((StreamId::parse(&pair[0])?, ms(&pair[1])?)))
+                    .collect::<Option<Vec<_>>>()?,
+            },
+            (b"XSTREAMMETA", 5) => Effect::XStreamMeta {
+                key: a[1].clone(),
+                last_id: StreamId::parse(&a[2])?,
+                entries_added: ms(&a[3])?,
+                max_deleted_id: StreamId::parse(&a[4])?,
+            },
+            (b"XCONSUMERSTATE", 6) => Effect::XConsumerState {
+                key: a[1].clone(),
+                group: a[2].clone(),
+                consumer: a[3].clone(),
+                seen_ms: ms(&a[4])?,
+                active_ms: ms(&a[5])?,
             },
             (b"DEL", n) if n >= 2 => Effect::Del(a[1..].to_vec()),
             (b"PEXPIREAT", 3) => Effect::ExpireAt(a[1].clone(), ms(&a[2])?),
@@ -603,7 +952,7 @@ impl Journal {
         }
     }
 
-    fn effect(&self, effect: Effect) {
+    pub(crate) fn effect(&self, effect: Effect) {
         self.append(|out| {
             resp::array_len(out, effect.arg_count());
             effect.encode_args(out);

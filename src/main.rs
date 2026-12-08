@@ -34,7 +34,7 @@ struct Args {
     #[arg(long, default_value_t = 10_000)]
     max_clients: usize,
     /// Largest accepted value or argument, bytes.
-    #[arg(long, default_value_t = 16 << 20)]
+    #[arg(long, default_value_t = 512 << 20)]
     max_bulk: usize,
     /// Close idle connections after this many seconds (0 = never).
     #[arg(long, default_value_t = 0)]

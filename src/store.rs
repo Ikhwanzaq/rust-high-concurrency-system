@@ -28,6 +28,7 @@ use tokio::sync::{oneshot, Notify};
 
 use crate::cluster::key_slot;
 use crate::journal::{clock, Effect, Journal};
+use crate::stream::{AddError, Consumer, Group, Pending, Stream, StreamId, StreamIdSpec};
 use crate::zset::{ZAddOptions, ZAddResult, ZSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +44,9 @@ pub enum StoreError {
     NoSuchKey,
     BusyKey,
     IndexOutOfRange,
+    InvalidStreamId,
+    StreamIdNotGreater,
+    NoGroup,
     Migrating,
 }
 
@@ -144,6 +148,7 @@ pub enum Value {
     Hash(HashMap<Bytes, Bytes>),
     List(VecDeque<Bytes>),
     ZSet(ZSet),
+    Stream(Box<Stream>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +157,7 @@ pub enum ValueType {
     Hash,
     List,
     ZSet,
+    Stream,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,6 +209,10 @@ fn digest_entry(key: &Bytes, value: &Value, exp: Option<u64>) -> u64 {
                 member.hash(&mut entry);
                 score.to_bits().hash(&mut entry);
             }
+        }
+        Value::Stream(stream) => {
+            4u8.hash(&mut entry);
+            stream.hash(&mut entry);
         }
     }
     exp.hash(&mut entry);
@@ -305,6 +315,7 @@ impl Shard {
                 .map(|element| element.len() + LIST_ELEMENT_OVERHEAD)
                 .sum(),
             Value::ZSet(zset) => zset.memory_bytes(ZSET_OVERHEAD),
+            Value::Stream(stream) => stream.memory_bytes(),
         }
     }
 
@@ -406,6 +417,31 @@ impl Shard {
             entry.last_access = now;
         }
         self.bump_watch(key);
+    }
+
+    fn ensure_growth(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        growth: usize,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
+        let Some(budget) = st.budget else {
+            return Ok(());
+        };
+        let target = self.used.checked_add(growth).ok_or(StoreError::Oom)?;
+        let protected = [Bytes::copy_from_slice(key)];
+        let victims = self
+            .eviction_plan(target, &protected, budget, st.eviction)
+            .ok_or(StoreError::Oom)?;
+        for victim in &victims {
+            self.remove(victim);
+        }
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        Ok(())
     }
 
     fn clear(&mut self) {
@@ -675,13 +711,34 @@ enum BlockedOp {
         from: ListSide,
         to: ListSide,
     },
+    StreamRead {
+        streams: Vec<(Bytes, StreamReadId)>,
+        count: Option<usize>,
+    },
+    StreamGroupRead {
+        keys: Vec<Bytes>,
+        group: Bytes,
+        consumer: Bytes,
+        count: Option<usize>,
+        noack: bool,
+    },
 }
+
+#[derive(Clone, Copy)]
+pub(crate) enum StreamReadId {
+    After(crate::stream::StreamId),
+    Latest,
+    AtEnd,
+}
+
+pub(crate) type StreamReadEntries = Vec<(Bytes, Vec<crate::stream::StreamEntry>)>;
 
 #[derive(Clone)]
 pub enum BlockedReply {
     Pop(Bytes, Bytes),
     ZPop(Bytes, Bytes, f64),
     Move(Bytes),
+    StreamRead(StreamReadEntries),
 }
 
 struct ListWaiter {
@@ -690,6 +747,102 @@ struct ListWaiter {
     claimed: AtomicBool,
     registered: AtomicBool,
     sender: Mutex<Option<oneshot::Sender<Result<BlockedReply, StoreError>>>>,
+}
+
+fn try_stream_read(
+    txn: &mut Txn<'_>,
+    op: &BlockedOp,
+    now: Instant,
+) -> Result<Option<BlockedReply>, StoreError> {
+    let now_ms = clock().unix_ms(now);
+    match op {
+        BlockedOp::StreamRead { streams, count } => {
+            let mut result = Vec::new();
+            for (key, after) in streams {
+                let rows = txn.with_stream(key, now, |stream| {
+                    let Some(stream) = stream else {
+                        return Vec::new();
+                    };
+                    let mut entries = match after {
+                        StreamReadId::Latest => stream
+                            .entries
+                            .iter()
+                            .next_back()
+                            .map(|(id, fields)| vec![(*id, fields.clone())])
+                            .unwrap_or_default(),
+                        StreamReadId::After(id) => stream
+                            .entries
+                            .range((std::ops::Bound::Excluded(*id), std::ops::Bound::Unbounded))
+                            .take(count.unwrap_or(usize::MAX))
+                            .map(|(id, fields)| (*id, fields.clone()))
+                            .collect(),
+                        StreamReadId::AtEnd => Vec::new(),
+                    };
+                    if let Some(count) = count {
+                        entries.truncate(*count);
+                    }
+                    entries
+                })?;
+                if !rows.is_empty() {
+                    result.push((key.clone(), rows));
+                }
+            }
+            Ok((!result.is_empty()).then_some(BlockedReply::StreamRead(result)))
+        }
+        BlockedOp::StreamGroupRead {
+            keys,
+            group,
+            consumer,
+            count,
+            noack,
+        } => {
+            let mut result = Vec::new();
+            for key in keys {
+                let read = txn.with_stream(key, now, |stream| {
+                    let Some(stream) = stream else {
+                        return Err(StoreError::NoSuchKey);
+                    };
+                    let Some(group_state) = stream.groups.get(group) else {
+                        return Err(StoreError::NoGroup);
+                    };
+                    let entries = stream
+                        .entries
+                        .range((
+                            std::ops::Bound::Excluded(group_state.last_delivered),
+                            std::ops::Bound::Unbounded,
+                        ))
+                        .take(count.unwrap_or(usize::MAX))
+                        .map(|(id, fields)| (*id, fields.clone()))
+                        .collect::<Vec<_>>();
+                    let last_delivered = entries
+                        .last()
+                        .map_or(group_state.last_delivered, |(id, _)| *id);
+                    let entries_read = group_state
+                        .entries_read
+                        .map(|current| current.saturating_add(entries.len() as u64));
+                    Ok((entries, last_delivered, entries_read))
+                })??;
+                if read.0.is_empty() {
+                    continue;
+                }
+                let ids = read.0.iter().map(|(id, _)| *id).collect::<Vec<_>>();
+                let delivery_ids = if *noack { &[][..] } else { &ids[..] };
+                txn.stream_deliver(
+                    key,
+                    group,
+                    consumer.clone(),
+                    delivery_ids,
+                    now_ms,
+                    read.1,
+                    read.2,
+                    now,
+                )?;
+                result.push((key.clone(), read.0));
+            }
+            Ok((!result.is_empty()).then_some(BlockedReply::StreamRead(result)))
+        }
+        _ => unreachable!("stream read helper received another waiter operation"),
+    }
 }
 
 struct WaiterGuard<'a> {
@@ -709,6 +862,13 @@ enum EffectSink<'a> {
 }
 
 impl EffectSink<'_> {
+    fn stream(&mut self, store: &Store, effect: Effect) {
+        match self {
+            Self::Journal => store.log(|journal| journal.effect(effect)),
+            Self::Buffer(effects) => effects.push(effect),
+        }
+    }
+
     fn set(&mut self, store: &Store, key: &[u8], val: &[u8], exp: Option<Instant>) {
         match self {
             Self::Journal => store.log(|journal| journal.set(key, val, exp)),
@@ -949,7 +1109,9 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Str(val) => Ok(Some(val.clone())),
-            Value::Hash(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
+            Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
         }
     }
 
@@ -967,7 +1129,7 @@ impl Shard {
                 entry.last_access = now;
                 let val = match &entry.val {
                     Value::Str(val) => val.clone(),
-                    Value::Hash(_) | Value::List(_) | Value::ZSet(_) => {
+                    Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
                         return Err(StoreError::WrongType)
                     }
                 };
@@ -1029,7 +1191,7 @@ impl Shard {
                 (
                     parse_i64(match &entry.val {
                         Value::Str(val) => val,
-                        Value::Hash(_) | Value::List(_) | Value::ZSet(_) => {
+                        Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
                             return Err(StoreError::WrongType)
                         }
                     })
@@ -1087,6 +1249,7 @@ impl Shard {
             Value::Hash(_) => ValueType::Hash,
             Value::List(_) => ValueType::List,
             Value::ZSet(_) => ValueType::ZSet,
+            Value::Stream(_) => ValueType::Stream,
         })
     }
 
@@ -1104,7 +1267,9 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.get(field).cloned()),
-            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
         }
     }
 
@@ -1125,7 +1290,9 @@ impl Shard {
                 .iter()
                 .map(|field| fields.get(field).cloned())
                 .collect()),
-            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
         }
     }
 
@@ -1145,7 +1312,9 @@ impl Shard {
                 .iter()
                 .map(|(field, val)| (field.clone(), val.clone()))
                 .collect()),
-            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
         }
     }
 
@@ -1162,7 +1331,9 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.len()),
-            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
         }
     }
 
@@ -1180,7 +1351,9 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.contains_key(field)),
-            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
         }
     }
 
@@ -2320,6 +2493,381 @@ impl Shard {
         }
     }
 
+    fn apply_xadd(&mut self, key: Bytes, id: StreamId, fields: &[(Bytes, Bytes)], now: Instant) {
+        match self.map.get_mut(&key) {
+            Some(entry) => {
+                let Value::Stream(stream) = &mut entry.val else {
+                    panic!("XADD journal record applied to a non-stream key");
+                };
+                if id <= stream.last_id {
+                    return;
+                }
+                stream
+                    .add(id, fields.to_vec().into_boxed_slice())
+                    .expect("monotonic XADD journal record");
+                entry.last_access = now;
+                self.used += 16
+                    + Stream::ENTRY_OVERHEAD
+                    + fields
+                        .iter()
+                        .map(|(field, value)| field.len() + value.len())
+                        .sum::<usize>();
+                self.bump_watch(&key);
+            }
+            None => {
+                let mut stream = Stream::default();
+                stream
+                    .add(id, fields.to_vec().into_boxed_slice())
+                    .expect("monotonic XADD journal record");
+                self.insert(key, Value::Stream(Box::new(stream)), None, now);
+            }
+        }
+    }
+
+    fn apply_xdel(&mut self, key: &[u8], ids: &[StreamId]) {
+        let Some(entry) = self.map.get(key) else {
+            self.bump_watch(key);
+            return;
+        };
+        let Value::Stream(stream) = &entry.val else {
+            panic!("XDEL journal record applied to a non-stream key");
+        };
+        let mut removed_size = 0usize;
+        let mut removed_ids = Vec::new();
+        for id in ids {
+            if let Some(fields) = stream.entries.get(id) {
+                removed_ids.push(*id);
+                removed_size += 16
+                    + Stream::ENTRY_OVERHEAD
+                    + fields
+                        .iter()
+                        .map(|(field, value)| field.len() + value.len())
+                        .sum::<usize>();
+                removed_size += stream
+                    .groups
+                    .values()
+                    .filter(|group| group.pel.contains_key(id))
+                    .count()
+                    * Stream::PEL_OVERHEAD;
+            }
+        }
+        if removed_ids.is_empty() {
+            return;
+        }
+        let entry = self.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        stream.delete(&removed_ids);
+        self.used -= removed_size;
+        self.bump_watch(key);
+    }
+
+    fn apply_xgroup_create(
+        &mut self,
+        key: Bytes,
+        group: Bytes,
+        id: StreamId,
+        entries_read: Option<u64>,
+        mkstream: bool,
+        now: Instant,
+    ) {
+        if !self.map.contains_key(&key) && mkstream {
+            self.insert(key.clone(), Value::Stream(Box::default()), None, now);
+        }
+        let Some(entry) = self.map.get_mut(&key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP CREATE journal record applied to a non-stream key");
+        };
+        let group_size = group.len();
+        if let std::collections::btree_map::Entry::Vacant(entry) = stream.groups.entry(group) {
+            self.used += group_size + Stream::GROUP_OVERHEAD;
+            entry.insert(Group {
+                last_delivered: id,
+                entries_read,
+                ..Group::default()
+            });
+            self.bump_watch(&key);
+        }
+    }
+
+    fn apply_xgroup_setid(
+        &mut self,
+        key: &[u8],
+        group: &[u8],
+        id: StreamId,
+        entries_read: Option<u64>,
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP SETID journal record applied to a non-stream key");
+        };
+        if let Some(group) = stream.groups.get_mut(group) {
+            group.last_delivered = id;
+            group.entries_read = entries_read;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xgroup_destroy(&mut self, key: &[u8], group: &[u8]) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP DESTROY journal record applied to a non-stream key");
+        };
+        if let Some(group_state) = stream.groups.remove(group) {
+            self.used -= group.len()
+                + Stream::GROUP_OVERHEAD
+                + group_state.pel.len().saturating_mul(Stream::PEL_OVERHEAD)
+                + group_state
+                    .consumers
+                    .keys()
+                    .map(|name| name.len() + Stream::CONSUMER_OVERHEAD)
+                    .sum::<usize>();
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xconsumer_create(&mut self, key: &[u8], group: &[u8], consumer: Bytes, now_ms: u64) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP CREATECONSUMER journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group) else {
+            return;
+        };
+        let consumer_size = consumer.len();
+        if let std::collections::btree_map::Entry::Vacant(entry) = group.consumers.entry(consumer) {
+            self.used += consumer_size + Stream::CONSUMER_OVERHEAD;
+            entry.insert(Consumer {
+                seen_ms: now_ms,
+                active_ms: now_ms,
+                ..Consumer::default()
+            });
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xconsumer_del(&mut self, key: &[u8], group: &[u8], consumer: &[u8]) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XGROUP DELCONSUMER journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group) else {
+            return;
+        };
+        if let Some(consumer) = group.consumers.remove(consumer) {
+            let removed = consumer
+                .pel
+                .iter()
+                .filter(|id| group.pel.remove(id).is_some())
+                .count();
+            self.used -= removed * Stream::PEL_OVERHEAD + Stream::CONSUMER_OVERHEAD;
+            self.bump_watch(key);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_xdeliver(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        now_ms: u64,
+        last_delivered: StreamId,
+        entries_read: Option<u64>,
+        ids: &[StreamId],
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XDELIVER journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group_name) else {
+            return;
+        };
+        if !group.consumers.contains_key(&consumer_name) {
+            self.used += consumer_name.len() + Stream::CONSUMER_OVERHEAD;
+            group
+                .consumers
+                .insert(consumer_name.clone(), Consumer::default());
+        }
+        let mut added = 0usize;
+        for id in ids {
+            if !stream.entries.contains_key(id) {
+                continue;
+            }
+            if !group.pel.contains_key(id) {
+                added += Stream::PEL_OVERHEAD;
+            }
+            group.pel.insert(
+                *id,
+                Pending {
+                    consumer: consumer_name.clone(),
+                    delivery_ms: now_ms,
+                    count: 1,
+                },
+            );
+            for old_owner in group.consumers.values_mut() {
+                old_owner.pel.remove(id);
+            }
+            group
+                .consumers
+                .get_mut(&consumer_name)
+                .expect("consumer exists")
+                .pel
+                .insert(*id);
+        }
+        let consumer = group
+            .consumers
+            .get_mut(&consumer_name)
+            .expect("consumer exists");
+        consumer.seen_ms = now_ms;
+        consumer.active_ms = now_ms;
+        group.last_delivered = last_delivered;
+        group.entries_read = entries_read;
+        self.used += added;
+        self.bump_watch(key);
+    }
+
+    fn apply_xack(&mut self, key: &[u8], group_name: &[u8], ids: &[StreamId]) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XACK journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group_name) else {
+            return;
+        };
+        let mut removed = 0usize;
+        for id in ids {
+            if let Some(pending) = group.pel.remove(id) {
+                if let Some(consumer) = group.consumers.get_mut(&pending.consumer) {
+                    consumer.pel.remove(id);
+                }
+                removed += 1;
+            }
+        }
+        if removed > 0 {
+            self.used -= removed * Stream::PEL_OVERHEAD;
+            self.bump_watch(key);
+        }
+    }
+
+    fn apply_xclaimset(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        delivery_ms: u64,
+        ids: &[(StreamId, u64)],
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XCLAIMSET journal record applied to a non-stream key");
+        };
+        let Some(group) = stream.groups.get_mut(group_name) else {
+            return;
+        };
+        if !group.consumers.contains_key(&consumer_name) {
+            self.used += consumer_name.len() + Stream::CONSUMER_OVERHEAD;
+            group
+                .consumers
+                .insert(consumer_name.clone(), Consumer::default());
+        }
+        for (id, count) in ids {
+            if let Some(pending) = group.pel.get_mut(id) {
+                if let Some(old_consumer) = group.consumers.get_mut(&pending.consumer) {
+                    old_consumer.pel.remove(id);
+                }
+                pending.consumer = consumer_name.clone();
+                pending.delivery_ms = delivery_ms;
+                pending.count = *count;
+            } else if stream.entries.contains_key(id) {
+                self.used += Stream::PEL_OVERHEAD;
+                group.pel.insert(
+                    *id,
+                    Pending {
+                        consumer: consumer_name.clone(),
+                        delivery_ms,
+                        count: *count,
+                    },
+                );
+            } else {
+                continue;
+            }
+            group
+                .consumers
+                .get_mut(&consumer_name)
+                .expect("consumer exists")
+                .pel
+                .insert(*id);
+        }
+        if let Some(consumer) = group.consumers.get_mut(&consumer_name) {
+            consumer.seen_ms = delivery_ms;
+            consumer.active_ms = delivery_ms;
+        }
+        self.bump_watch(key);
+    }
+
+    fn apply_xstream_meta(
+        &mut self,
+        key: &[u8],
+        last_id: StreamId,
+        entries_added: u64,
+        max_deleted_id: StreamId,
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XSTREAMMETA journal record applied to a non-stream key");
+        };
+        stream.last_id = last_id;
+        stream.entries_added = entries_added;
+        stream.max_deleted_id = max_deleted_id;
+        self.bump_watch(key);
+    }
+
+    fn apply_xconsumer_state(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: &[u8],
+        seen_ms: u64,
+        active_ms: u64,
+    ) {
+        let Some(entry) = self.map.get_mut(key) else {
+            return;
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            panic!("XCONSUMERSTATE journal record applied to a non-stream key");
+        };
+        let Some(consumer) = stream
+            .groups
+            .get_mut(group_name)
+            .and_then(|group| group.consumers.get_mut(consumer_name))
+        else {
+            return;
+        };
+        consumer.seen_ms = seen_ms;
+        consumer.active_ms = active_ms;
+        self.bump_watch(key);
+    }
+
     fn del_key(&mut self, st: &Store, key: &[u8], now: Instant, sink: &mut EffectSink<'_>) -> bool {
         if self.live(key, now, st, sink).is_some() {
             self.remove(key);
@@ -2346,7 +2894,9 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Str(val) => Ok(Some(val.clone())),
-            Value::Hash(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
+            Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_) => {
+                Err(StoreError::WrongType)
+            }
         }
     }
 
@@ -2585,6 +3135,114 @@ impl Store {
             Effect::HDel { key, fields } => keep(&key).then_some(Effect::HDel { key, fields }),
             Effect::ZAdd { key, entries } => keep(&key).then_some(Effect::ZAdd { key, entries }),
             Effect::ZRem { key, members } => keep(&key).then_some(Effect::ZRem { key, members }),
+            Effect::XAdd { key, id, fields } => {
+                keep(&key).then_some(Effect::XAdd { key, id, fields })
+            }
+            Effect::XDel { key, ids } => keep(&key).then_some(Effect::XDel { key, ids }),
+            Effect::XAck { key, group, ids } => {
+                keep(&key).then_some(Effect::XAck { key, group, ids })
+            }
+            Effect::XGroupCreate {
+                key,
+                group,
+                id,
+                entries_read,
+                mkstream,
+            } => keep(&key).then_some(Effect::XGroupCreate {
+                key,
+                group,
+                id,
+                entries_read,
+                mkstream,
+            }),
+            Effect::XGroupSetId {
+                key,
+                group,
+                id,
+                entries_read,
+            } => keep(&key).then_some(Effect::XGroupSetId {
+                key,
+                group,
+                id,
+                entries_read,
+            }),
+            Effect::XGroupDestroy { key, group } => {
+                keep(&key).then_some(Effect::XGroupDestroy { key, group })
+            }
+            Effect::XConsumerCreate {
+                key,
+                group,
+                consumer,
+                now_ms,
+            } => keep(&key).then_some(Effect::XConsumerCreate {
+                key,
+                group,
+                consumer,
+                now_ms,
+            }),
+            Effect::XConsumerDel {
+                key,
+                group,
+                consumer,
+            } => keep(&key).then_some(Effect::XConsumerDel {
+                key,
+                group,
+                consumer,
+            }),
+            Effect::XDeliver {
+                key,
+                group,
+                consumer,
+                now_ms,
+                last_delivered,
+                entries_read,
+                ids,
+            } => keep(&key).then_some(Effect::XDeliver {
+                key,
+                group,
+                consumer,
+                now_ms,
+                last_delivered,
+                entries_read,
+                ids,
+            }),
+            Effect::XClaimSet {
+                key,
+                group,
+                consumer,
+                delivery_ms,
+                ids,
+            } => keep(&key).then_some(Effect::XClaimSet {
+                key,
+                group,
+                consumer,
+                delivery_ms,
+                ids,
+            }),
+            Effect::XStreamMeta {
+                key,
+                last_id,
+                entries_added,
+                max_deleted_id,
+            } => keep(&key).then_some(Effect::XStreamMeta {
+                key,
+                last_id,
+                entries_added,
+                max_deleted_id,
+            }),
+            Effect::XConsumerState {
+                key,
+                group,
+                consumer,
+                seen_ms,
+                active_ms,
+            } => keep(&key).then_some(Effect::XConsumerState {
+                key,
+                group,
+                consumer,
+                seen_ms,
+                active_ms,
+            }),
             Effect::ListPush { key, values, left } => {
                 keep(&key).then_some(Effect::ListPush { key, values, left })
             }
@@ -2916,6 +3574,53 @@ impl Store {
                 unreachable!("blocking list pop waiter received sorted-set reply")
             }
             Some(BlockedReply::Move(_)) => unreachable!("blocking pop waiter received move"),
+            Some(BlockedReply::StreamRead(_)) => {
+                unreachable!("blocking list pop waiter received stream reply")
+            }
+        }
+    }
+
+    pub(crate) async fn blocking_stream_read(
+        &self,
+        streams: Vec<(Bytes, StreamReadId)>,
+        count: Option<usize>,
+        timeout: Option<Duration>,
+    ) -> Result<Option<StreamReadEntries>, StoreError> {
+        match self
+            .block(BlockedOp::StreamRead { streams, count }, timeout)
+            .await?
+        {
+            Some(BlockedReply::StreamRead(entries)) => Ok(Some(entries)),
+            None => Ok(None),
+            Some(_) => unreachable!("stream reader received another waiter reply"),
+        }
+    }
+
+    pub(crate) async fn blocking_stream_group_read(
+        &self,
+        keys: Vec<Bytes>,
+        group: Bytes,
+        consumer: Bytes,
+        count: Option<usize>,
+        noack: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Option<StreamReadEntries>, StoreError> {
+        match self
+            .block(
+                BlockedOp::StreamGroupRead {
+                    keys,
+                    group,
+                    consumer,
+                    count,
+                    noack,
+                },
+                timeout,
+            )
+            .await?
+        {
+            Some(BlockedReply::StreamRead(entries)) => Ok(Some(entries)),
+            None => Ok(None),
+            Some(_) => unreachable!("stream group reader received another waiter reply"),
         }
     }
 
@@ -2937,6 +3642,9 @@ impl Store {
             Some(BlockedReply::ZPop(_, _, _)) => {
                 unreachable!("blocking move waiter received sorted-set reply")
             }
+            Some(BlockedReply::StreamRead(_)) => {
+                unreachable!("blocking move waiter received stream reply")
+            }
         }
     }
 
@@ -2952,18 +3660,25 @@ impl Store {
             Some(BlockedReply::Pop(_, _)) | Some(BlockedReply::Move(_)) => {
                 unreachable!("blocking sorted-set pop waiter received another reply")
             }
+            Some(BlockedReply::StreamRead(_)) => {
+                unreachable!("blocking sorted-set pop waiter received stream reply")
+            }
         }
     }
 
     async fn block(
         &self,
-        op: BlockedOp,
+        mut op: BlockedOp,
         timeout: Option<Duration>,
     ) -> Result<Option<BlockedReply>, StoreError> {
         let lock_keys = match &op {
             BlockedOp::Pop { keys, .. } => keys.clone(),
             BlockedOp::ZPop { keys, .. } => keys.clone(),
             BlockedOp::Move { src, dst, .. } => vec![src.clone(), dst.clone()],
+            BlockedOp::StreamRead { streams, .. } => {
+                streams.iter().map(|(key, _)| key.clone()).collect()
+            }
+            BlockedOp::StreamGroupRead { keys, .. } => keys.clone(),
         };
         let queue_keys = match &op {
             BlockedOp::Pop { keys, .. } => keys.iter().fold(Vec::new(), |mut unique, key| {
@@ -2979,11 +3694,38 @@ impl Store {
                 unique
             }),
             BlockedOp::Move { src, .. } => vec![src.clone()],
+            BlockedOp::StreamRead { streams, .. } => streams
+                .iter()
+                .map(|(key, _)| key.clone())
+                .fold(Vec::new(), |mut unique, key| {
+                    if !unique.contains(&key) {
+                        unique.push(key);
+                    }
+                    unique
+                }),
+            BlockedOp::StreamGroupRead { keys, .. } => {
+                keys.iter().fold(Vec::new(), |mut unique, key| {
+                    if !unique.contains(key) {
+                        unique.push(key.clone());
+                    }
+                    unique
+                })
+            }
         };
         let (waiter, mut receiver) = {
             let _write_permit = self.try_write_permit(&lock_keys)?;
             let mut txn = self.txn(&lock_keys, false);
             let now = Instant::now();
+            if let BlockedOp::StreamRead { streams, .. } = &mut op {
+                for (key, id) in streams {
+                    if matches!(id, StreamReadId::AtEnd) {
+                        let last_id = txn.with_stream(key, now, |stream| {
+                            stream.map_or(crate::stream::StreamId::ZERO, |stream| stream.last_id)
+                        })?;
+                        *id = StreamReadId::After(last_id);
+                    }
+                }
+            }
             let has_waiters = queue_keys.iter().any(|key| {
                 txn.locked
                     .shard_id(self.shard_of(key))
@@ -3022,6 +3764,9 @@ impl Store {
                     BlockedOp::Move { src, dst, from, to } => txn
                         .list_move(src, dst, *from, *to, now)?
                         .map(BlockedReply::Move),
+                    BlockedOp::StreamRead { .. } | BlockedOp::StreamGroupRead { .. } => {
+                        try_stream_read(&mut txn, &op, now)?
+                    }
                 }
             };
             if immediate.is_some() {
@@ -3111,6 +3856,10 @@ impl Store {
                 BlockedOp::Pop { keys, .. } => keys.clone(),
                 BlockedOp::ZPop { keys, .. } => keys.clone(),
                 BlockedOp::Move { src, dst, .. } => vec![src.clone(), dst.clone()],
+                BlockedOp::StreamRead { streams, .. } => {
+                    streams.iter().map(|(key, _)| key.clone()).collect()
+                }
+                BlockedOp::StreamGroupRead { keys, .. } => keys.clone(),
             };
             let mut txn = self.txn(&keys, false);
             let base = txn.effects.len();
@@ -3196,6 +3945,32 @@ impl Store {
                         }
                     }
                 }
+                BlockedOp::StreamRead { .. } | BlockedOp::StreamGroupRead { .. } => {
+                    let is_head_for_all = waiter.keys.iter().all(|key| {
+                        txn.locked
+                            .shard_id(self.shard_of(key))
+                            .blocked
+                            .get(key)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|front| Arc::ptr_eq(front, &waiter))
+                    });
+                    if !is_head_for_all {
+                        None
+                    } else {
+                        match try_stream_read(&mut txn, &waiter.op, now) {
+                            Ok(reply) => reply,
+                            Err(error) => {
+                                let sender = waiter.sender.lock().take();
+                                drop(txn);
+                                if let Some(sender) = sender {
+                                    let _ = sender.send(Err(error));
+                                }
+                                self.unregister_waiter(&waiter);
+                                return;
+                            }
+                        }
+                    }
+                }
             };
             let Some(reply) = operation else {
                 waiter.claimed.store(false, Relaxed);
@@ -3207,7 +3982,7 @@ impl Store {
                     .take()
                     .is_some_and(|sender| sender.send(Ok(reply.clone())).is_ok())
             };
-            if !sent {
+            if !sent && !matches!(&waiter.op, BlockedOp::StreamGroupRead { .. }) {
                 match (&waiter.op, reply) {
                     (BlockedOp::Pop { side, .. }, BlockedReply::Pop(key, value)) => {
                         let _ = txn.list_push(key, vec![value], *side, false, now);
@@ -3218,6 +3993,7 @@ impl Store {
                     (BlockedOp::ZPop { .. }, BlockedReply::ZPop(key, member, score)) => {
                         let _ = txn.zadd(key, &[(score, member)], ZAddOptions::default(), now);
                     }
+                    (BlockedOp::StreamRead { .. }, BlockedReply::StreamRead(_)) => {}
                     _ => unreachable!("waiter reply and operation differ"),
                 }
                 txn.effects.truncate(base);
@@ -3539,7 +4315,10 @@ impl Store {
         for (key, _) in &pairs {
             let shard = m.shard_id(self.shard_of(key));
             if shard.live(key, now, self, sink).is_some_and(|entry| {
-                matches!(&entry.val, Value::Hash(_) | Value::List(_) | Value::ZSet(_))
+                matches!(
+                    &entry.val,
+                    Value::Hash(_) | Value::List(_) | Value::ZSet(_) | Value::Stream(_)
+                )
             }) {
                 return Err(StoreError::WrongType);
             }
@@ -3753,6 +4532,18 @@ impl Store {
                 self.log(|j| j.list_rem(&key, count, &value));
                 s.apply_list_rem(&key, count, &value);
             }
+            effect @ (Effect::XAdd { .. }
+            | Effect::XDel { .. }
+            | Effect::XGroupCreate { .. }
+            | Effect::XGroupSetId { .. }
+            | Effect::XGroupDestroy { .. }
+            | Effect::XConsumerCreate { .. }
+            | Effect::XConsumerDel { .. }
+            | Effect::XDeliver { .. }
+            | Effect::XAck { .. }
+            | Effect::XClaimSet { .. }
+            | Effect::XStreamMeta { .. }
+            | Effect::XConsumerState { .. }) => self.apply_txn(vec![effect]),
             Effect::Del(keys) => {
                 let mut m = self.lock_many(&keys);
                 self.log(|j| j.del(&keys));
@@ -3810,6 +4601,18 @@ impl Store {
                 | Effect::ListSet { key, .. }
                 | Effect::ListTrim { key, .. }
                 | Effect::ListRem { key, .. }
+                | Effect::XAdd { key, .. }
+                | Effect::XDel { key, .. }
+                | Effect::XGroupCreate { key, .. }
+                | Effect::XGroupSetId { key, .. }
+                | Effect::XGroupDestroy { key, .. }
+                | Effect::XConsumerCreate { key, .. }
+                | Effect::XConsumerDel { key, .. }
+                | Effect::XDeliver { key, .. }
+                | Effect::XAck { key, .. }
+                | Effect::XClaimSet { key, .. }
+                | Effect::XStreamMeta { key, .. }
+                | Effect::XConsumerState { key, .. }
                 | Effect::ExpireAt(key, _)
                 | Effect::Persist(key) => keys.push(key.clone()),
                 Effect::MSet(pairs) => keys.extend(pairs.iter().map(|(key, _)| key.clone())),
@@ -3981,6 +4784,84 @@ impl Store {
                     txn.zadd(key.clone(), chunk, ZAddOptions::default(), now)?;
                 }
             }
+            Value::Stream(stream) => {
+                let now_ms = clock().unix_ms(now);
+                for (id, fields) in &stream.entries {
+                    txn.stream_add(
+                        key.clone(),
+                        StreamIdSpec::Explicit(*id),
+                        fields.clone(),
+                        now_ms,
+                        now,
+                    )?;
+                }
+                if stream.entries.is_empty() && stream.groups.is_empty() {
+                    let temporary = Bytes::from_static(b"\0kvd-restore-empty");
+                    txn.stream_create_group(
+                        key.clone(),
+                        temporary.clone(),
+                        StreamId::ZERO,
+                        None,
+                        true,
+                        now,
+                    )?;
+                    txn.stream_group_destroy(&key, &temporary, now)?;
+                }
+                for (group_name, group) in &stream.groups {
+                    txn.stream_create_group(
+                        key.clone(),
+                        group_name.clone(),
+                        group.last_delivered,
+                        group.entries_read,
+                        true,
+                        now,
+                    )?;
+                    for consumer_name in group.consumers.keys() {
+                        txn.stream_create_consumer(
+                            &key,
+                            group_name,
+                            consumer_name.clone(),
+                            now_ms,
+                            now,
+                        )?;
+                    }
+                    for (id, pending) in &group.pel {
+                        txn.stream_claim_set(
+                            &key,
+                            group_name,
+                            pending.consumer.clone(),
+                            pending.delivery_ms,
+                            &[(*id, pending.count)],
+                            true,
+                            now,
+                        )?;
+                    }
+                    txn.stream_group_set_id(
+                        &key,
+                        group_name,
+                        group.last_delivered,
+                        group.entries_read,
+                        now,
+                    )?;
+                    for (consumer_name, consumer) in &group.consumers {
+                        txn.stream_restore_consumer_state(
+                            &key,
+                            group_name,
+                            consumer_name,
+                            consumer.seen_ms,
+                            consumer.active_ms,
+                            now,
+                        )?;
+                    }
+                }
+                txn.stream_restore_metadata(
+                    &key,
+                    stream.last_id,
+                    stream.entries_added,
+                    stream.max_deleted_id,
+                    now,
+                )?;
+            }
         }
         if let Some(expires_at) = expires_at {
             txn.expire_at(&key, clock().instant(expires_at), now);
@@ -4082,6 +4963,741 @@ impl Txn<'_> {
         self.locked
             .shard_id(store.shard_of(key))
             .key_type(store, key, now, &mut sink)
+    }
+
+    pub fn with_stream<T>(
+        &mut self,
+        key: &[u8],
+        now: Instant,
+        f: impl FnOnce(Option<&Stream>) -> T,
+    ) -> Result<T, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Ok(f(None));
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::Stream(stream) => Ok(f(Some(stream))),
+            _ => Err(StoreError::WrongType),
+        }
+    }
+
+    pub fn stream_add(
+        &mut self,
+        key: Bytes,
+        spec: StreamIdSpec,
+        fields: Box<[(Bytes, Bytes)]>,
+        now_ms: u64,
+        now: Instant,
+    ) -> Result<StreamId, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(&key));
+        if shard.live(&key, now, store, &mut sink).is_some() {
+            let id = match shard.map.get(&key).map(|entry| &entry.val) {
+                Some(Value::Stream(stream)) => stream.resolve_id(spec, now_ms),
+                Some(_) => return Err(StoreError::WrongType),
+                None => unreachable!("live stream key disappeared under its shard lock"),
+            }
+            .map_err(|error| match error {
+                AddError::Invalid => StoreError::InvalidStreamId,
+                AddError::NotGreater => StoreError::StreamIdNotGreater,
+            })?;
+            let growth = 16
+                + Stream::ENTRY_OVERHEAD
+                + fields
+                    .iter()
+                    .map(|(field, value)| field.len() + value.len())
+                    .sum::<usize>();
+            shard.ensure_growth(store, &key, growth, &mut sink)?;
+            let entry = shard.map.get_mut(&key).expect("live stream key");
+            let Value::Stream(stream) = &mut entry.val else {
+                unreachable!("stream type changed under its shard lock");
+            };
+            stream
+                .add(id, fields.clone())
+                .expect("resolved id is increasing");
+            entry.last_access = now;
+            shard.used += growth;
+            shard.bump_watch(&key);
+            sink.stream(
+                store,
+                Effect::XAdd {
+                    key,
+                    id,
+                    fields: fields.into_vec(),
+                },
+            );
+            Ok(id)
+        } else {
+            let mut stream = Stream::default();
+            let id = stream
+                .resolve_id(spec, now_ms)
+                .map_err(|error| match error {
+                    AddError::Invalid => StoreError::InvalidStreamId,
+                    AddError::NotGreater => StoreError::StreamIdNotGreater,
+                })?;
+            stream
+                .add(id, fields.clone())
+                .expect("resolved id is increasing");
+            let value = Value::Stream(Box::new(stream));
+            let growth = shard.accounted_entry_size(&key, &value);
+            shard.ensure_growth(store, &key, growth, &mut sink)?;
+            sink.stream(
+                store,
+                Effect::XAdd {
+                    key: key.clone(),
+                    id,
+                    fields: fields.into_vec(),
+                },
+            );
+            shard.insert(key, value, None, now);
+            Ok(id)
+        }
+    }
+
+    pub fn stream_delete_ids(
+        &mut self,
+        key: &[u8],
+        ids: &[StreamId],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let deleted = ids
+            .iter()
+            .copied()
+            .filter(|id| stream.entries.contains_key(id))
+            .collect::<Vec<_>>();
+        if deleted.is_empty() {
+            return Ok(0);
+        }
+        let old_size = deleted
+            .iter()
+            .map(|id| {
+                let fields = &stream.entries[id];
+                16 + Stream::ENTRY_OVERHEAD
+                    + fields
+                        .iter()
+                        .map(|(field, value)| field.len() + value.len())
+                        .sum::<usize>()
+                    + stream
+                        .groups
+                        .values()
+                        .filter(|group| group.pel.contains_key(id))
+                        .count()
+                        * Stream::PEL_OVERHEAD
+            })
+            .sum::<usize>();
+        let entry = shard.map.get_mut(key).expect("live stream");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        stream.delete(&deleted);
+        shard.used -= old_size;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XDel {
+                key: Bytes::copy_from_slice(key),
+                ids: deleted.clone(),
+            },
+        );
+        Ok(deleted.len())
+    }
+
+    pub fn stream_create_group(
+        &mut self,
+        key: Bytes,
+        group_name: Bytes,
+        id: StreamId,
+        entries_read: Option<u64>,
+        mkstream: bool,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(&key));
+        let exists = shard.live(&key, now, store, &mut sink).is_some();
+        if !exists && !mkstream {
+            return Err(StoreError::NoSuchKey);
+        }
+        if exists {
+            match shard.map.get(&key).map(|entry| &entry.val) {
+                Some(Value::Stream(stream)) if stream.groups.contains_key(&group_name) => {
+                    return Ok(false)
+                }
+                Some(Value::Stream(_)) => {}
+                Some(_) => return Err(StoreError::WrongType),
+                None => unreachable!("live key disappeared under its shard lock"),
+            }
+        }
+        let growth = if exists {
+            group_name.len() + Stream::GROUP_OVERHEAD
+        } else {
+            key.len()
+                + ENTRY_OVERHEAD
+                + usize::from(shard.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD
+                + group_name.len()
+                + Stream::GROUP_OVERHEAD
+        };
+        shard.ensure_growth(store, &key, growth, &mut sink)?;
+        if !exists {
+            shard.insert(key.clone(), Value::Stream(Box::default()), None, now);
+        }
+        let entry = shard.map.get_mut(&key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let entries_read = entries_read.or_else(|| {
+            (stream.max_deleted_id == StreamId::ZERO)
+                .then(|| stream.entries.range(..=id).count() as u64)
+        });
+        stream.groups.insert(
+            group_name.clone(),
+            Group {
+                last_delivered: id,
+                entries_read,
+                ..Group::default()
+            },
+        );
+        shard.used += group_name.len() + Stream::GROUP_OVERHEAD;
+        shard.bump_watch(&key);
+        sink.stream(
+            store,
+            Effect::XGroupCreate {
+                key,
+                group: group_name,
+                id,
+                entries_read,
+                mkstream,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn stream_group_set_id(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        id: StreamId,
+        entries_read: Option<u64>,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &mut entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get_mut(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        group.last_delivered = id;
+        group.entries_read = entries_read;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XGroupSetId {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                id,
+                entries_read,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn stream_restore_metadata(
+        &mut self,
+        key: &[u8],
+        last_id: StreamId,
+        entries_added: u64,
+        max_deleted_id: StreamId,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        stream.last_id = last_id;
+        stream.entries_added = entries_added;
+        stream.max_deleted_id = max_deleted_id;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XStreamMeta {
+                key: Bytes::copy_from_slice(key),
+                last_id,
+                entries_added,
+                max_deleted_id,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn stream_restore_consumer_state(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: &[u8],
+        seen_ms: u64,
+        active_ms: u64,
+        now: Instant,
+    ) -> Result<(), StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        let Value::Stream(stream) = &mut entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(consumer) = stream
+            .groups
+            .get_mut(group_name)
+            .and_then(|group| group.consumers.get_mut(consumer_name))
+        else {
+            return Err(StoreError::NoGroup);
+        };
+        consumer.seen_ms = seen_ms;
+        consumer.active_ms = active_ms;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XConsumerState {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: Bytes::copy_from_slice(consumer_name),
+                seen_ms,
+                active_ms,
+            },
+        );
+        Ok(())
+    }
+
+    pub fn stream_group_destroy(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Ok(false);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Ok(false);
+        };
+        let removed_size = group_name.len()
+            + Stream::GROUP_OVERHEAD
+            + group.pel.len() * Stream::PEL_OVERHEAD
+            + group
+                .consumers
+                .keys()
+                .map(|name| name.len() + Stream::CONSUMER_OVERHEAD)
+                .sum::<usize>();
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        stream.groups.remove(group_name);
+        shard.used -= removed_size;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XGroupDestroy {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn stream_create_consumer(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        now_ms: u64,
+        now: Instant,
+    ) -> Result<bool, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        if group.consumers.contains_key(&consumer_name) {
+            return Ok(false);
+        }
+        shard.ensure_growth(
+            store,
+            key,
+            consumer_name.len() + Stream::CONSUMER_OVERHEAD,
+            &mut sink,
+        )?;
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        stream
+            .groups
+            .get_mut(group_name)
+            .expect("group exists")
+            .consumers
+            .insert(
+                consumer_name.clone(),
+                Consumer {
+                    seen_ms: now_ms,
+                    active_ms: now_ms,
+                    ..Consumer::default()
+                },
+            );
+        shard.used += consumer_name.len() + Stream::CONSUMER_OVERHEAD;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XConsumerCreate {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: consumer_name,
+                now_ms,
+            },
+        );
+        Ok(true)
+    }
+
+    pub fn stream_delete_consumer(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: &[u8],
+        now: Instant,
+    ) -> Result<Option<usize>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        let Some(consumer) = group.consumers.get(consumer_name) else {
+            return Ok(None);
+        };
+        let pending = consumer.pel.len();
+        let removed =
+            pending * Stream::PEL_OVERHEAD + consumer_name.len() + Stream::CONSUMER_OVERHEAD;
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let group = stream.groups.get_mut(group_name).expect("group exists");
+        let consumer = group
+            .consumers
+            .remove(consumer_name)
+            .expect("consumer exists");
+        for id in consumer.pel {
+            group.pel.remove(&id);
+        }
+        shard.used -= removed;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XConsumerDel {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: Bytes::copy_from_slice(consumer_name),
+            },
+        );
+        Ok(Some(pending))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_deliver(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        ids: &[StreamId],
+        now_ms: u64,
+        last_delivered: StreamId,
+        entries_read: Option<u64>,
+        now: Instant,
+    ) -> Result<Vec<StreamId>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        let ids = ids
+            .iter()
+            .copied()
+            .filter(|id| stream.entries.contains_key(id))
+            .collect::<Vec<_>>();
+        let new_consumer = !group.consumers.contains_key(&consumer_name);
+        let new_pending = ids.iter().filter(|id| !group.pel.contains_key(id)).count();
+        let growth = usize::from(new_consumer) * (consumer_name.len() + Stream::CONSUMER_OVERHEAD)
+            + new_pending * Stream::PEL_OVERHEAD;
+        shard.ensure_growth(store, key, growth, &mut sink)?;
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let group = stream.groups.get_mut(group_name).expect("group exists");
+        if new_consumer {
+            group.consumers.insert(
+                consumer_name.clone(),
+                Consumer {
+                    seen_ms: now_ms,
+                    active_ms: now_ms,
+                    ..Consumer::default()
+                },
+            );
+        }
+        for id in &ids {
+            if let Some(pending) = group.pel.get(id) {
+                if let Some(owner) = group.consumers.get_mut(&pending.consumer) {
+                    owner.pel.remove(id);
+                }
+            }
+            let count = group.pel.get(id).map_or(1, |pending| pending.count + 1);
+            group.pel.insert(
+                *id,
+                Pending {
+                    consumer: consumer_name.clone(),
+                    delivery_ms: now_ms,
+                    count,
+                },
+            );
+            group
+                .consumers
+                .get_mut(&consumer_name)
+                .expect("consumer exists")
+                .pel
+                .insert(*id);
+        }
+        let consumer = group
+            .consumers
+            .get_mut(&consumer_name)
+            .expect("consumer exists");
+        consumer.seen_ms = now_ms;
+        consumer.active_ms = now_ms;
+        group.last_delivered = last_delivered;
+        group.entries_read = entries_read;
+        shard.used += growth;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XDeliver {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: consumer_name,
+                now_ms,
+                last_delivered,
+                entries_read,
+                ids: ids.clone(),
+            },
+        );
+        Ok(ids)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn stream_claim_set(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        consumer_name: Bytes,
+        delivery_ms: u64,
+        ids: &[(StreamId, u64)],
+        force: bool,
+        now: Instant,
+    ) -> Result<Vec<StreamId>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Err(StoreError::NoSuchKey);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Err(StoreError::NoGroup);
+        };
+        let ids = ids
+            .iter()
+            .filter(|(id, _)| {
+                group.pel.contains_key(id) || (force && stream.entries.contains_key(id))
+            })
+            .copied()
+            .collect::<Vec<_>>();
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let new_consumer = !group.consumers.contains_key(&consumer_name);
+        let new_pending = ids
+            .iter()
+            .filter(|(id, _)| !group.pel.contains_key(id))
+            .count();
+        let growth = usize::from(new_consumer) * (consumer_name.len() + Stream::CONSUMER_OVERHEAD)
+            + new_pending * Stream::PEL_OVERHEAD;
+        shard.ensure_growth(store, key, growth, &mut sink)?;
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let group = stream.groups.get_mut(group_name).expect("group exists");
+        if new_consumer {
+            group
+                .consumers
+                .insert(consumer_name.clone(), Consumer::default());
+        }
+        for (id, count) in &ids {
+            if let Some(pending) = group.pel.get_mut(id) {
+                if let Some(owner) = group.consumers.get_mut(&pending.consumer) {
+                    owner.pel.remove(id);
+                }
+                pending.consumer = consumer_name.clone();
+                pending.delivery_ms = delivery_ms;
+                pending.count = *count;
+            } else {
+                group.pel.insert(
+                    *id,
+                    Pending {
+                        consumer: consumer_name.clone(),
+                        delivery_ms,
+                        count: *count,
+                    },
+                );
+            }
+            group
+                .consumers
+                .get_mut(&consumer_name)
+                .expect("consumer exists")
+                .pel
+                .insert(*id);
+        }
+        let consumer = group
+            .consumers
+            .get_mut(&consumer_name)
+            .expect("consumer exists");
+        consumer.seen_ms = delivery_ms;
+        consumer.active_ms = delivery_ms;
+        shard.used += growth;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XClaimSet {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                consumer: consumer_name,
+                delivery_ms,
+                ids: ids.clone(),
+            },
+        );
+        Ok(ids.into_iter().map(|(id, _)| id).collect())
+    }
+
+    pub fn stream_ack(
+        &mut self,
+        key: &[u8],
+        group_name: &[u8],
+        ids: &[StreamId],
+        now: Instant,
+    ) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let shard = self.locked.shard_id(store.shard_of(key));
+        let Some(entry) = shard.live(key, now, store, &mut sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::Stream(stream) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let Some(group) = stream.groups.get(group_name) else {
+            return Ok(0);
+        };
+        let acked = ids
+            .iter()
+            .filter(|id| group.pel.contains_key(id))
+            .copied()
+            .collect::<Vec<_>>();
+        if acked.is_empty() {
+            return Ok(0);
+        }
+        let entry = shard.map.get_mut(key).expect("stream exists");
+        let Value::Stream(stream) = &mut entry.val else {
+            unreachable!("stream type changed under its shard lock");
+        };
+        let group = stream.groups.get_mut(group_name).expect("group exists");
+        for id in &acked {
+            if let Some(pending) = group.pel.remove(id) {
+                if let Some(consumer) = group.consumers.get_mut(&pending.consumer) {
+                    consumer.pel.remove(id);
+                }
+            }
+        }
+        shard.used -= acked.len() * Stream::PEL_OVERHEAD;
+        shard.bump_watch(key);
+        sink.stream(
+            store,
+            Effect::XAck {
+                key: Bytes::copy_from_slice(key),
+                group: Bytes::copy_from_slice(group_name),
+                ids: acked.clone(),
+            },
+        );
+        Ok(acked.len())
     }
 
     pub fn hget(
@@ -4911,6 +6527,114 @@ impl Txn<'_> {
                     .locked
                     .shard_id(self.store.shard_of(key))
                     .apply_list_rem(key, *count, value),
+                Effect::XAdd { key, id, fields } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xadd(key.clone(), *id, fields, now),
+                Effect::XDel { key, ids } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xdel(key, ids),
+                Effect::XGroupCreate {
+                    key,
+                    group,
+                    id,
+                    entries_read,
+                    mkstream,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xgroup_create(
+                        key.clone(),
+                        group.clone(),
+                        *id,
+                        *entries_read,
+                        *mkstream,
+                        now,
+                    ),
+                Effect::XGroupSetId {
+                    key,
+                    group,
+                    id,
+                    entries_read,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xgroup_setid(key, group, *id, *entries_read),
+                Effect::XGroupDestroy { key, group } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xgroup_destroy(key, group),
+                Effect::XConsumerCreate {
+                    key,
+                    group,
+                    consumer,
+                    now_ms,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xconsumer_create(key, group, consumer.clone(), *now_ms),
+                Effect::XConsumerDel {
+                    key,
+                    group,
+                    consumer,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xconsumer_del(key, group, consumer),
+                Effect::XDeliver {
+                    key,
+                    group,
+                    consumer,
+                    now_ms,
+                    last_delivered,
+                    entries_read,
+                    ids,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xdeliver(
+                        key,
+                        group,
+                        consumer.clone(),
+                        *now_ms,
+                        *last_delivered,
+                        *entries_read,
+                        ids,
+                    ),
+                Effect::XAck { key, group, ids } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xack(key, group, ids),
+                Effect::XClaimSet {
+                    key,
+                    group,
+                    consumer,
+                    delivery_ms,
+                    ids,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xclaimset(key, group, consumer.clone(), *delivery_ms, ids),
+                Effect::XStreamMeta {
+                    key,
+                    last_id,
+                    entries_added,
+                    max_deleted_id,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xstream_meta(key, *last_id, *entries_added, *max_deleted_id),
+                Effect::XConsumerState {
+                    key,
+                    group,
+                    consumer,
+                    seen_ms,
+                    active_ms,
+                } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_xconsumer_state(key, group, consumer, *seen_ms, *active_ms),
                 Effect::Del(keys) => {
                     for key in keys {
                         let shard = self.locked.shard_id(self.store.shard_of(key));
@@ -6154,5 +7878,136 @@ mod tests {
             vec![b("job-1")]
         );
         store.check_invariants();
+    }
+
+    #[tokio::test]
+    async fn blocking_stream_read_resolves_dollar_at_registration() {
+        let store = Arc::new(Store::new(4));
+        let key = b("events");
+        let now = Instant::now();
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        let first = txn
+            .stream_add(
+                key.clone(),
+                StreamIdSpec::Explicit(StreamId { ms: 1, seq: 0 }),
+                vec![(b("field"), b("old"))].into_boxed_slice(),
+                1,
+                now,
+            )
+            .unwrap();
+        drop(txn);
+
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            let key = key.clone();
+            async move {
+                store
+                    .blocking_stream_read(
+                        vec![(key, StreamReadId::AtEnd)],
+                        Some(1),
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.blocked_clients() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("XREAD waiter was not registered");
+
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        let next = txn
+            .stream_add(
+                key.clone(),
+                StreamIdSpec::Explicit(StreamId { ms: 2, seq: 0 }),
+                vec![(b("field"), b("new"))].into_boxed_slice(),
+                2,
+                Instant::now(),
+            )
+            .unwrap();
+        drop(txn);
+        store.serve_blocked(&key);
+        let entries = waiting.await.unwrap().unwrap().unwrap();
+        assert_eq!(entries[0].1[0].0, next);
+        assert_ne!(entries[0].1[0].0, first);
+    }
+
+    #[tokio::test]
+    async fn blocking_group_read_delivers_to_pel_when_served() {
+        let store = Arc::new(Store::new(4));
+        let key = b("events");
+        let now = Instant::now();
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        txn.stream_add(
+            key.clone(),
+            StreamIdSpec::Explicit(StreamId { ms: 1, seq: 0 }),
+            vec![(b("field"), b("old"))].into_boxed_slice(),
+            1,
+            now,
+        )
+        .unwrap();
+        txn.stream_create_group(
+            key.clone(),
+            b("workers"),
+            StreamId { ms: 1, seq: 0 },
+            Some(1),
+            false,
+            now,
+        )
+        .unwrap();
+        drop(txn);
+
+        let waiting = tokio::spawn({
+            let store = store.clone();
+            let key = key.clone();
+            async move {
+                store
+                    .blocking_stream_group_read(
+                        vec![key],
+                        b("workers"),
+                        b("consumer-1"),
+                        Some(1),
+                        false,
+                        Some(Duration::from_secs(2)),
+                    )
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while store.blocked_clients() == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("XREADGROUP waiter was not registered");
+
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        let delivered = txn
+            .stream_add(
+                key.clone(),
+                StreamIdSpec::Explicit(StreamId { ms: 2, seq: 0 }),
+                vec![(b("field"), b("new"))].into_boxed_slice(),
+                2,
+                Instant::now(),
+            )
+            .unwrap();
+        drop(txn);
+        store.serve_blocked(&key);
+        let entries = waiting.await.unwrap().unwrap().unwrap();
+        assert_eq!(entries[0].1[0].0, delivered);
+
+        let mut txn = store.txn(std::slice::from_ref(&key), false);
+        let consumer = txn
+            .with_stream(&key, Instant::now(), |stream| {
+                stream
+                    .and_then(|stream| stream.groups.get(&b("workers")))
+                    .and_then(|group| group.pel.get(&delivered))
+                    .map(|pending| pending.consumer.clone())
+            })
+            .unwrap();
+        assert_eq!(consumer, Some(b("consumer-1")));
     }
 }

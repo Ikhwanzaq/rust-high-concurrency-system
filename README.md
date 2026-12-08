@@ -87,6 +87,11 @@ competes for the same 8 cores, which caps both servers.
 | Hash commands, type errors, overflow and float formatting follow the Redis contract | [`hash_commands_and_wrongtype_semantics`](tests/server.rs) |
 | Sorted-set commands, score ordering, flags, WRONGTYPE, and blocking FIFO behavior | [`sorted_set_commands_match_redis_order_and_errors`](tests/server.rs), [`blocking_zset_pops_are_fifo_and_multi_is_nonblocking`](tests/server.rs) |
 | 2,000 × 200 randomized sorted-set mutations match a BTreeMap model with invariant checks | [`skiplist_matches_ordered_model_for_two_thousand_random_sequences`](src/zset.rs) |
+| Stream ID generation, ordered ranges, limited trims, and PEL ownership invariants | [`stream.rs`](src/stream.rs) |
+| Stream replies and errors compared with Redis 7.4 over TCP | [`stream_diff.py`](scripts/stream_diff.py) |
+| 4 producers, 6 consumer-group clients, dropped batches, and XAUTOCLAIM conserve every entry | [`stream_at_least_once.py`](scripts/stream_at_least_once.py) |
+| KVDSNAP5 preserves stream groups and PEL; KVDSNAP4 remains readable | [`persist.rs`](src/persist.rs) |
+| Large stream DUMP payload fits the RESP bulk limit | [`large_stream_dump_fits_a_resp_bulk`](src/cmd.rs) |
 | Mixed string/hash/list accounting remains exact through randomized writes and eviction | [`random_string_hash_and_list_operations_preserve_accounting`](src/store.rs) |
 | List commands preserve Redis index/count behavior and same-key `LMOVE` rotation | [`list_commands_and_blocking_multi_semantics`](tests/server.rs) |
 | Three blocked pops are served FIFO by one five-element push; surplus and timeout cleanup are exact | [`blocking_list_fifo_surplus_multikey_and_timeout_cleanup`](tests/server.rs) |
@@ -161,19 +166,25 @@ HSET HSETNX HGET HMGET HDEL HLEN HEXISTS HGETALL HKEYS HVALS HSTRLEN HINCRBY HIN
 LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LTRIM LREM LMOVE BLPOP BRPOP BLMOVE
 ZADD ZINCRBY ZREM ZCARD ZSCORE ZMSCORE ZRANK ZREVRANK ZCOUNT ZLEXCOUNT ZRANGE ZRANGEBYSCORE
 ZREVRANGEBYSCORE ZRANGEBYLEX ZREVRANGEBYLEX ZREVRANGE ZPOPMIN ZPOPMAX BZPOPMIN BZPOPMAX
-ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX TYPE DUMP RESTORE MIGRATE
+ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX XADD XLEN XRANGE XREVRANGE XDEL XTRIM XREAD
+XGROUP XREADGROUP XACK XPENDING XCLAIM XAUTOCLAIM XINFO TYPE DUMP RESTORE MIGRATE
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
 REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
 cluster-only `CLUSTER` subcommands `KEYSLOT`, `MYID`, `SLOTS`, `NODES`, `INFO`,
 `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `SETCONFIG`, and `SETSLOT` (including KVD's `BATCH` admin form).
 String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
 commands remain available after OOM. Each collection is one eviction victim, and wrong-type
-accesses return Redis' `WRONGTYPE` error. Blocking list and zset pops use FIFO waiters and are
-interrupted cleanly by server shutdown; their timeouts are floating-point seconds and `0` waits
-forever. Snapshots use `KVDSNAP4` with shard count, per-shard AOF watermarks, and string, hash,
-list, and zset tags; recovery also loads `KVDSNAP1` through `KVDSNAP3`. Replication full resync
-remains a RESP stream, using per-shard `SYNCSHARD` markers, bounded collection chunks, and
-`PEXPIREAT` for TTL collections.
+accesses return Redis' `WRONGTYPE` error. Blocking list, zset, and stream reads use FIFO waiters
+and are interrupted cleanly by server shutdown. `BLPOP`, `BRPOP`, `BLMOVE`, and `BZPOP*` timeouts
+are floating-point seconds; `XREAD` and `XREADGROUP` `BLOCK` values are signed integer
+milliseconds. A timeout of `0` waits forever. `XREADGROUP` delivery and PEL updates happen
+atomically when a waiter is served.
+Snapshots use `KVDSNAP5` with shard count, per-shard AOF watermarks, and string, hash, list, zset,
+and stream tags; recovery also loads `KVDSNAP1` through `KVDSNAP4`. Replication full resync remains
+a RESP stream, using per-shard `SYNCSHARD` markers, bounded collection chunks, exact stream group
+and PEL state, and `PEXPIREAT` for TTL collections.
+`XINFO STREAM` keeps Redis' reply fields, but `radix-tree-keys` and `radix-tree-nodes` are
+representation-specific because KVD stores entries in an ordered map rather than Redis listpacks.
 
 Optional cluster mode requires `--dir` and `--cluster-enabled`; use `kvd-cluster create`, `reshard`,
 and `check` to maintain static slot maps. It supports `CLUSTER KEYSLOT`, `MYID`, `SLOTS`, `NODES`,
@@ -193,6 +204,7 @@ apply its effects atomically.
 - [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
 - [ADR-0011](docs/adr/0011-sorted-set-data-type.md) — sorted-set representation, memory, persistence, and replication
 - [ADR-0012](docs/adr/0012-cluster-mode.md) — static cluster metadata, routing, resharding, and limits
+- [ADR-0013](docs/adr/0013-streams.md) — stream entries, consumer groups, blocking reads, and durability
 - [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 

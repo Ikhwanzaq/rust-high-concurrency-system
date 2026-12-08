@@ -648,6 +648,52 @@ fn full_resync_transfers_large_ttl_sorted_set_in_zadd_chunks() {
 }
 
 #[test]
+fn full_resync_preserves_stream_group_and_pending_entries() {
+    let leader = node(&[]);
+    let mut lc = leader.client();
+    for (id, value) in [("1-0", "one"), ("2-0", "two"), ("3-0", "three")] {
+        assert_eq!(
+            lc.cmd(&["XADD", "orders", id, "id", value]),
+            Reply::bulk(id)
+        );
+    }
+    assert_eq!(
+        lc.cmd(&["XGROUP", "CREATE", "orders", "workers", "0-0"]),
+        Reply::ok()
+    );
+    assert!(matches!(
+        lc.cmd(&[
+            "XREADGROUP",
+            "GROUP",
+            "workers",
+            "consumer-a",
+            "COUNT",
+            "2",
+            "STREAMS",
+            "orders",
+            ">"
+        ]),
+        Reply::Array(Some(_))
+    ));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    let mut fc = follower.client();
+    until("stream group full resync", || {
+        fc.info("master_link_status") == "up" && fc.info("master_sync_in_progress") == "0"
+    });
+    let leader_digest = assert_converged(&mut lc, std::slice::from_mut(&mut fc));
+    assert_eq!(
+        fc.cmd(&["XINFO", "GROUPS", "orders"]),
+        lc.cmd(&["XINFO", "GROUPS", "orders"])
+    );
+    assert_eq!(
+        fc.cmd(&["XPENDING", "orders", "workers"]),
+        lc.cmd(&["XPENDING", "orders", "workers"])
+    );
+    assert_eq!(digest(&mut fc), leader_digest);
+}
+
+#[test]
 fn full_resync_converges_during_concurrent_list_push_pop_traffic() {
     let leader = node(&[]);
     let mut lc = leader.client();

@@ -141,18 +141,20 @@ def main():
                 raise SystemExit(f"counter {index} is missing after restart")
             counter_sum += int(value)
         remaining = client.command(["LRANGE", args.list_key, "0", "-1"])
+        assert_stream_state(client, state["stream_key"])
         client.close()
         expected_remaining = [bytes.fromhex(value) for value in state["list_remaining"]]
         if counter_sum != state["acked_incr"] or remaining != expected_remaining:
             raise SystemExit("AOF restart state does not match the live-reshard result")
         print(
             f"aof_restart acked_incr={state['acked_incr']} counter_sum={counter_sum} "
-            f"list_remaining={len(remaining)} state=PASS"
+            f"list_remaining={len(remaining)} stream_pending=1 state=PASS"
         )
         return
 
     if args.increments % args.tasks:
         raise SystemExit("--increments must be divisible by --tasks")
+    stream_key = stream_key_in_moved_slot()
 
     errors = []
     pushed = []
@@ -174,6 +176,23 @@ def main():
         if result != "OK":
             raise SystemExit(f"seed SET returned {result!r}")
         seeded += 1
+    if setup.command(["XADD", stream_key, "1-0", "field", "value"]) != b"1-0":
+        raise SystemExit("grouped stream seed entry failed")
+    if (
+        setup.command(["XGROUP", "CREATE", stream_key, "workers", "0-0"]) != "OK"
+        or not setup.command(
+            [
+                "XREADGROUP",
+                "GROUP",
+                "workers",
+                "consumer-1",
+                "STREAMS",
+                stream_key,
+                ">",
+            ]
+        )
+    ):
+        raise SystemExit("grouped stream seed group or pending entry failed")
     setup.close()
     if args.ready_file:
         Path(args.ready_file).write_text("ready\n")
@@ -230,6 +249,7 @@ def main():
             raise SystemExit(f"counter {index} is missing")
         counter_sum += int(value)
     remaining = client.command(["LRANGE", args.list_key, "0", "-1"])
+    assert_stream_state(client, stream_key)
     client.close()
     expected = collections.Counter(pushed + [b"seed"])
     actual = collections.Counter(popped + remaining)
@@ -246,6 +266,7 @@ def main():
                     "increments": args.increments,
                     "acked_incr": acknowledged,
                     "list_remaining": [value.hex() for value in remaining],
+                    "stream_key": stream_key,
                 }
             )
             + "\n"
@@ -256,10 +277,41 @@ def main():
         f"list_pushed={len(pushed)} list_popped={len(popped)} "
         f"list_remaining={len(remaining)} seed_keys={seeded}"
     )
+    print(
+        f"cluster_stream_migrate slot={key_slot(stream_key.encode())} "
+        "entries=1 groups=1 pending=1 state=PASS"
+    )
 
 
 def counter_key(prefix, index):
     return f"{prefix}-{index}{{counter-{index}}}"
+
+
+def stream_key_in_moved_slot():
+    for index in range(100_000):
+        tag = f"stream-reshard-{index}"
+        key = f"cluster-stream{{{tag}}}"
+        if key_slot(key.encode()) < 2048:
+            return key
+    raise RuntimeError("could not find a stream key in the first reshard range")
+
+
+def assert_stream_state(client, key):
+    entries = client.command(["XRANGE", key, "-", "+"])
+    groups = client.command(["XINFO", "GROUPS", key])
+    pending = client.command(["XPENDING", key, "workers"])
+    if entries != [[b"1-0", [b"field", b"value"]]] or pending[0] != 1:
+        raise SystemExit("grouped stream contents or pending state changed during migration")
+    if len(groups) != 1:
+        raise SystemExit("grouped stream group was lost during migration")
+    group = dict(zip(groups[0][::2], groups[0][1::2]))
+    if (
+        group.get(b"name") != b"workers"
+        or group.get(b"pending") != 1
+        or group.get(b"last-delivered-id") != b"1-0"
+    ):
+        raise SystemExit("grouped stream metadata changed during migration")
+    return entries, groups, pending
 
 
 if __name__ == "__main__":

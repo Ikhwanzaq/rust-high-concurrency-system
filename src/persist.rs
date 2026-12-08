@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use bytes::BytesMut;
+use bytes::{Bytes, BytesMut};
 use parking_lot::Mutex;
 use tokio::sync::{watch, Notify};
 use tracing::{error, info, warn};
@@ -53,6 +53,7 @@ use tracing::{error, info, warn};
 use crate::journal::{clock, Effect, Journal};
 use crate::resp::{self, Limits};
 use crate::store::{Store, Value};
+use crate::stream::{Consumer, Group, Pending, Stream, StreamId};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Fsync {
@@ -164,7 +165,8 @@ fn scan(dir: &Path) -> io::Result<(Vec<u64>, Vec<u64>)> {
 const MAGIC_V1: &[u8; 8] = b"KVDSNAP1";
 const MAGIC_V2: &[u8; 8] = b"KVDSNAP2";
 const MAGIC_V3: &[u8; 8] = b"KVDSNAP3";
-const MAGIC: &[u8; 8] = b"KVDSNAP4";
+const MAGIC: &[u8; 8] = b"KVDSNAP5";
+const MAGIC_V4: &[u8; 8] = b"KVDSNAP4";
 const END: u32 = u32::MAX;
 
 struct SnapshotOut {
@@ -187,6 +189,66 @@ impl SnapshotOut {
 /// The footer is `u32::MAX count:u64 crc32:u32`.
 fn write_snapshot(path: &Path, store: &Store, journal: &Journal) -> io::Result<(u64, u64)> {
     write_snapshot_with_hook(path, store, journal, |_| {})
+}
+
+fn put_stream(out: &mut SnapshotOut, stream: &Stream) -> io::Result<()> {
+    let put_count = |out: &mut SnapshotOut, count: usize| -> io::Result<()> {
+        let count = u32::try_from(count)
+            .map_err(|_| bad("stream collection too large for a snapshot".into()))?;
+        out.put(&count.to_le_bytes())
+    };
+    let put_id = |out: &mut SnapshotOut, id: StreamId| -> io::Result<()> {
+        out.put(&id.ms.to_le_bytes())?;
+        out.put(&id.seq.to_le_bytes())
+    };
+    let put_bytes = |out: &mut SnapshotOut, bytes: &[u8]| -> io::Result<()> {
+        let len = u32::try_from(bytes.len())
+            .map_err(|_| bad("stream value too large for a snapshot".into()))?;
+        out.put(&len.to_le_bytes())?;
+        out.put(bytes)
+    };
+
+    put_id(out, stream.last_id)?;
+    out.put(&stream.entries_added.to_le_bytes())?;
+    put_id(out, stream.max_deleted_id)?;
+    for (id, fields) in &stream.entries {
+        put_id(out, *id)?;
+        put_count(out, fields.len())?;
+        for (field, value) in fields.iter() {
+            put_bytes(out, field)?;
+            put_bytes(out, value)?;
+        }
+    }
+    put_count(out, stream.groups.len())?;
+    for (name, group) in &stream.groups {
+        put_bytes(out, name)?;
+        put_id(out, group.last_delivered)?;
+        match group.entries_read {
+            Some(entries_read) => {
+                out.put(&[1])?;
+                out.put(&entries_read.to_le_bytes())?;
+            }
+            None => out.put(&[0])?,
+        }
+        put_count(out, group.pel.len())?;
+        for (id, pending) in &group.pel {
+            put_id(out, *id)?;
+            put_bytes(out, &pending.consumer)?;
+            out.put(&pending.delivery_ms.to_le_bytes())?;
+            out.put(&pending.count.to_le_bytes())?;
+        }
+        put_count(out, group.consumers.len())?;
+        for (consumer_name, consumer) in &group.consumers {
+            put_bytes(out, consumer_name)?;
+            out.put(&consumer.seen_ms.to_le_bytes())?;
+            out.put(&consumer.active_ms.to_le_bytes())?;
+            put_count(out, consumer.pel.len())?;
+            for id in &consumer.pel {
+                put_id(out, *id)?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn write_snapshot_with_hook(
@@ -253,6 +315,12 @@ fn write_snapshot_with_hook(
                     head[4..8].copy_from_slice(&count.to_le_bytes());
                     head[16] = 3;
                 }
+                Value::Stream(stream) => {
+                    let count = u32::try_from(stream.entries.len())
+                        .map_err(|_| bad("too many stream entries for a snapshot".into()))?;
+                    head[4..8].copy_from_slice(&count.to_le_bytes());
+                    head[16] = 4;
+                }
             }
             out.put(&head)?;
             out.put(&k)?;
@@ -278,6 +346,9 @@ fn write_snapshot_with_hook(
                         out.put(&score.to_bits().to_le_bytes())?;
                         out.put(&member)?;
                     }
+                }
+                Value::Stream(stream) => {
+                    put_stream(&mut out, &stream)?;
                 }
             }
             count += 1;
@@ -328,7 +399,8 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<SnapshotInfo> {
     let v1 = magic == MAGIC_V1;
     let v2 = magic == MAGIC_V2;
     let v3 = magic == MAGIC_V3;
-    let v4 = magic == MAGIC;
+    let v5 = magic == MAGIC;
+    let v4 = magic == MAGIC_V4 || v5;
     if !v1 && !v2 && !v3 && !v4 {
         return Err(corrupt("not a kvd snapshot"));
     }
@@ -419,6 +491,148 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<SnapshotInfo> {
                     zset.insert(score, member);
                 }
                 Value::ZSet(zset)
+            }
+            4 if v5 => {
+                macro_rules! read_id {
+                    ($reader:expr) => {{
+                        let bytes = take($reader, 16)?;
+                        StreamId {
+                            ms: u64::from_le_bytes(bytes[..8].try_into().expect("8 bytes")),
+                            seq: u64::from_le_bytes(bytes[8..].try_into().expect("8 bytes")),
+                        }
+                    }};
+                }
+                macro_rules! read_count {
+                    ($reader:expr) => {{
+                        let count =
+                            u32::from_le_bytes(take($reader, 4)?.try_into().expect("4 bytes"));
+                        if u64::from(count) > limit / 4 {
+                            return Err(corrupt("stream collection count exceeds the file size"));
+                        }
+                        count as usize
+                    }};
+                }
+                macro_rules! read_bytes {
+                    ($reader:expr) => {{
+                        let len = u32::from_le_bytes(take($reader, 4)?.try_into().expect("4 bytes"))
+                            as usize;
+                        if len as u64 > limit {
+                            return Err(corrupt("stream value longer than the file"));
+                        }
+                        Bytes::from(take($reader, len)?)
+                    }};
+                }
+                let last_id = read_id!(&mut r);
+                let entries_added =
+                    u64::from_le_bytes(take(&mut r, 8)?.try_into().expect("8 bytes"));
+                let max_deleted_id = read_id!(&mut r);
+                let mut stream = Stream {
+                    last_id,
+                    entries_added,
+                    max_deleted_id,
+                    ..Stream::default()
+                };
+                for _ in 0..vlen {
+                    let id = read_id!(&mut r);
+                    let fields_len = read_count!(&mut r);
+                    let mut fields = Vec::with_capacity(fields_len);
+                    for _ in 0..fields_len {
+                        fields.push((read_bytes!(&mut r), read_bytes!(&mut r)));
+                    }
+                    if stream
+                        .entries
+                        .insert(id, fields.into_boxed_slice())
+                        .is_some()
+                    {
+                        return Err(corrupt("duplicate stream entry id"));
+                    }
+                }
+                let groups_len = read_count!(&mut r);
+                for _ in 0..groups_len {
+                    let name = read_bytes!(&mut r);
+                    let last_delivered = read_id!(&mut r);
+                    let entries_read = match take(&mut r, 1)?[0] {
+                        0 => None,
+                        1 => Some(u64::from_le_bytes(
+                            take(&mut r, 8)?.try_into().expect("8 bytes"),
+                        )),
+                        _ => return Err(corrupt("invalid stream group metadata")),
+                    };
+                    let pel_len = read_count!(&mut r);
+                    let mut pel = std::collections::BTreeMap::new();
+                    for _ in 0..pel_len {
+                        let id = read_id!(&mut r);
+                        let consumer = read_bytes!(&mut r);
+                        let delivery_ms =
+                            u64::from_le_bytes(take(&mut r, 8)?.try_into().expect("8 bytes"));
+                        let delivery_count =
+                            u64::from_le_bytes(take(&mut r, 8)?.try_into().expect("8 bytes"));
+                        if pel
+                            .insert(
+                                id,
+                                Pending {
+                                    consumer,
+                                    delivery_ms,
+                                    count: delivery_count,
+                                },
+                            )
+                            .is_some()
+                        {
+                            return Err(corrupt("duplicate stream pending id"));
+                        }
+                    }
+                    let consumers_len = read_count!(&mut r);
+                    let mut consumers = std::collections::BTreeMap::new();
+                    for _ in 0..consumers_len {
+                        let consumer_name = read_bytes!(&mut r);
+                        let seen_ms =
+                            u64::from_le_bytes(take(&mut r, 8)?.try_into().expect("8 bytes"));
+                        let active_ms =
+                            u64::from_le_bytes(take(&mut r, 8)?.try_into().expect("8 bytes"));
+                        let consumer_pel_len = read_count!(&mut r);
+                        let mut consumer_pel = std::collections::BTreeSet::new();
+                        for _ in 0..consumer_pel_len {
+                            if !consumer_pel.insert(read_id!(&mut r)) {
+                                return Err(corrupt("duplicate consumer pending id"));
+                            }
+                        }
+                        if consumers
+                            .insert(
+                                consumer_name,
+                                Consumer {
+                                    seen_ms,
+                                    active_ms,
+                                    pel: consumer_pel,
+                                },
+                            )
+                            .is_some()
+                        {
+                            return Err(corrupt("duplicate stream consumer"));
+                        }
+                    }
+                    if stream
+                        .groups
+                        .insert(
+                            name,
+                            Group {
+                                last_delivered,
+                                entries_read,
+                                pel,
+                                consumers,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(corrupt("duplicate stream group"));
+                    }
+                }
+                if !stream.pel_is_partitioned()
+                    || stream.entries.keys().any(|id| *id > stream.last_id)
+                    || stream.entries_added < stream.entries.len() as u64
+                {
+                    return Err(corrupt("invalid stream state"));
+                }
+                Value::Stream(Box::new(stream))
             }
             _ => return Err(corrupt("unknown snapshot value type")),
         };
@@ -949,7 +1163,77 @@ mod tests {
     }
 
     #[test]
-    fn v4_snapshot_round_trips_collections_and_rejects_unknown_types() {
+    fn v4_snapshot_loads_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-v4.kvs");
+        let mut bytes = MAGIC_V4.to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(b"kval");
+        bytes.extend_from_slice(&END.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        let crc = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let store = Store::new(1);
+        let info = load_snapshot(&path, &store).unwrap();
+        assert_eq!(info.keys, 1);
+        assert_eq!(store.get(b"k", Instant::now()), Some(Bytes::from("val")));
+    }
+
+    #[test]
+    fn v5_snapshot_round_trips_stream_consumer_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stream.kvs");
+        let source = Store::new(2);
+        let key = Bytes::from("stream");
+        let now = Instant::now();
+        let id = StreamId { ms: 1, seq: 0 };
+        let mut txn = source.txn(std::slice::from_ref(&key), false);
+        txn.stream_add(
+            key.clone(),
+            crate::stream::StreamIdSpec::Explicit(id),
+            vec![(Bytes::from("field"), Bytes::from("value"))].into_boxed_slice(),
+            1,
+            now,
+        )
+        .unwrap();
+        txn.stream_create_group(
+            key.clone(),
+            Bytes::from("workers"),
+            StreamId::ZERO,
+            Some(0),
+            false,
+            now,
+        )
+        .unwrap();
+        txn.stream_deliver(
+            &key,
+            b"workers",
+            Bytes::from("consumer"),
+            &[id],
+            1234,
+            id,
+            Some(1),
+            now,
+        )
+        .unwrap();
+        drop(txn);
+        write_snapshot(&path, &source, &Journal::new()).unwrap();
+        assert_eq!(&fs::read(&path).unwrap()[..8], MAGIC);
+
+        let restored = Store::new(2);
+        load_snapshot(&path, &restored).unwrap();
+        assert_eq!(state(&restored), state(&source));
+    }
+
+    #[test]
+    fn v5_snapshot_round_trips_collections_and_rejects_unknown_types() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.kvs");
         let source = Store::new(2);
@@ -1005,7 +1289,7 @@ mod tests {
         );
 
         let mut corrupt = fs::read(&path).unwrap();
-        corrupt[8 + 4 + source.shard_count() * 8 + 16] = 4;
+        corrupt[8 + 4 + source.shard_count() * 8 + 16] = 5;
         let crc_at = corrupt.len() - 4;
         let crc = crc32fast::hash(&corrupt[..crc_at]);
         corrupt[crc_at..].copy_from_slice(&crc.to_le_bytes());
