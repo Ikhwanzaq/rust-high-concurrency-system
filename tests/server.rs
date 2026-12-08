@@ -214,10 +214,7 @@ async fn sorted_set_add_remove_and_pop_invalidate_watch() {
     assert_eq!(client.cmd(&["WATCH", "watch-pop"]).await, Reply::ok());
     assert_eq!(
         client.cmd(&["ZPOPMIN", "watch-pop"]).await,
-        Reply::Array(Some(vec![Reply::Array(Some(vec![
-            Reply::bulk("member"),
-            Reply::bulk("1"),
-        ]))]))
+        Reply::Array(Some(vec![Reply::bulk("member"), Reply::bulk("1")]))
     );
     client
         .send(&[c(&["MULTI"]), c(&["ZCARD", "watch-pop"]), c(&["EXEC"])])
