@@ -1286,6 +1286,14 @@ pub fn command_key_access(name: &[u8]) -> u8 {
     }
 }
 
+pub fn is_write_command(name: &[u8]) -> bool {
+    if name.eq_ignore_ascii_case(b"EVAL") || name.eq_ignore_ascii_case(b"EVALSHA") {
+        return true;
+    }
+    let command = String::from_utf8_lossy(name).to_ascii_lowercase();
+    command_categories(&command) & WRITE != 0
+}
+
 fn glob_match(pattern: &[u8], value: &[u8]) -> bool {
     fn class(pattern: &[u8], value: u8) -> Option<(bool, usize)> {
         let mut end = 1;

@@ -475,6 +475,10 @@ fn follower_acknowledges_exactly_what_it_applied_and_resumes_from_there() {
     until("loading", || fc.info("master_sync_in_progress") == "1");
     assert!(matches!(fc.cmd(&["GET", "full"]), Reply::Error(e) if e.starts_with("LOADING")));
     s.write_all(b"*1\r\n$7\r\nSYNCEND\r\n").unwrap();
+    assert_eq!(
+        next_command(&mut s, &mut buf),
+        ["REPLCONF", "listening-port", &f.port.to_string()]
+    );
     assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
     assert_eq!(fc.cmd(&["GET", "full"]), Reply::bulk("1"));
 
@@ -496,6 +500,10 @@ fn follower_acknowledges_exactly_what_it_applied_and_resumes_from_there() {
         ["PSYNC", "leader-1", "1000"]
     );
     s.write_all(b"+CONTINUE\r\n").unwrap();
+    assert_eq!(
+        next_command(&mut s, &mut buf),
+        ["REPLCONF", "listening-port", &f.port.to_string()]
+    );
     assert_eq!(next_command(&mut s, &mut buf), ["REPLCONF", "ACK", "1000"]);
     s.write_all(SET_A).unwrap();
     s.write_all(SET_A).unwrap();
@@ -613,6 +621,47 @@ fn wait_counts_only_followers_that_acknowledged_the_write() {
     assert!(matches!(lc.cmd(&["WAIT", "x", "1"]), Reply::Error(_)));
     drop(f);
     until("deregistered", || lc.info("connected_slaves") == "0");
+}
+
+#[test]
+fn min_replicas_write_gate_tracks_recent_replica_acknowledgements() {
+    let leader = node(&[
+        "--min-replicas-to-write",
+        "1",
+        "--min-replicas-max-lag",
+        "2",
+    ]);
+    let mut lc = leader.client();
+    let no_replicas = "NOREPLICAS Not enough good replicas to write.";
+    assert_eq!(
+        lc.cmd(&["SET", "guarded", "initial"]),
+        Reply::Error(no_replicas.into())
+    );
+    assert_eq!(lc.cmd(&["MULTI"]), Reply::ok());
+    assert_eq!(
+        lc.cmd(&["SET", "guarded", "transaction"]),
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(lc.cmd(&["EXEC"]), Reply::Error(no_replicas.into()));
+
+    let follower = node(&["--replicaof", &format!("127.0.0.1:{}", leader.port)]);
+    until("guarded follower connected", || {
+        lc.info("connected_slaves") == "1"
+    });
+    assert_eq!(lc.cmd(&["WAIT", "1", "5000"]), Reply::Int(1));
+    assert_eq!(lc.cmd(&["SET", "guarded", "replicated"]), Reply::ok());
+    drop(lc);
+    follower.kill9();
+
+    let mut lc = leader.client();
+    until("guarded follower disconnected", || {
+        lc.info("connected_slaves") == "0"
+    });
+    thread::sleep(Duration::from_millis(2_100));
+    assert_eq!(
+        lc.cmd(&["SET", "guarded", "isolated"]),
+        Reply::Error(no_replicas.into())
+    );
 }
 
 #[test]

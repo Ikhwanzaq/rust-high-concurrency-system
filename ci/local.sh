@@ -10,7 +10,7 @@ step "cargo clippy"; cargo clippy -q --all-targets --locked -- -D warnings
 step "cargo test";   cargo test -q --locked
 step "cluster checker RESP encoding regression"; python3 -m unittest discover -s scripts -p 'test_check_cluster_placement.py'
 step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication --test transactions
-step "docker compose cluster profile config"; docker compose --profile cluster config -q
+step "docker compose cluster and sentinel profile config"; docker compose --profile cluster --profile sentinel config -q
 step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/null
 step "release build"; cargo build -q --release --bins --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
@@ -178,5 +178,6 @@ exec 3<>/dev/tcp/127.0.0.1/16379; printf 'DBSIZE\r\n' >&3; read -r -t 5 keys <&3
 keys=${keys//[!0-9]/}; echo "keys after restart: $keys"; [[ $keys -gt 1000 ]]
 step "hadolint";     docker run --rm -i hadolint/hadolint:v2.12.0 hadolint --ignore DL3006 --ignore DL3059 - < Dockerfile
 step "markdown links"; python3 scripts/check_links.py
+step "Sentinel failover demo"; ./scripts/demo-sentinel.sh
 if [[ ${1:-} == --bench ]]; then step "bench"; ./scripts/bench.sh; fi
 printf '\nlocal CI: PASS\n'
