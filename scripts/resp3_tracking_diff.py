@@ -483,8 +483,12 @@ def run_shape_case(command, compare):
             compare("ZREVRANGEBYSCORE", key, "+inf", "-inf", "WITHSCORES")
     elif command in ("zpopmin", "zpopmax"):
         key = f"resp3:{command}"
-        compare("ZADD", key, "1.25", "one", "2.5", "two")
+        compare("ZADD", key, "1.25", "one", "2.5", "two", "3.75", "three")
+        compare(command.upper(), key)
         compare(command.upper(), key, "1")
+        compare("ZADD", key, "4", "four", "5", "five")
+        compare(command.upper(), key, "3")
+        compare(command.upper(), key)
     elif command == "xread":
         compare("XREAD", "STREAMS", "resp3:empty-stream", "0-0")
     else:
@@ -527,6 +531,55 @@ def resp3_diff(kvd_addr, redis_addr):
     compare("EVAL", "redis.setresp(3); return {set={a=true,b=true}}", "0")
     compare("EVAL", "redis.setresp(3); return {double=1.25}", "0")
     compare("EVAL", "redis.setresp(3); return nil", "0")
+    lua_zpop_key = "resp3:lua-zpop"
+    compare(
+        "ZADD",
+        lua_zpop_key,
+        "1.25",
+        "one",
+        "2.5",
+        "two",
+        "3.75",
+        "three",
+    )
+    lua_flat, _ = compare(
+        "EVAL", "return redis.call('ZPOPMIN', KEYS[1])", "1", lua_zpop_key
+    )
+    if lua_flat != [b"one", b"1.25"]:
+        raise RuntimeError(f"Lua ZPOPMIN default reply was not flat RESP2: {lua_flat!r}")
+    lua_flat_count, _ = compare(
+        "EVAL", "return redis.call('ZPOPMIN', KEYS[1], 2)", "1", lua_zpop_key
+    )
+    if lua_flat_count != [b"two", b"2.5", b"three", b"3.75"]:
+        raise RuntimeError(
+            f"Lua ZPOPMIN count reply was not flat RESP2: {lua_flat_count!r}"
+        )
+    lua_empty, _ = compare(
+        "EVAL", "return redis.call('ZPOPMIN', KEYS[1])", "1", lua_zpop_key
+    )
+    if lua_empty != []:
+        raise RuntimeError(f"Lua ZPOPMIN empty reply was not an empty array: {lua_empty!r}")
+    compare("ZADD", lua_zpop_key, "4", "four", "5", "five")
+    lua_resp3_flat, _ = compare(
+        "EVAL",
+        "redis.setresp(3); return redis.call('ZPOPMIN', KEYS[1])",
+        "1",
+        lua_zpop_key,
+    )
+    if lua_resp3_flat != [b"four", 4.0]:
+        raise RuntimeError(
+            f"Lua ZPOPMIN setresp(3) no-count reply differs: {lua_resp3_flat!r}"
+        )
+    lua_resp3_pairs, _ = compare(
+        "EVAL",
+        "redis.setresp(3); return redis.call('ZPOPMIN', KEYS[1], 1)",
+        "1",
+        lua_zpop_key,
+    )
+    if lua_resp3_pairs != [[b"five", 5.0]]:
+        raise RuntimeError(
+            f"Lua ZPOPMIN setresp(3) count reply differs: {lua_resp3_pairs!r}"
+        )
     covered_commands.add("eval")
     score_left, score_right = compare("ZSCORE", "resp3:z", "a")
     if not isinstance(score_left, float):
