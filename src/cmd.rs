@@ -482,17 +482,21 @@ pub fn execute(
                 | b"XCLAIM" | b"XAUTOCLAIM" | b"EXPIRE" | b"PEXPIRE" | b"PERSIST" | b"FLUSHALL"
                 | b"FLUSHDB" | b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" | b"LPOP" | b"RPOP"
                 | b"LSET" | b"LTRIM" | b"LREM" | b"LMOVE" | b"BLPOP" | b"BRPOP" | b"BLMOVE"
+                | b"SADD" | b"SREM" | b"SPOP" | b"SMOVE" | b"SINTERSTORE" | b"SUNIONSTORE"
+                | b"SDIFFSTORE"
                     if cx.repl.is_replica() =>
                 {
                     Err("READONLY You can't write against a read only replica.".into())
                 }
                 b"GET" | b"MGET" | b"EXISTS" | b"TTL" | b"PTTL" | b"DBSIZE" | b"DEBUG"
                 | b"TYPE" | b"HGET" | b"HMGET" | b"HLEN" | b"HEXISTS" | b"HGETALL" | b"HKEYS"
-                | b"HVALS" | b"HSTRLEN" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"ZCARD"
-                | b"ZSCORE" | b"ZMSCORE" | b"ZRANK" | b"ZREVRANK" | b"ZCOUNT" | b"ZLEXCOUNT"
-                | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" | b"ZRANGEBYLEX"
-                | b"ZREVRANGEBYLEX" | b"ZREVRANGE" | b"XLEN" | b"XRANGE" | b"XREVRANGE"
-                | b"XREAD" | b"XPENDING" | b"XINFO"
+                | b"HVALS" | b"HSTRLEN" | b"HSCAN" | b"SISMEMBER" | b"SMISMEMBER" | b"SMEMBERS"
+                | b"SCARD" | b"SRANDMEMBER" | b"SINTER" | b"SINTERCARD" | b"SUNION" | b"SDIFF"
+                | b"SSCAN" | b"LLEN" | b"LRANGE" | b"LINDEX" | b"ZCARD" | b"ZSCORE"
+                | b"ZMSCORE" | b"ZRANK" | b"ZREVRANK" | b"ZCOUNT" | b"ZLEXCOUNT" | b"ZRANGE"
+                | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE" | b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX"
+                | b"ZREVRANGE" | b"XLEN" | b"XRANGE" | b"XREVRANGE" | b"XREAD" | b"XPENDING"
+                | b"XINFO" | b"ZSCAN"
                     if cx.repl.is_loading() =>
                 {
                     Err("LOADING kvd is loading the dataset from its leader".into())
@@ -1033,7 +1037,12 @@ fn acl_command(
             let keys = command_keys(&command, &args[3..]).0;
             let accesses = keys
                 .iter()
-                .map(|key| (key.as_ref(), crate::acl::command_key_access(&command)))
+                .map(|key| {
+                    (
+                        key.as_ref(),
+                        crate::acl::command_key_access(&command, &args[3..], key),
+                    )
+                })
                 .collect::<Vec<_>>();
             acl.check_user(username, &command_name, &accesses)?;
             resp::simple(out, "OK");
@@ -1091,7 +1100,12 @@ pub fn authorize_acl(
     let keys = command_keys(&normalized, args).0;
     let accesses = keys
         .iter()
-        .map(|key| (key.as_ref(), crate::acl::command_key_access(&normalized)))
+        .map(|key| {
+            (
+                key.as_ref(),
+                crate::acl::command_key_access(&normalized, args, key),
+            )
+        })
         .collect::<Vec<_>>();
     state
         .acl
@@ -1275,6 +1289,7 @@ fn is_readonly_command(command: &[u8]) -> bool {
         b"EVAL_RO"
             | b"EVALSHA_RO"
             | b"GET"
+            | b"SCAN"
             | b"MGET"
             | b"EXISTS"
             | b"TTL"
@@ -1288,6 +1303,17 @@ fn is_readonly_command(command: &[u8]) -> bool {
             | b"HKEYS"
             | b"HVALS"
             | b"HSTRLEN"
+            | b"HSCAN"
+            | b"SISMEMBER"
+            | b"SMISMEMBER"
+            | b"SMEMBERS"
+            | b"SCARD"
+            | b"SRANDMEMBER"
+            | b"SINTER"
+            | b"SINTERCARD"
+            | b"SUNION"
+            | b"SDIFF"
+            | b"SSCAN"
             | b"LLEN"
             | b"LRANGE"
             | b"LINDEX"
@@ -1310,6 +1336,7 @@ fn is_readonly_command(command: &[u8]) -> bool {
             | b"XREAD"
             | b"XPENDING"
             | b"XINFO"
+            | b"ZSCAN"
             | b"DUMP"
             | b"WATCH"
     )
@@ -2168,6 +2195,86 @@ fn normalize_rank_range(start: i64, stop: i64, len: usize, reverse: bool) -> Opt
     Some((u32::try_from(start).ok()?, u32::try_from(stop).ok()?))
 }
 
+fn is_set_command(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"SADD"
+            | b"SREM"
+            | b"SISMEMBER"
+            | b"SMISMEMBER"
+            | b"SMEMBERS"
+            | b"SCARD"
+            | b"SPOP"
+            | b"SRANDMEMBER"
+            | b"SMOVE"
+            | b"SINTER"
+            | b"SINTERCARD"
+            | b"SUNION"
+            | b"SDIFF"
+            | b"SINTERSTORE"
+            | b"SUNIONSTORE"
+            | b"SDIFFSTORE"
+            | b"SSCAN"
+    )
+}
+
+fn is_collection_scan_command(name: &[u8]) -> bool {
+    matches!(name, b"HSCAN" | b"SSCAN" | b"ZSCAN")
+}
+
+fn parse_sintercard_args(args: &[Bytes]) -> Result<(Vec<Bytes>, Option<usize>), String> {
+    arity(args, args.len() >= 3)?;
+    let count = int_arg(&args[1])?;
+    let count = usize::try_from(count)
+        .ok()
+        .filter(|count| *count > 0)
+        .ok_or_else(|| "ERR at least 1 input key is needed".to_string())?;
+    let end = 2usize
+        .checked_add(count)
+        .ok_or_else(|| "ERR value is out of range".to_string())?;
+    arity(args, args.len() >= end)?;
+    let limit = match &args[end..] {
+        [] => None,
+        [option, value] if option.eq_ignore_ascii_case(b"LIMIT") => {
+            let limit = int_arg(value)?;
+            if limit == 0 {
+                None
+            } else {
+                Some(usize::try_from(limit).map_err(|_| "ERR LIMIT can't be negative")?)
+            }
+        }
+        _ => return Err("ERR syntax error".into()),
+    };
+    Ok((args[2..end].to_vec(), limit))
+}
+
+fn validate_set_command(name: &[u8], args: &[Bytes]) -> R {
+    match name {
+        b"SADD" | b"SREM" | b"SMISMEMBER" => arity(args, args.len() >= 3),
+        b"SINTER" | b"SUNION" | b"SDIFF" => arity(args, args.len() >= 2),
+        b"SISMEMBER" | b"SMOVE" => arity(args, args.len() == if name == b"SMOVE" { 4 } else { 3 }),
+        b"SMEMBERS" | b"SCARD" => arity(args, args.len() == 2),
+        b"SPOP" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            if args.len() == 3 && int_arg(&args[2])? < 0 {
+                return Err("ERR value is out of range, must be positive".into());
+            }
+            Ok(())
+        }
+        b"SRANDMEMBER" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            if args.len() == 3 {
+                int_arg(&args[2])?;
+            }
+            Ok(())
+        }
+        b"SINTERCARD" => parse_sintercard_args(args).map(|_| ()),
+        b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE" => arity(args, args.len() >= 3),
+        b"SSCAN" | b"HSCAN" | b"ZSCAN" => parse_collection_scan_args(name, args).map(|_| ()),
+        _ => Err("ERR syntax error".into()),
+    }
+}
+
 fn is_zset_command(name: &[u8]) -> bool {
     matches!(
         name,
@@ -2304,6 +2411,7 @@ fn dump_payload(value: &Value, expires_at: Option<u64>) -> Result<Bytes, String>
     out.extend_from_slice(&[match value {
         Value::Str(_) => 0,
         Value::Hash(_) => 1,
+        Value::Set(_) => 5,
         Value::List(_) => 2,
         Value::ZSet(_) => 3,
         Value::Stream(_) => 4,
@@ -2326,6 +2434,14 @@ fn dump_payload(value: &Value, expires_at: Option<u64>) -> Result<Bytes, String>
             for (field, value) in fields {
                 dump_write_bytes(&mut out, field)?;
                 dump_write_bytes(&mut out, value)?;
+            }
+        }
+        Value::Set(members) => {
+            dump_write_count(&mut out, members.len())?;
+            let mut members = members.iter().collect::<Vec<_>>();
+            members.sort_unstable();
+            for member in members {
+                dump_write_bytes(&mut out, member)?;
             }
         }
         Value::List(values) => {
@@ -2468,6 +2584,21 @@ fn decode_dump_payload(payload: &[u8]) -> Result<(Value, Option<u64>), String> {
                 }
             }
             Value::Hash(fields)
+        }
+        5 => {
+            let count = reader.count().ok_or_else(|| INVALID.to_string())?;
+            if count == 0 {
+                return Err(INVALID.into());
+            }
+            let mut members = std::collections::HashSet::with_capacity(count);
+            for _ in 0..count {
+                let member =
+                    Bytes::copy_from_slice(reader.bytes().ok_or_else(|| INVALID.to_string())?);
+                if !members.insert(member) {
+                    return Err(INVALID.into());
+                }
+            }
+            Value::Set(members)
         }
         2 => {
             let count = reader.count().ok_or_else(|| INVALID.to_string())?;
@@ -2697,6 +2828,161 @@ fn parse_set_options(a: &[Bytes], now: Instant) -> Result<(SetOpts, bool), Strin
     Ok((opts, get))
 }
 
+struct ScanArgs {
+    cursor: u64,
+    count: usize,
+    pattern: Option<Bytes>,
+    type_filter: Option<Bytes>,
+}
+
+fn parse_scan_args(args: &[Bytes]) -> Result<ScanArgs, String> {
+    arity(args, args.len() >= 2)?;
+    if args[1].is_empty() || !args[1].iter().all(|byte| byte.is_ascii_digit()) {
+        return Err("ERR invalid cursor".into());
+    }
+    let cursor = std::str::from_utf8(&args[1])
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| "ERR invalid cursor".to_string())?;
+    let mut parsed = ScanArgs {
+        cursor,
+        count: 10,
+        pattern: None,
+        type_filter: None,
+    };
+    let mut seen_match = false;
+    let mut seen_count = false;
+    let mut seen_type = false;
+    let mut index = 2;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"MATCH") && !seen_match {
+            let Some(pattern) = args.get(index + 1) else {
+                return Err("ERR syntax error".into());
+            };
+            parsed.pattern = Some(pattern.clone());
+            seen_match = true;
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"COUNT") && !seen_count {
+            let Some(count) = args.get(index + 1) else {
+                return Err("ERR syntax error".into());
+            };
+            let count = int_arg(count)?;
+            if count < 0 {
+                return Err("ERR value is not an integer or out of range".into());
+            }
+            parsed.count = count as usize;
+            seen_count = true;
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"TYPE") && !seen_type {
+            let Some(value_type) = args.get(index + 1) else {
+                return Err("ERR syntax error".into());
+            };
+            if ![
+                b"string".as_slice(),
+                b"list",
+                b"set",
+                b"zset",
+                b"hash",
+                b"stream",
+            ]
+            .iter()
+            .any(|candidate| value_type.eq_ignore_ascii_case(candidate))
+            {
+                return Err("ERR invalid type argument".into());
+            }
+            parsed.type_filter = Some(Bytes::from(value_type.to_ascii_lowercase()));
+            seen_type = true;
+            index += 2;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    Ok(parsed)
+}
+
+struct CollectionScanArgs {
+    cursor: u64,
+    count: usize,
+    pattern: Option<Bytes>,
+    no_values: bool,
+}
+
+fn parse_collection_scan_args(name: &[u8], args: &[Bytes]) -> Result<CollectionScanArgs, String> {
+    arity(args, args.len() >= 3)?;
+    let cursor = &args[2];
+    if cursor.is_empty() || !cursor.iter().all(|byte| byte.is_ascii_digit()) {
+        return Err("ERR invalid cursor".into());
+    }
+    let cursor = std::str::from_utf8(cursor)
+        .ok()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| "ERR invalid cursor".to_string())?;
+    let mut parsed = CollectionScanArgs {
+        cursor,
+        count: 10,
+        pattern: None,
+        no_values: false,
+    };
+    let mut seen_match = false;
+    let mut seen_count = false;
+    let mut index = 3;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"MATCH") && !seen_match {
+            parsed.pattern = Some(
+                args.get(index + 1)
+                    .ok_or_else(|| "ERR syntax error".to_string())?
+                    .clone(),
+            );
+            seen_match = true;
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"COUNT") && !seen_count {
+            let count = int_arg(args.get(index + 1).ok_or("ERR syntax error")?)?;
+            if count < 0 {
+                return Err("ERR value is not an integer or out of range".into());
+            }
+            parsed.count = count as usize;
+            seen_count = true;
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"NOVALUES") && name != b"HSCAN" {
+            return Err("ERR NOVALUES option can only be used in HSCAN".into());
+        } else if name == b"HSCAN"
+            && args[index].eq_ignore_ascii_case(b"NOVALUES")
+            && !parsed.no_values
+        {
+            parsed.no_values = true;
+            index += 1;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    Ok(parsed)
+}
+
+fn scan_command(
+    args: &[Bytes],
+    now: Instant,
+    out: &mut dyn resp::ReplyOutput,
+    scan: impl FnOnce(u64, usize, Option<&[u8]>, Option<&[u8]>, Instant) -> Option<(u64, Vec<Bytes>)>,
+) -> R {
+    let parsed = parse_scan_args(args)?;
+    let (cursor, keys) = scan(
+        parsed.cursor,
+        parsed.count,
+        parsed.pattern.as_deref(),
+        parsed.type_filter.as_deref(),
+        now,
+    )
+    .ok_or_else(|| "ERR invalid cursor".to_string())?;
+    resp::array_len(out, 2);
+    let mut cursor_buf = itoa::Buffer::new();
+    resp::bulk(out, cursor_buf.format(cursor).as_bytes());
+    resp::array_len(out, keys.len());
+    for key in keys {
+        resp::bulk(out, &key);
+    }
+    Ok(())
+}
+
 fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
     if cx.repl.is_replica()
         && matches!(
@@ -2748,6 +3034,13 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
                 | b"BLPOP"
                 | b"BRPOP"
                 | b"BLMOVE"
+                | b"SADD"
+                | b"SREM"
+                | b"SPOP"
+                | b"SMOVE"
+                | b"SINTERSTORE"
+                | b"SUNIONSTORE"
+                | b"SDIFFSTORE"
                 | b"FLUSHALL"
                 | b"FLUSHDB"
         )
@@ -2784,6 +3077,15 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
     }
     if is_stream_command(name) {
         return validate_stream_command(name, a);
+    }
+    if name == b"SCAN" {
+        return parse_scan_args(a).map(|_| ());
+    }
+    if is_set_command(name) {
+        return validate_set_command(name, a);
+    }
+    if is_collection_scan_command(name) {
+        return parse_collection_scan_args(name, a).map(|_| ());
     }
     match name {
         b"PING" => arity(a, a.len() <= 2),
@@ -3060,6 +3362,20 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
             }
         }
         b"MSET" => (a[1..].iter().step_by(2).cloned().collect(), false),
+        b"SINTER" | b"SUNION" | b"SDIFF" => (a[1..].to_vec(), false),
+        b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE" => (a[1..].to_vec(), false),
+        b"SINTERCARD" => {
+            let count = a
+                .get(1)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if a.len() >= 2 + count {
+                (a[2..2 + count].to_vec(), false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
         b"XREAD" | b"XREADGROUP" => {
             let Some(streams) = a
                 .iter()
@@ -3087,10 +3403,12 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
         | b"ZINCRBY" | b"ZREM" | b"ZCARD" | b"ZSCORE" | b"ZMSCORE" | b"ZRANK" | b"ZREVRANK"
         | b"ZCOUNT" | b"ZLEXCOUNT" | b"ZRANGE" | b"ZRANGEBYSCORE" | b"ZREVRANGEBYSCORE"
         | b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX" | b"ZREVRANGE" | b"ZPOPMIN" | b"ZPOPMAX"
-        | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYLEX" | b"DUMP" | b"RESTORE" => {
+        | b"ZREMRANGEBYSCORE" | b"ZREMRANGEBYRANK" | b"ZREMRANGEBYLEX" | b"DUMP" | b"RESTORE"
+        | b"SADD" | b"SREM" | b"SISMEMBER" | b"SMISMEMBER" | b"SMEMBERS" | b"SCARD" | b"SPOP"
+        | b"SRANDMEMBER" | b"SSCAN" | b"HSCAN" | b"ZSCAN" => {
             (a.get(1).cloned().into_iter().collect(), false)
         }
-        b"LMOVE" | b"BLMOVE" => {
+        b"LMOVE" | b"BLMOVE" | b"SMOVE" => {
             if a.len() >= 3 {
                 (vec![a[1].clone(), a[2].clone()], false)
             } else {
@@ -3116,7 +3434,7 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
             }
             None => (Vec::new(), false),
         },
-        b"DBSIZE" | b"INFO" | b"DEBUG" | b"FLUSHALL" | b"FLUSHDB" => (Vec::new(), true),
+        b"DBSIZE" | b"INFO" | b"DEBUG" | b"FLUSHALL" | b"FLUSHDB" | b"SCAN" => (Vec::new(), true),
         _ => (Vec::new(), false),
     }
 }
@@ -5078,6 +5396,194 @@ fn execute_zset_command(
     Ok(())
 }
 
+fn execute_collection_scan_command(
+    name: &[u8],
+    args: &[Bytes],
+    txn: &mut Txn<'_>,
+    now: Instant,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let parsed = parse_collection_scan_args(name, args)?;
+    let kind = match name {
+        b"SSCAN" => crate::store::CollectionScanKind::Set,
+        b"HSCAN" => crate::store::CollectionScanKind::Hash,
+        b"ZSCAN" => crate::store::CollectionScanKind::ZSet,
+        _ => return Err("ERR syntax error".into()),
+    };
+    let (cursor, values) = txn
+        .collection_scan(
+            &args[1],
+            crate::store::CollectionScanOptions {
+                cursor: parsed.cursor,
+                count: parsed.count,
+                pattern: parsed.pattern.as_deref(),
+                no_values: parsed.no_values,
+                kind,
+            },
+            now,
+        )
+        .map_err(store_err)?;
+    resp::array_len(out, 2);
+    let mut cursor_buf = itoa::Buffer::new();
+    resp::bulk(out, cursor_buf.format(cursor).as_bytes());
+    let flat = name != b"SSCAN" && !(name == b"HSCAN" && parsed.no_values);
+    resp::array_len(out, values.len() * if flat { 2 } else { 1 });
+    for (member, value) in values {
+        resp::bulk(out, &member);
+        if flat {
+            if let Some(value) = value {
+                resp::bulk(out, &value);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn execute_set_command(
+    name: &[u8],
+    args: &[Bytes],
+    txn: &mut Txn<'_>,
+    now: Instant,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    match name {
+        b"SADD" => {
+            arity(args, args.len() >= 3)?;
+            resp::int(
+                out,
+                txn.sadd(args[1].clone(), &args[2..], now)
+                    .map_err(store_err)?,
+            );
+        }
+        b"SREM" => {
+            arity(args, args.len() >= 3)?;
+            resp::int(out, txn.srem(&args[1], &args[2..], now).map_err(store_err)?);
+        }
+        b"SISMEMBER" => {
+            arity(args, args.len() == 3)?;
+            resp::int(
+                out,
+                txn.sismember(&args[1], &args[2], now).map_err(store_err)? as i64,
+            );
+        }
+        b"SMISMEMBER" => {
+            arity(args, args.len() >= 3)?;
+            let values = txn
+                .smismember(&args[1], &args[2..], now)
+                .map_err(store_err)?;
+            resp::array_len(out, values.len());
+            for value in values {
+                resp::int(out, value as i64);
+            }
+        }
+        b"SMEMBERS" | b"SINTER" | b"SUNION" | b"SDIFF" => {
+            let members = match name {
+                b"SMEMBERS" => {
+                    arity(args, args.len() == 2)?;
+                    txn.smembers(&args[1], now)
+                }
+                b"SINTER" => {
+                    arity(args, args.len() >= 2)?;
+                    txn.sinter(&args[1..], now)
+                }
+                b"SUNION" => {
+                    arity(args, args.len() >= 2)?;
+                    txn.sunion(&args[1..], now)
+                }
+                _ => {
+                    arity(args, args.len() >= 2)?;
+                    txn.sdiff(&args[1..], now)
+                }
+            }
+            .map_err(store_err)?;
+            resp::set_len(out, members.len());
+            for member in members {
+                resp::bulk(out, &member);
+            }
+        }
+        b"SCARD" => {
+            arity(args, args.len() == 2)?;
+            resp::int(out, txn.scard(&args[1], now).map_err(store_err)? as i64);
+        }
+        b"SPOP" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            let values = txn
+                .spop(
+                    &args[1],
+                    if args.len() == 3 {
+                        usize::try_from(int_arg(&args[2])?)
+                            .map_err(|_| "ERR value is out of range, must be positive")?
+                    } else {
+                        1
+                    },
+                    now,
+                )
+                .map_err(store_err)?;
+            if args.len() == 2 {
+                match values.first() {
+                    Some(value) => resp::bulk(out, value),
+                    None => resp::null(out),
+                }
+            } else {
+                resp::set_len(out, values.len());
+                for value in values {
+                    resp::bulk(out, &value);
+                }
+            }
+        }
+        b"SRANDMEMBER" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            let count = if args.len() == 3 {
+                int_arg(&args[2])?
+            } else {
+                1
+            };
+            let values = txn.srandmember(&args[1], count, now).map_err(store_err)?;
+            if args.len() == 2 {
+                match values.first() {
+                    Some(value) => resp::bulk(out, value),
+                    None => resp::null(out),
+                }
+            } else {
+                resp::array_len(out, values.len());
+                for value in values {
+                    resp::bulk(out, &value);
+                }
+            }
+        }
+        b"SMOVE" => {
+            arity(args, args.len() == 4)?;
+            resp::int(
+                out,
+                txn.smove(&args[1], &args[2], args[3].clone(), now)
+                    .map_err(store_err)? as i64,
+            );
+        }
+        b"SINTERCARD" => {
+            let (keys, limit) = parse_sintercard_args(args)?;
+            resp::int(
+                out,
+                txn.sintercard(&keys, limit, now).map_err(store_err)? as i64,
+            );
+        }
+        b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE" => {
+            arity(args, args.len() >= 3)?;
+            let members = match name {
+                b"SINTERSTORE" => txn.sinter(&args[2..], now),
+                b"SUNIONSTORE" => txn.sunion(&args[2..], now),
+                _ => txn.sdiff(&args[2..], now),
+            }
+            .map_err(store_err)?;
+            let count = txn
+                .set_store(args[1].clone(), &members, now)
+                .map_err(store_err)?;
+            resp::int(out, count as i64);
+        }
+        _ => return Err("ERR command is not supported".into()),
+    }
+    Ok(())
+}
+
 fn execute_txn_command(
     name: &[u8],
     a: &[Bytes],
@@ -5137,6 +5643,13 @@ fn execute_txn_command(
                 | b"EXPIRE"
                 | b"PEXPIRE"
                 | b"PERSIST"
+                | b"SADD"
+                | b"SREM"
+                | b"SPOP"
+                | b"SMOVE"
+                | b"SINTERSTORE"
+                | b"SUNIONSTORE"
+                | b"SDIFFSTORE"
                 | b"FLUSHALL"
                 | b"FLUSHDB"
         )
@@ -5152,6 +5665,7 @@ fn execute_txn_command(
                 | b"TTL"
                 | b"PTTL"
                 | b"DBSIZE"
+                | b"SCAN"
                 | b"DEBUG"
                 | b"TYPE"
                 | b"HGET"
@@ -5162,6 +5676,17 @@ fn execute_txn_command(
                 | b"HKEYS"
                 | b"HVALS"
                 | b"HSTRLEN"
+                | b"HSCAN"
+                | b"SISMEMBER"
+                | b"SMISMEMBER"
+                | b"SMEMBERS"
+                | b"SCARD"
+                | b"SRANDMEMBER"
+                | b"SINTER"
+                | b"SINTERCARD"
+                | b"SUNION"
+                | b"SDIFF"
+                | b"SSCAN"
                 | b"LLEN"
                 | b"LRANGE"
                 | b"LINDEX"
@@ -5184,6 +5709,7 @@ fn execute_txn_command(
                 | b"XREAD"
                 | b"XPENDING"
                 | b"XINFO"
+                | b"ZSCAN"
         )
     {
         return Err("LOADING kvd is loading the dataset from its leader".into());
@@ -5193,6 +5719,12 @@ fn execute_txn_command(
     }
     if is_zset_command(name) {
         return execute_zset_command(name, a, txn, now, out);
+    }
+    if is_collection_scan_command(name) {
+        return execute_collection_scan_command(name, a, txn, now, out);
+    }
+    if is_set_command(name) {
+        return execute_set_command(name, a, txn, now, out);
     }
     match name {
         b"PING" => {
@@ -5206,6 +5738,9 @@ fn execute_txn_command(
             arity(a, a.len() == 2)?;
             resp::bulk(out, &a[1]);
         }
+        b"SCAN" => scan_command(a, now, out, |cursor, count, pattern, type_filter, now| {
+            txn.scan(cursor, count, pattern, type_filter, now)
+        })?,
         b"GET" => match txn.get_checked(&a[1], now).map_err(store_err)? {
             Some(value) => resp::bulk(out, &value),
             None => resp::null(out),
@@ -5336,6 +5871,7 @@ fn execute_txn_command(
                 None => "none",
                 Some(ValueType::String) => "string",
                 Some(ValueType::Hash) => "hash",
+                Some(ValueType::Set) => "set",
                 Some(ValueType::List) => "list",
                 Some(ValueType::ZSet) => "zset",
                 Some(ValueType::Stream) => "stream",
@@ -5496,7 +6032,7 @@ fn execute_txn_command(
         b"SELECT" => resp::simple(out, "OK"),
         b"INFO" => {
             let mut info = format!(
-                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\nscan_cursor_bytes:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
                 u8::from(cx.cluster.is_some()),
                 env!("CARGO_PKG_VERSION"),
                 st.shard_count(),
@@ -5504,6 +6040,7 @@ fn execute_txn_command(
                 st.maxmemory(),
                 st.eviction_policy(),
                 st.evicted_total(),
+                st.scan_cursor_bytes(),
                 txn.len(),
                 st.expired_total()
             );
@@ -5863,6 +6400,17 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOut
         }
         return result;
     }
+    if is_collection_scan_command(name) || is_set_command(name) {
+        let keys = command_keys(name, a).0;
+        let mut txn = st.txn(&keys, false);
+        let result = if is_collection_scan_command(name) {
+            execute_collection_scan_command(name, a, &mut txn, now, out)
+        } else {
+            execute_set_command(name, a, &mut txn, now, out)
+        };
+        drop(txn);
+        return result;
+    }
     match name {
         b"PING" => {
             arity(a, a.len() <= 2)?;
@@ -5875,6 +6423,9 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOut
             arity(a, a.len() == 2)?;
             resp::bulk(out, &a[1]);
         }
+        b"SCAN" => scan_command(a, now, out, |cursor, count, pattern, type_filter, now| {
+            st.scan(cursor, count, pattern, type_filter, now)
+        })?,
         b"GET" => {
             arity(a, a.len() == 2)?;
             match st.get_checked(&a[1], now).map_err(store_err)? {
@@ -5888,6 +6439,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOut
                 None => "none",
                 Some(ValueType::String) => "string",
                 Some(ValueType::Hash) => "hash",
+                Some(ValueType::Set) => "set",
                 Some(ValueType::List) => "list",
                 Some(ValueType::ZSet) => "zset",
                 Some(ValueType::Stream) => "stream",
@@ -6269,7 +6821,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOut
         }
         b"INFO" => {
             let mut s = format!(
-                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\nscan_cursor_bytes:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
                 u8::from(cx.cluster.is_some()),
                 env!("CARGO_PKG_VERSION"),
                 st.shard_count(),
@@ -6277,6 +6829,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOut
                 st.maxmemory(),
                 st.eviction_policy(),
                 st.evicted_total(),
+                st.scan_cursor_bytes(),
                 st.len(),
                 st.expired_total()
             );
@@ -6403,6 +6956,9 @@ mod tests {
                 Bytes::from_static(b"field"),
                 Bytes::from_static(b"value"),
             )])),
+            Value::Set(std::collections::HashSet::from([Bytes::from_static(
+                b"member",
+            )])),
             Value::List(std::collections::VecDeque::from(vec![
                 Bytes::from_static(b"left"),
                 Bytes::from_static(b"right"),
@@ -6465,6 +7021,9 @@ mod tests {
             Value::Hash(std::collections::HashMap::from([(
                 Bytes::from_static(b"field"),
                 Bytes::from_static(b"value"),
+            )])),
+            Value::Set(std::collections::HashSet::from([Bytes::from_static(
+                b"member",
             )])),
             Value::List(std::collections::VecDeque::from(vec![
                 Bytes::from_static(b"left"),

@@ -283,12 +283,14 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
         format!("dump-hash{{{dump_tag}}}"),
         format!("dump-list{{{dump_tag}}}"),
         format!("dump-zset{{{dump_tag}}}"),
+        format!("dump-set{{{dump_tag}}}"),
     ];
     let restore_keys = [
         format!("restore-str{{{dump_tag}}}"),
         format!("restore-hash{{{dump_tag}}}"),
         format!("restore-list{{{dump_tag}}}"),
         format!("restore-zset{{{dump_tag}}}"),
+        format!("restore-set{{{dump_tag}}}"),
     ];
     assert_eq!(
         clients[0]
@@ -324,6 +326,14 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
     );
     assert_eq!(
         clients[0].cmd(&["PEXPIRE", &dump_keys[3], "300000"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0].cmd(&["SADD", &dump_keys[4], "member"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0].cmd(&["PEXPIRE", &dump_keys[4], "300000"]).await,
         Reply::Int(1)
     );
     for index in 0..dump_keys.len() {
@@ -395,6 +405,10 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
         Reply::Array(Some(vec![Reply::bulk("member"), Reply::bulk("1.5")]))
     );
     assert_eq!(
+        clients[0].cmd(&["SMEMBERS", &restore_keys[4]]).await,
+        Reply::Array(Some(vec![Reply::bulk("member")]))
+    );
+    assert_eq!(
         clients[1].cmd(&["GET", &key_a]).await,
         Reply::Error(format!(
             "MOVED {slot_a} 127.0.0.1:{}",
@@ -406,6 +420,137 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
         Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
     );
     let slot_b = key_slot(key_b.as_bytes());
+    let set_tag = (0..100_000)
+        .map(|index| format!("sets-slot-{index}"))
+        .find(|tag| key_slot(format!("{{{tag}}}").as_bytes()) <= 5460)
+        .unwrap();
+    let set_source = format!("set-source{{{set_tag}}}");
+    let set_other = format!("set-other{{{set_tag}}}");
+    let set_destination = format!("set-destination{{{set_tag}}}");
+    assert_eq!(
+        clients[0].cmd(&["SADD", &set_source, "member"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["SMOVE", &set_source, &set_destination, "member"])
+            .await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0].cmd(&["SADD", &set_source, "overlap"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0].cmd(&["SADD", &set_other, "overlap"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["SINTERSTORE", &set_destination, &set_source, &set_other,])
+            .await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0].cmd(&["SMEMBERS", &set_destination]).await,
+        Reply::Array(Some(vec![Reply::bulk("overlap")]))
+    );
+    assert_eq!(
+        clients[0].cmd(&["SMOVE", &key_a, &key_b, "member"]).await,
+        Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
+    );
+    assert_eq!(
+        clients[0].cmd(&["SINTER", &key_a, &key_b]).await,
+        Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["SINTERSTORE", &set_destination, &key_a, &key_b])
+            .await,
+        Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
+    );
+
+    let migrating_tag = (0..100_000)
+        .map(|index| format!("sets-migrate-{index}"))
+        .find(|tag| {
+            let slot = key_slot(format!("{{{tag}}}").as_bytes());
+            slot < 5460
+                && slot != slot_a
+                && slot != slot_b
+                && slot != key_slot(format!("{{{set_tag}}}").as_bytes())
+        })
+        .unwrap();
+    let migrating_key = format!("large-set{{{migrating_tag}}}");
+    let migrating_slot = key_slot(migrating_key.as_bytes());
+    let slot_text = migrating_slot.to_string();
+    for start in (0..5_000).step_by(512) {
+        let end = (start + 512).min(5_000);
+        let mut args = vec!["SADD".to_string(), migrating_key.clone()];
+        args.extend((start..end).map(|index| format!("member-{index:05}")));
+        let refs: Vec<_> = args.iter().map(String::as_str).collect();
+        assert_eq!(
+            clients[0].cmd(&refs).await,
+            Reply::Int((end - start) as i64)
+        );
+    }
+    assert_eq!(
+        clients[0]
+            .cmd(&["CLUSTER", "SETSLOT", &slot_text, "MIGRATING", &nodes[1].id])
+            .await,
+        Reply::ok()
+    );
+    assert_eq!(
+        clients[1]
+            .cmd(&["CLUSTER", "SETSLOT", &slot_text, "IMPORTING", &nodes[0].id])
+            .await,
+        Reply::ok()
+    );
+    let target_port = servers[1].addr.port().to_string();
+    assert_eq!(
+        clients[0]
+            .cmd(&[
+                "MIGRATE",
+                "127.0.0.1",
+                &target_port,
+                &migrating_key,
+                "0",
+                "5000",
+                "REPLACE",
+            ])
+            .await,
+        Reply::ok()
+    );
+    for client in &mut clients {
+        assert_eq!(
+            client
+                .cmd(&["CLUSTER", "SETSLOT", &slot_text, "NODE", &nodes[1].id])
+                .await,
+            Reply::ok()
+        );
+    }
+    assert_eq!(
+        clients[1].cmd(&["SCARD", &migrating_key]).await,
+        Reply::Int(5_000)
+    );
+    assert_eq!(
+        clients[1]
+            .cmd(&["SISMEMBER", &migrating_key, "member-04999"])
+            .await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[1]
+            .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot_text])
+            .await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["CLUSTER", "COUNTKEYSINSLOT", &slot_text])
+            .await,
+        Reply::Int(0)
+    );
+
     assert_eq!(
         clients[0]
             .cmd(&["EVAL", "return 1", "2", &key_a, &key_b])
@@ -465,7 +610,7 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
     let partial = serde_json::to_string(&partial).unwrap();
     for client in &mut clients {
         assert_eq!(
-            client.cmd(&["CLUSTER", "SETCONFIG", "2", &partial]).await,
+            client.cmd(&["CLUSTER", "SETCONFIG", "3", &partial]).await,
             Reply::ok()
         );
     }
@@ -475,7 +620,7 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
     );
     for client in &mut clients {
         assert_eq!(
-            client.cmd(&["CLUSTER", "SETCONFIG", "3", &payload]).await,
+            client.cmd(&["CLUSTER", "SETCONFIG", "4", &payload]).await,
             Reply::ok()
         );
     }
@@ -1121,6 +1266,105 @@ async fn sorted_set_add_remove_and_pop_invalidate_watch() {
     );
     client
         .send(&[c(&["MULTI"]), c(&["ZCARD", "watch-pop"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Array(None)));
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn set_mutations_invalidate_watch() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    for key in [
+        "set-add",
+        "set-remove",
+        "set-pop",
+        "set-move-src",
+        "set-store-src-a",
+        "set-store-src-b",
+    ] {
+        assert_eq!(client.cmd(&["SADD", key, "member"]).await, Reply::Int(1));
+    }
+    assert_eq!(
+        client.cmd(&["SADD", "set-store-src-b", "shared"]).await,
+        Reply::Int(1)
+    );
+
+    assert_eq!(client.cmd(&["WATCH", "set-add"]).await, Reply::ok());
+    assert_eq!(
+        client.cmd(&["SADD", "set-add", "another"]).await,
+        Reply::Int(1)
+    );
+    client
+        .send(&[c(&["MULTI"]), c(&["SCARD", "set-add"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Array(None)));
+
+    assert_eq!(client.cmd(&["WATCH", "set-remove"]).await, Reply::ok());
+    assert_eq!(
+        client.cmd(&["SREM", "set-remove", "member"]).await,
+        Reply::Int(1)
+    );
+    client
+        .send(&[c(&["MULTI"]), c(&["SCARD", "set-remove"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Array(None)));
+
+    assert_eq!(client.cmd(&["WATCH", "set-pop"]).await, Reply::ok());
+    assert_eq!(
+        client.cmd(&["SPOP", "set-pop"]).await,
+        Reply::bulk("member")
+    );
+    client
+        .send(&[c(&["MULTI"]), c(&["SCARD", "set-pop"]), c(&["EXEC"])])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Array(None)));
+
+    assert_eq!(
+        client.cmd(&["WATCH", "set-move-src", "set-move-dst"]).await,
+        Reply::ok()
+    );
+    assert_eq!(
+        client
+            .cmd(&["SMOVE", "set-move-src", "set-move-dst", "member"])
+            .await,
+        Reply::Int(1)
+    );
+    client
+        .send(&[
+            c(&["MULTI"]),
+            c(&["SCARD", "set-move-src"]),
+            c(&["SCARD", "set-move-dst"]),
+            c(&["EXEC"]),
+        ])
+        .await;
+    assert_eq!(client.read().await, Some(Reply::ok()));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(client.read().await, Some(Reply::Array(None)));
+
+    assert_eq!(client.cmd(&["WATCH", "set-store-dst"]).await, Reply::ok());
+    assert_eq!(
+        client
+            .cmd(&[
+                "SINTERSTORE",
+                "set-store-dst",
+                "set-store-src-a",
+                "set-store-src-b",
+            ])
+            .await,
+        Reply::Int(1)
+    );
+    client
+        .send(&[c(&["MULTI"]), c(&["SCARD", "set-store-dst"]), c(&["EXEC"])])
         .await;
     assert_eq!(client.read().await, Some(Reply::ok()));
     assert_eq!(client.read().await, Some(Reply::Simple("QUEUED".into())));

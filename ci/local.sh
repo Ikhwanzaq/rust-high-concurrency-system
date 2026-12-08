@@ -15,7 +15,7 @@ step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/
 step "release build"; cargo build -q --release --bins --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
 docker_clean() {
-  docker rm -f rhcs-ci rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-acl-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
+  docker rm -f rhcs-ci rhcs-sets-diff-redis rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-acl-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
   docker volume rm -f rhcs-ci-data rhcs-cluster-a-data rhcs-cluster-b-data rhcs-cluster-c-data >/dev/null 2>&1
   true
 }
@@ -38,6 +38,35 @@ list_reply=$(printf 'RPUSH rhcs:list-smoke one two\nLRANGE rhcs:list-smoke 0 -1\
 list_reply=${list_reply//$'\r'/}
 printf '%s\n' "$list_reply"
 [[ "$list_reply" == $'2\none\ntwo\nrhcs:list-smoke\none\nrhcs:list-smoke\ntwo' ]]
+step "redis-cli Set and keyspace SCAN TYPE smoke"
+set_reply=$(printf 'SADD rhcs:set-smoke member\nSISMEMBER rhcs:set-smoke member\nSCARD rhcs:set-smoke\nSADD rhcs:scan:set member\nSET rhcs:scan:string value\n' | docker run --rm -i --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379)
+set_reply=${set_reply//$'\r'/}
+printf '%s\n' "$set_reply"
+[[ "$set_reply" == $'1\n1\n1\n1\nOK' ]]
+scan_pattern=$(docker run --rm --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379 --scan --pattern 'rhcs:scan:*')
+scan_type_set=$(
+  scan_cursor=0
+  while :; do
+    scan_page=$(docker run --rm --network host redis:7.4 redis-cli --raw -h 127.0.0.1 -p 16379 SCAN "$scan_cursor" MATCH 'rhcs:scan:*' TYPE set COUNT 1000)
+    scan_cursor=${scan_page%%$'\n'*}
+    [[ "$scan_cursor" =~ ^[0-9]+$ ]]
+    if [[ "$scan_page" == *$'\n'* ]]; then
+      printf '%s\n' "${scan_page#*$'\n'}"
+    fi
+    [[ "$scan_cursor" == 0 ]] && break
+  done
+)
+python3 -c 'import sys; assert set(sys.stdin.read().splitlines()) == {"rhcs:scan:set", "rhcs:scan:string"}' <<<"$scan_pattern"
+python3 -c 'import sys; assert set(sys.stdin.read().splitlines()) == {"rhcs:scan:set"}' <<<"$scan_type_set"
+step "Redis 7.4 Set and collection SCAN differential"
+docker run -d --name rhcs-sets-diff-redis -p 127.0.0.1:16385:6379 redis:7.4 >/dev/null
+for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16385) 2>/dev/null && break; sleep 0.1; done
+for _ in $(seq 1 50); do
+  [[ $(docker exec rhcs-sets-diff-redis redis-cli ping 2>/dev/null) == PONG ]] && break
+  sleep 0.1
+done
+[[ $(docker exec rhcs-sets-diff-redis redis-cli ping 2>/dev/null) == PONG ]]
+python3 scripts/sets_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16385
 step "Redis 7.4 sorted-set TCP differential"
 docker run -d --name rhcs-zset-diff-redis -p 127.0.0.1:16380:6379 redis:7.4 >/dev/null
 for _ in $(seq 1 50); do (exec 3<>/dev/tcp/127.0.0.1/16380) 2>/dev/null && break; sleep 0.1; done

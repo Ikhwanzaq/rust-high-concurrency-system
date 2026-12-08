@@ -35,7 +35,7 @@
 //! the policy only decides what a crash of the machine can lose. Either way
 //! the journal buffer holds at most the batches that are waiting for it.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -165,8 +165,9 @@ fn scan(dir: &Path) -> io::Result<(Vec<u64>, Vec<u64>)> {
 const MAGIC_V1: &[u8; 8] = b"KVDSNAP1";
 const MAGIC_V2: &[u8; 8] = b"KVDSNAP2";
 const MAGIC_V3: &[u8; 8] = b"KVDSNAP3";
-const MAGIC: &[u8; 8] = b"KVDSNAP5";
 const MAGIC_V4: &[u8; 8] = b"KVDSNAP4";
+const MAGIC_V5: &[u8; 8] = b"KVDSNAP5";
+const MAGIC: &[u8; 8] = b"KVDSNAP6";
 const END: u32 = u32::MAX;
 
 struct SnapshotOut {
@@ -303,6 +304,12 @@ fn write_snapshot_with_hook(
                     head[4..8].copy_from_slice(&count.to_le_bytes());
                     head[16] = 1;
                 }
+                Value::Set(members) => {
+                    let count = u32::try_from(members.len())
+                        .map_err(|_| bad("too many set members for a snapshot".into()))?;
+                    head[4..8].copy_from_slice(&count.to_le_bytes());
+                    head[16] = 5;
+                }
                 Value::List(elements) => {
                     let count = u32::try_from(elements.len())
                         .map_err(|_| bad("too many list elements for a snapshot".into()))?;
@@ -332,6 +339,14 @@ fn write_snapshot_with_hook(
                         out.put(&len(&val)?.to_le_bytes())?;
                         out.put(&field)?;
                         out.put(&val)?;
+                    }
+                }
+                Value::Set(members) => {
+                    let mut members = members.into_iter().collect::<Vec<_>>();
+                    members.sort_unstable();
+                    for member in members {
+                        out.put(&len(&member)?.to_le_bytes())?;
+                        out.put(&member)?;
                     }
                 }
                 Value::List(elements) => {
@@ -399,7 +414,8 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<SnapshotInfo> {
     let v1 = magic == MAGIC_V1;
     let v2 = magic == MAGIC_V2;
     let v3 = magic == MAGIC_V3;
-    let v5 = magic == MAGIC;
+    let v6 = magic == MAGIC;
+    let v5 = magic == MAGIC_V5 || v6;
     let v4 = magic == MAGIC_V4 || v5;
     if !v1 && !v2 && !v3 && !v4 {
         return Err(corrupt("not a kvd snapshot"));
@@ -456,6 +472,24 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<SnapshotInfo> {
                     fields.insert(field, val);
                 }
                 Value::Hash(fields)
+            }
+            5 if v6 => {
+                if vlen == 0 || u64::from(vlen) > limit / 4 {
+                    return Err(corrupt("invalid set member count"));
+                }
+                let mut members = HashSet::with_capacity(vlen as usize);
+                for _ in 0..vlen {
+                    let len =
+                        u32::from_le_bytes(take(&mut r, 4)?.try_into().expect("4 bytes")) as usize;
+                    if len as u64 > limit {
+                        return Err(corrupt("set member longer than the file"));
+                    }
+                    let member = take(&mut r, len)?.into();
+                    if !members.insert(member) {
+                        return Err(corrupt("duplicate set member"));
+                    }
+                }
+                Value::Set(members)
             }
             2 if v3 || v4 => {
                 if u64::from(vlen) > limit / 4 {
@@ -1187,7 +1221,32 @@ mod tests {
     }
 
     #[test]
-    fn v5_snapshot_round_trips_stream_consumer_state() {
+    fn v5_snapshot_still_loads_pre_set_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-v5.kvs");
+        let mut bytes = MAGIC_V5.to_vec();
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&3u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(b"kval");
+        bytes.extend_from_slice(&END.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        let crc = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let store = Store::new(1);
+        let info = load_snapshot(&path, &store).unwrap();
+        assert_eq!(info.keys, 1);
+        assert_eq!(info.marks, vec![0]);
+        assert_eq!(store.get(b"k", Instant::now()), Some(Bytes::from("val")));
+    }
+
+    #[test]
+    fn v6_snapshot_round_trips_stream_consumer_state() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("stream.kvs");
         let source = Store::new(2);
@@ -1233,7 +1292,7 @@ mod tests {
     }
 
     #[test]
-    fn v5_snapshot_round_trips_collections_and_rejects_unknown_types() {
+    fn v6_snapshot_round_trips_collections_and_rejects_unknown_types() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.kvs");
         let source = Store::new(2);
@@ -1249,6 +1308,14 @@ mod tests {
             )
             .unwrap();
         source.expire_at(b"hash", now + Duration::from_secs(60), now);
+        source
+            .sadd(
+                Bytes::from("set"),
+                &[Bytes::from("one"), Bytes::from("two")],
+                now,
+            )
+            .unwrap();
+        source.expire_at(b"set", now + Duration::from_secs(60), now);
         source
             .list_push(
                 Bytes::from("list"),
@@ -1273,11 +1340,13 @@ mod tests {
 
         let restored = Store::new(2);
         let info = load_snapshot(&path, &restored).unwrap();
-        assert_eq!(info.keys, 3);
+        assert_eq!(info.keys, 4);
         assert_eq!(info.shard_count, source.shard_count());
         assert_eq!(info.marks.len(), source.shard_count());
         assert_eq!(restored.digest(), source.digest());
         assert_eq!(restored.hlen(b"hash", Instant::now()), Ok(2));
+        assert_eq!(restored.scard(b"set", Instant::now()), Ok(2));
+        assert!(restored.sismember(b"set", b"two", Instant::now()).unwrap());
         assert_eq!(
             restored.list_range(b"list", 0, -1, Instant::now()).unwrap(),
             vec![Bytes::from("left"), Bytes::from("right")]
@@ -1289,7 +1358,7 @@ mod tests {
         );
 
         let mut corrupt = fs::read(&path).unwrap();
-        corrupt[8 + 4 + source.shard_count() * 8 + 16] = 5;
+        corrupt[8 + 4 + source.shard_count() * 8 + 16] = 6;
         let crc_at = corrupt.len() - 4;
         let crc = crc32fast::hash(&corrupt[..crc_at]);
         corrupt[crc_at..].copy_from_slice(&crc.to_le_bytes());

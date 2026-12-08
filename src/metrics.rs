@@ -108,6 +108,12 @@ impl Metrics {
             used_memory as u64,
         );
         put(
+            "scan_cursor_bytes",
+            "gauge",
+            "Bytes retained by collection scan cursor snapshots.",
+            store.scan_cursor_bytes() as u64,
+        );
+        put(
             "maxmemory_bytes",
             "gauge",
             "Configured maximum store memory in bytes; zero means unlimited.",

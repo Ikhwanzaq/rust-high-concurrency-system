@@ -69,6 +69,7 @@ known replicas/sentinels after state changes.
 | `kv_repl_connected_replicas` | below the expected count on the leader | A follower is gone |
 | `client_tracking_disconnects_total` | rate > 0 | A tracked client stopped consuming invalidation pushes; investigate its read loop or disconnect behavior |
 | `client_tracking_tracked_keys` / `client_tracking_table_bytes` | sustained growth toward configured capacity | Tracking table size and estimated memory; raise the bound or reduce cache key cardinality if evictions are frequent |
+| `kv_scan_cursor_bytes` | sustained growth | Memory retained by large HSCAN/SSCAN/ZSCAN cursor snapshots; cursors expire after 60 seconds idle and the cache is capped at 1,024 entries |
 | leader `master_repl_offset` minus follower `kv_repl_leader_offset` | growing | Follower cannot keep up (`INFO` on the leader shows `lag_bytes` per follower) |
 | `kv_repl_is_replica`, `kv_repl_partial_syncs_total` | — | Informational |
 
@@ -95,6 +96,14 @@ known replicas/sentinels after state changes.
   one eviction victim; field storage is included in the shard budget. String and hash commands
   against the wrong value type return `WRONGTYPE`. `HGETALL` is O(n) and holds the shard lock
   while it copies the fields, so use it with care for very large hashes.
+- **Sets and scans**: `SADD`, `SREM`, `SISMEMBER`, `SMISMEMBER`, `SMEMBERS`, `SCARD`, `SPOP`,
+  `SRANDMEMBER`, `SMOVE`, `SINTER`, `SINTERCARD`, `SUNION`, `SDIFF`, and their STORE forms use
+  one Set value per key. `SMOVE` and multi-key algebra require one cluster hash slot. `SCAN`
+  supports `MATCH` and `TYPE`; use `redis-cli --scan --pattern 'prefix:*'` or
+  `redis-cli --scan --type set`. `SSCAN`, `HSCAN`, and `ZSCAN` use cursors; large collections
+  retain member-name snapshots in a bounded LRU, reported as `kv_scan_cursor_bytes` and
+  `INFO scan_cursor_bytes`. Cursors can restart after idle expiry or eviction, so callers must
+  tolerate duplicates and restart iteration when a cursor becomes unknown.
 - **Lists**: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`,
   `LSET`, `LTRIM`, `LREM`, and `LMOVE` operate on one list key (two for `LMOVE`). Blocking
   `BLPOP`, `BRPOP`, `BLMOVE`, and `BZPOP*` timeouts are seconds; `XREAD` and `XREADGROUP`

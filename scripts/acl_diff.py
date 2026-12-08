@@ -105,6 +105,11 @@ def main():
         "acl-lmove-read",
         "acl-lmove-write",
         "acl-lmove-both",
+        "acl-set-read",
+        "acl-set-write",
+        "acl-set-store",
+        "acl-set-store-no-read",
+        "acl-set-move",
     )
     for client in (kvd, redis):
         client.call("ACL", "DELUSER", *test_users)
@@ -193,6 +198,149 @@ def main():
     require_equal("LMOVE write key permission", *lmove_denials[2:])
     require_equal("LMOVE both key modes", *lmove_allowed)
 
+    set_read_allowed = []
+    set_read_denied = []
+    set_write_allowed = []
+    set_write_denied = []
+    for name, pattern, allowed, denied in (
+        (
+            "acl-set-read",
+            "%R~acl:set:*",
+            ("SMEMBERS", "acl:set:key"),
+            ("SADD", "acl:set:key", "member"),
+        ),
+        (
+            "acl-set-write",
+            "%W~acl:set:*",
+            ("SADD", "acl:set:key", "member"),
+            ("SMEMBERS", "acl:set:key"),
+        ),
+    ):
+        replies = []
+        denials = []
+        for admin, address in ((kvd, args.kvd), (redis, args.redis)):
+            require_equal(
+                f"{name} setup",
+                admin.call(
+                    "ACL",
+                    "SETUSER",
+                    name,
+                    "reset",
+                    "on",
+                    ">set-secret",
+                    pattern,
+                    "+@set",
+                ),
+                "OK",
+            )
+            user = Client(address)
+            require_equal(f"{name} AUTH", user.call("AUTH", name, "set-secret"), "OK")
+            replies.append(user.call(*allowed))
+            denials.append(user.call(*denied))
+        if name == "acl-set-read":
+            set_read_allowed = replies
+            set_read_denied = denials
+        else:
+            set_write_allowed = replies
+            set_write_denied = denials
+    require_equal("Set read key permission", *set_read_allowed)
+    require_equal("Set read-only key denial", *set_read_denied)
+    require_equal("Set write key permission", *set_write_allowed)
+    require_equal("Set write-only key denial", *set_write_denied)
+
+    for admin in (kvd, redis):
+        admin.call("SADD", "acl:set:source:one", "member")
+        admin.call("SADD", "acl:set:source:two", "member")
+        admin.call("SADD", "acl:set:destination", "old")
+        admin.call("SADD", "acl:set:write-only:source:one", "member")
+        admin.call("SADD", "acl:set:write-only:source:two", "member")
+        admin.call("SADD", "acl:set:write-only:destination", "old")
+        admin.call("SADD", "acl:set:move:source", "member")
+
+    store_replies = []
+    store_denials = []
+    move_replies = []
+    for admin, address in ((kvd, args.kvd), (redis, args.redis)):
+        require_equal(
+            "Set store ACL setup",
+            admin.call(
+                "ACL",
+                "SETUSER",
+                "acl-set-store",
+                "reset",
+                "on",
+                ">set-secret",
+                "%W~acl:set:destination",
+                "%R~acl:set:source:*",
+                "+@set",
+            ),
+            "OK",
+        )
+        require_equal(
+            "Set store write-only ACL setup",
+            admin.call(
+                "ACL",
+                "SETUSER",
+                "acl-set-store-no-read",
+                "reset",
+                "on",
+                ">set-secret",
+                "%W~acl:set:write-only:*",
+                "+@set",
+            ),
+            "OK",
+        )
+        require_equal(
+            "Set move ACL setup",
+            admin.call(
+                "ACL",
+                "SETUSER",
+                "acl-set-move",
+                "reset",
+                "on",
+                ">set-secret",
+                "%R~acl:set:move:*",
+                "%W~acl:set:move:*",
+                "+@set",
+            ),
+            "OK",
+        )
+        store_user = Client(address)
+        denied_user = Client(address)
+        move_user = Client(address)
+        require_equal("Set store AUTH", store_user.call("AUTH", "acl-set-store", "set-secret"), "OK")
+        require_equal(
+            "Set store write-only AUTH",
+            denied_user.call("AUTH", "acl-set-store-no-read", "set-secret"),
+            "OK",
+        )
+        require_equal("Set move AUTH", move_user.call("AUTH", "acl-set-move", "set-secret"), "OK")
+        store_replies.append(
+            store_user.call(
+                "SINTERSTORE",
+                "acl:set:destination",
+                "acl:set:source:one",
+                "acl:set:source:two",
+            )
+        )
+        store_denials.append(
+            denied_user.call(
+                "SINTERSTORE",
+                "acl:set:write-only:destination",
+                "acl:set:write-only:source:one",
+                "acl:set:write-only:source:two",
+            )
+        )
+        move_replies.append(
+            move_user.call(
+                "SMOVE", "acl:set:move:source", "acl:set:move:destination", "member"
+            )
+        )
+    require_equal("Set store source-read/destination-write key specs", *store_replies)
+    require_error_contains("Set store needs source read permission", store_denials[0], "NOPERM")
+    require_error_contains("Redis Set store needs source read permission", store_denials[1], "NOPERM")
+    require_equal("SMOVE read/write key specs", *move_replies)
+
     live_denials = []
     multi_denials = []
     for admin, address in ((kvd, args.kvd), (redis, args.redis)):
@@ -230,7 +378,7 @@ def main():
     print(
         "ACL differential: PASS "
         f"(commands={len(commands)} categories={category_count} "
-        f"permission_cases=11 tcp_commands={command_count})"
+        f"permission_cases=18 tcp_commands={command_count})"
     )
 
 

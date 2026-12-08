@@ -430,6 +430,24 @@ pub async fn serve_replica(
                                 );
                             }
                         }
+                        Value::Set(members) => {
+                            let mut members: Vec<_> = members.into_iter().collect();
+                            members.sort_unstable();
+                            for chunk in members.chunks(1024) {
+                                let mut args = Vec::with_capacity(2 + chunk.len());
+                                args.push(&b"SADD"[..]);
+                                args.push(&k);
+                                args.extend(chunk.iter().map(|member| member.as_ref()));
+                                resp::encode_command(&mut out, &args);
+                            }
+                            if let Some(ms) = exp {
+                                let mut b = itoa::Buffer::new();
+                                resp::encode_command(
+                                    &mut out,
+                                    &[&b"PEXPIREAT"[..], &k, b.format(ms).as_bytes()],
+                                );
+                            }
+                        }
                         Value::List(elements) => {
                             let elements: Vec<_> = elements.iter().collect();
                             for chunk in elements.chunks(1024) {
