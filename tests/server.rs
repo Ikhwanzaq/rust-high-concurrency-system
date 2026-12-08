@@ -146,6 +146,16 @@ fn c(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
 
+fn stream_read_reply(key: &str, id: &str) -> Reply {
+    Reply::Array(Some(vec![Reply::Array(Some(vec![
+        Reply::bulk(key),
+        Reply::Array(Some(vec![Reply::Array(Some(vec![
+            Reply::bulk(id),
+            Reply::Array(Some(vec![Reply::bulk("field"), Reply::bulk("value")])),
+        ]))])),
+    ]))]))
+}
+
 async fn eventually(what: &str, f: impl Fn() -> bool) {
     let t = Instant::now();
     while !f() {
@@ -1149,6 +1159,188 @@ async fn blocking_zset_pops_are_fifo_and_multi_is_nonblocking() {
         Some(Reply::Array(Some(vec![Reply::Array(None)])))
     );
     assert_eq!(srv.shared.store.blocked_clients(), 0);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_blocking_timeout_errors_match_redis() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    assert_eq!(
+        client
+            .cmd(&["XGROUP", "CREATE", "stream-errors", "g", "$", "MKSTREAM"])
+            .await,
+        Reply::ok()
+    );
+
+    for (timeout, error) in [
+        ("1.5", "ERR timeout is not an integer or out of range"),
+        ("abc", "ERR timeout is not an integer or out of range"),
+        (
+            "9223372036854775808",
+            "ERR timeout is not an integer or out of range",
+        ),
+        ("-1", "ERR timeout is negative"),
+        ("9223372036854775807", "ERR timeout is out of range"),
+    ] {
+        assert_eq!(
+            client
+                .cmd(&["XREAD", "BLOCK", timeout, "STREAMS", "stream-errors", "$"])
+                .await,
+            Reply::Error(error.into())
+        );
+        assert_eq!(
+            client
+                .cmd(&[
+                    "XREADGROUP",
+                    "GROUP",
+                    "g",
+                    "c",
+                    "BLOCK",
+                    timeout,
+                    "STREAMS",
+                    "stream-errors",
+                    ">",
+                ])
+                .await,
+            Reply::Error(error.into())
+        );
+    }
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_blocking_timeouts_use_milliseconds() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    assert_eq!(
+        client
+            .cmd(&[
+                "XGROUP",
+                "CREATE",
+                "stream-timeout-group",
+                "g",
+                "$",
+                "MKSTREAM"
+            ])
+            .await,
+        Reply::ok()
+    );
+
+    let started = Instant::now();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.cmd(&["XREAD", "BLOCK", "50", "STREAMS", "stream-timeout", "$"]),
+        )
+        .await
+        .expect("XREAD BLOCK 50 exceeded two seconds"),
+        Reply::Array(None)
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(40) && elapsed <= Duration::from_secs(2),
+        "XREAD BLOCK 50 elapsed {elapsed:?}"
+    );
+
+    let started = Instant::now();
+    assert_eq!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.cmd(&[
+                "XREADGROUP",
+                "GROUP",
+                "g",
+                "c",
+                "BLOCK",
+                "50",
+                "STREAMS",
+                "stream-timeout-group",
+                ">",
+            ]),
+        )
+        .await
+        .expect("XREADGROUP BLOCK 50 exceeded two seconds"),
+        Reply::Array(None)
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(40) && elapsed <= Duration::from_secs(2),
+        "XREADGROUP BLOCK 50 elapsed {elapsed:?}"
+    );
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_block_zero_waits_for_entries() {
+    let srv = start(cfg()).await;
+    let mut writer = Client::connect(srv.addr).await;
+    let xread_key = "stream-block-zero";
+    let read = tokio::spawn({
+        let addr = srv.addr;
+        async move {
+            let mut reader = Client::connect(addr).await;
+            reader
+                .cmd(&["XREAD", "BLOCK", "0", "STREAMS", xread_key, "$"])
+                .await
+        }
+    });
+    eventually("XREAD BLOCK 0 waiter registration", || {
+        srv.shared.store.blocked_clients() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let Reply::Bulk(Some(xread_id)) = writer
+        .cmd(&["XADD", xread_key, "*", "field", "value"])
+        .await
+    else {
+        panic!("XADD did not return a stream ID");
+    };
+    let xread_id = String::from_utf8(xread_id.to_vec()).unwrap();
+    assert_eq!(read.await.unwrap(), stream_read_reply(xread_key, &xread_id));
+
+    let group_key = "stream-group-block-zero";
+    assert_eq!(
+        writer
+            .cmd(&["XGROUP", "CREATE", group_key, "g", "$", "MKSTREAM"])
+            .await,
+        Reply::ok()
+    );
+    let group_read = tokio::spawn({
+        let addr = srv.addr;
+        async move {
+            let mut reader = Client::connect(addr).await;
+            reader
+                .cmd(&[
+                    "XREADGROUP",
+                    "GROUP",
+                    "g",
+                    "c",
+                    "BLOCK",
+                    "0",
+                    "STREAMS",
+                    group_key,
+                    ">",
+                ])
+                .await
+        }
+    });
+    eventually("XREADGROUP BLOCK 0 waiter registration", || {
+        srv.shared.store.blocked_clients() == 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let Reply::Bulk(Some(group_id)) = writer
+        .cmd(&["XADD", group_key, "*", "field", "value"])
+        .await
+    else {
+        panic!("XADD did not return a group stream ID");
+    };
+    let group_id = String::from_utf8(group_id.to_vec()).unwrap();
+    assert_eq!(
+        group_read.await.unwrap(),
+        stream_read_reply(group_key, &group_id)
+    );
     srv.stop().await;
 }
 
