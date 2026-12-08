@@ -807,7 +807,7 @@ impl Shard {
         }
         if !victims.is_empty() {
             sink.del(st, &victims);
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         Ok(())
     }
@@ -1019,6 +1019,7 @@ pub struct Store {
     mask: usize,
     expired: AtomicU64,
     evicted: AtomicU64,
+    keyspace_events: Arc<crate::notify::KeyspaceEvents>,
     maxmemory: usize,
     budget: Option<usize>,
     eviction: Eviction,
@@ -1147,9 +1148,9 @@ pub(crate) type StreamReadEntries = Vec<(Bytes, Vec<crate::stream::StreamEntry>)
 
 #[derive(Clone)]
 pub enum BlockedReply {
-    Pop(Bytes, Bytes),
-    ZPop(Bytes, Bytes, f64),
-    Move(Bytes),
+    Pop(Bytes, Bytes, bool),
+    ZPop(Bytes, Bytes, f64, bool),
+    Move(Bytes, bool, bool),
     StreamRead(StreamReadEntries),
 }
 
@@ -1573,7 +1574,7 @@ impl Shard {
                 return None;
             }
             self.remove(key);
-            st.expired.fetch_add(1, Relaxed);
+            st.record_expired(key);
             sink.del(st, &[key]);
             return None;
         }
@@ -1654,7 +1655,7 @@ impl Shard {
                 }
                 if !victims.is_empty() {
                     sink.del(st, &victims);
-                    st.evicted.fetch_add(victims.len() as u64, Relaxed);
+                    st.record_evicted(&victims);
                 }
             }
             if opts.keep_ttl {
@@ -1738,7 +1739,7 @@ impl Shard {
             for victim in &victims {
                 self.remove(victim);
             }
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         sink.set_range(st, key, offset, data);
         self.insert(
@@ -1829,7 +1830,7 @@ impl Shard {
             for victim in &victims {
                 self.remove(victim);
             }
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         for (offset, data) in ranges {
             if !data.is_empty() {
@@ -1934,7 +1935,7 @@ impl Shard {
             for victim in &victims {
                 self.remove(victim);
             }
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         sink.pfadd(st, key, elements);
         self.insert(Bytes::copy_from_slice(key), Value::Str(updated), exp, now);
@@ -2078,7 +2079,7 @@ impl Shard {
             }
             if !victims.is_empty() {
                 sink.del(st, &victims);
-                st.evicted.fetch_add(victims.len() as u64, Relaxed);
+                st.record_evicted(&victims);
             }
         }
         sink.set(st, key, &val, exp);
@@ -2296,7 +2297,7 @@ impl Shard {
         }
         if !victims.is_empty() {
             sink.del(st, &victims);
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         sink.hset(st, &key, &fields);
         if exists {
@@ -2446,7 +2447,7 @@ impl Shard {
         }
         if !victims.is_empty() {
             sink.del(st, &victims);
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         sink.sadd(st, &key, &additions);
         if exists {
@@ -2719,7 +2720,7 @@ impl Shard {
         }
         if !victims.is_empty() {
             sink.del(st, &victims);
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         sink.zadd(st, &key, &applied);
         if exists {
@@ -2882,7 +2883,7 @@ impl Shard {
             for victim in &victims {
                 self.remove(victim);
             }
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         sink.list_push(st, &key, &values, side);
         let len = if exists {
@@ -3089,7 +3090,7 @@ impl Shard {
             for victim in &victims {
                 self.remove(victim);
             }
-            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+            st.record_evicted(&victims);
         }
         sink.list_set(st, key, index, &value);
         let entry = self.map.get_mut(key).expect("live list");
@@ -4071,7 +4072,7 @@ impl Shard {
         }
         if at <= now {
             self.remove(key);
-            st.expired.fetch_add(1, Relaxed);
+            st.record_expired_by_command(key);
             sink.del(st, &[key]);
             return true;
         }
@@ -4191,6 +4192,7 @@ impl Store {
             mask: n - 1,
             expired: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
+            keyspace_events: Arc::new(crate::notify::KeyspaceEvents::default()),
             maxmemory,
             budget,
             eviction,
@@ -4459,6 +4461,35 @@ impl Store {
 
     pub fn evicted_total(&self) -> u64 {
         self.evicted.load(Relaxed)
+    }
+
+    pub fn keyspace_events(&self) -> &crate::notify::KeyspaceEvents {
+        &self.keyspace_events
+    }
+
+    pub fn keyspace_notifications_total(&self) -> u64 {
+        self.keyspace_events.total()
+    }
+
+    pub(crate) fn notify_keyspace_event(&self, class: u32, event: &[u8], key: &[u8]) {
+        self.keyspace_events.emit(class, event, key);
+    }
+
+    fn record_expired(&self, key: &[u8]) {
+        self.expired.fetch_add(1, Relaxed);
+        self.notify_keyspace_event(crate::notify::CLASS_EXPIRED, b"expired", key);
+    }
+
+    fn record_expired_by_command(&self, key: &[u8]) {
+        self.expired.fetch_add(1, Relaxed);
+        self.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"del", key);
+    }
+
+    fn record_evicted(&self, keys: &[Bytes]) {
+        self.evicted.fetch_add(keys.len() as u64, Relaxed);
+        for key in keys {
+            self.notify_keyspace_event(crate::notify::CLASS_EVICTED, b"evicted", key);
+        }
     }
 
     pub fn used_memory(&self) -> usize {
@@ -5106,13 +5137,27 @@ impl Store {
         side: ListSide,
         timeout: Option<Duration>,
     ) -> Result<Option<(Bytes, Bytes)>, StoreError> {
+        Ok(self
+            .blocking_pop_with_deleted(keys, side, timeout)
+            .await?
+            .map(|(key, value, _)| (key, value)))
+    }
+
+    pub(crate) async fn blocking_pop_with_deleted(
+        &self,
+        keys: Vec<Bytes>,
+        side: ListSide,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, Bytes, bool)>, StoreError> {
         match self.block(BlockedOp::Pop { keys, side }, timeout).await? {
-            Some(BlockedReply::Pop(key, value)) => Ok(Some((key, value))),
+            Some(BlockedReply::Pop(key, value, deleted)) => Ok(Some((key, value, deleted))),
             None => Ok(None),
-            Some(BlockedReply::ZPop(_, _, _)) => {
+            Some(BlockedReply::ZPop(_, _, _, _)) => {
                 unreachable!("blocking list pop waiter received sorted-set reply")
             }
-            Some(BlockedReply::Move(_)) => unreachable!("blocking pop waiter received move"),
+            Some(BlockedReply::Move(_, _, _)) => {
+                unreachable!("blocking pop waiter received move")
+            }
             Some(BlockedReply::StreamRead(_)) => {
                 unreachable!("blocking list pop waiter received stream reply")
             }
@@ -5171,14 +5216,32 @@ impl Store {
         to: ListSide,
         timeout: Option<Duration>,
     ) -> Result<Option<Bytes>, StoreError> {
+        Ok(self
+            .blocking_move_with_created(src, dst, from, to, timeout)
+            .await?
+            .map(|(value, _, _)| value))
+    }
+
+    pub(crate) async fn blocking_move_with_created(
+        &self,
+        src: Bytes,
+        dst: Bytes,
+        from: ListSide,
+        to: ListSide,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, bool, bool)>, StoreError> {
         match self
             .block(BlockedOp::Move { src, dst, from, to }, timeout)
             .await?
         {
-            Some(BlockedReply::Move(value)) => Ok(Some(value)),
+            Some(BlockedReply::Move(value, destination_created, source_deleted)) => {
+                Ok(Some((value, destination_created, source_deleted)))
+            }
             None => Ok(None),
-            Some(BlockedReply::Pop(_, _)) => unreachable!("blocking move waiter received pop"),
-            Some(BlockedReply::ZPop(_, _, _)) => {
+            Some(BlockedReply::Pop(_, _, _)) => {
+                unreachable!("blocking move waiter received pop")
+            }
+            Some(BlockedReply::ZPop(_, _, _, _)) => {
                 unreachable!("blocking move waiter received sorted-set reply")
             }
             Some(BlockedReply::StreamRead(_)) => {
@@ -5193,10 +5256,24 @@ impl Store {
         min: bool,
         timeout: Option<Duration>,
     ) -> Result<Option<(Bytes, Bytes, f64)>, StoreError> {
+        Ok(self
+            .blocking_zpop_with_deleted(keys, min, timeout)
+            .await?
+            .map(|(key, member, score, _)| (key, member, score)))
+    }
+
+    pub(crate) async fn blocking_zpop_with_deleted(
+        &self,
+        keys: Vec<Bytes>,
+        min: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, Bytes, f64, bool)>, StoreError> {
         match self.block(BlockedOp::ZPop { keys, min }, timeout).await? {
-            Some(BlockedReply::ZPop(key, member, score)) => Ok(Some((key, member, score))),
+            Some(BlockedReply::ZPop(key, member, score, deleted)) => {
+                Ok(Some((key, member, score, deleted)))
+            }
             None => Ok(None),
-            Some(BlockedReply::Pop(_, _)) | Some(BlockedReply::Move(_)) => {
+            Some(BlockedReply::Pop(_, _, _)) | Some(BlockedReply::Move(_, _, _)) => {
                 unreachable!("blocking sorted-set pop waiter received another reply")
             }
             Some(BlockedReply::StreamRead(_)) => {
@@ -5281,7 +5358,8 @@ impl Store {
                         for key in keys {
                             if let Some(values) = txn.list_pop(key, 1, *side, now)? {
                                 if let Some(value) = values.into_iter().next() {
-                                    result = Some(BlockedReply::Pop(key.clone(), value));
+                                    let deleted = txn.list_len(key, now)? == 0;
+                                    result = Some(BlockedReply::Pop(key.clone(), value, deleted));
                                     break;
                                 }
                             }
@@ -5294,15 +5372,28 @@ impl Store {
                             if let Some((member, score)) =
                                 txn.zpop(key, 1, *min, now)?.into_iter().next()
                             {
-                                result = Some(BlockedReply::ZPop(key.clone(), member, score));
+                                let deleted = txn.zcard(key, now)? == 0;
+                                result =
+                                    Some(BlockedReply::ZPop(key.clone(), member, score, deleted));
                                 break;
                             }
                         }
                         result
                     }
-                    BlockedOp::Move { src, dst, from, to } => txn
-                        .list_move(src, dst, *from, *to, now)?
-                        .map(BlockedReply::Move),
+                    BlockedOp::Move { src, dst, from, to } => {
+                        let destination_created = txn.exists(std::slice::from_ref(dst), now) == 0;
+                        match txn.list_move(src, dst, *from, *to, now)? {
+                            Some(value) => {
+                                let source_deleted = src != dst && txn.list_len(src, now)? == 0;
+                                Some(BlockedReply::Move(
+                                    value,
+                                    destination_created,
+                                    source_deleted,
+                                ))
+                            }
+                            None => None,
+                        }
+                    }
                     BlockedOp::StreamRead { .. } | BlockedOp::StreamGroupRead { .. } => {
                         try_stream_read(&mut txn, &op, now)?
                     }
@@ -5419,8 +5510,12 @@ impl Store {
                         }
                         match txn.list_pop(key, 1, *side, now) {
                             Ok(Some(mut values)) if !values.is_empty() => {
-                                result =
-                                    Some((BlockedReply::Pop(key.clone(), values.remove(0)), 0));
+                                let value = values.remove(0);
+                                let deleted = txn
+                                    .list_len(key, now)
+                                    .expect("popped list remains readable")
+                                    == 0;
+                                result = Some((BlockedReply::Pop(key.clone(), value, deleted), 0));
                                 break;
                             }
                             Ok(_) => {}
@@ -5453,7 +5548,12 @@ impl Store {
                         match txn.zpop(key, 1, *min, now) {
                             Ok(mut values) if !values.is_empty() => {
                                 let (member, score) = values.remove(0);
-                                result = Some(BlockedReply::ZPop(key.clone(), member, score));
+                                let deleted = txn
+                                    .zcard(key, now)
+                                    .expect("popped sorted set remains readable")
+                                    == 0;
+                                result =
+                                    Some(BlockedReply::ZPop(key.clone(), member, score, deleted));
                                 break;
                             }
                             Ok(_) => {}
@@ -5471,8 +5571,21 @@ impl Store {
                     result
                 }
                 BlockedOp::Move { src, dst, from, to } => {
+                    let destination_created = txn.exists(std::slice::from_ref(dst), now) == 0;
                     match txn.list_move(src, dst, *from, *to, now) {
-                        Ok(value) => value.map(BlockedReply::Move),
+                        Ok(Some(value)) => {
+                            let source_deleted = src != dst
+                                && txn
+                                    .list_len(src, now)
+                                    .expect("moved source list remains readable")
+                                    == 0;
+                            Some(BlockedReply::Move(
+                                value,
+                                destination_created,
+                                source_deleted,
+                            ))
+                        }
+                        Ok(None) => None,
                         Err(error) => {
                             let sender = waiter.sender.lock().take();
                             drop(txn);
@@ -5523,13 +5636,13 @@ impl Store {
             };
             if !sent && !matches!(&waiter.op, BlockedOp::StreamGroupRead { .. }) {
                 match (&waiter.op, reply) {
-                    (BlockedOp::Pop { side, .. }, BlockedReply::Pop(key, value)) => {
+                    (BlockedOp::Pop { side, .. }, BlockedReply::Pop(key, value, _)) => {
                         let _ = txn.list_push(key, vec![value], *side, false, now);
                     }
-                    (BlockedOp::Move { src, dst, from, to }, BlockedReply::Move(_)) => {
+                    (BlockedOp::Move { src, dst, from, to }, BlockedReply::Move(_, _, _)) => {
                         let _ = txn.list_move(dst, src, *to, *from, now);
                     }
-                    (BlockedOp::ZPop { .. }, BlockedReply::ZPop(key, member, score)) => {
+                    (BlockedOp::ZPop { .. }, BlockedReply::ZPop(key, member, score, _)) => {
                         let _ = txn.zadd(key, &[(score, member)], ZAddOptions::default(), now);
                     }
                     (BlockedOp::StreamRead { .. }, BlockedReply::StreamRead(_)) => {}
@@ -5934,13 +6047,11 @@ impl Store {
         }
         sink.mset(self, &pairs);
 
-        let mut evicted = 0;
         for (shard_id, shard) in &mut m.guards {
             if let Some(victims) = plans.get(shard_id) {
                 for victim in victims {
                     shard.remove(victim);
                 }
-                evicted += victims.len();
             }
             if let Some(entries) = by_shard.get(shard_id) {
                 for (key, val) in entries {
@@ -5948,8 +6059,8 @@ impl Store {
                 }
             }
         }
-        if evicted > 0 {
-            self.evicted.fetch_add(evicted as u64, Relaxed);
+        if !victims.is_empty() {
+            self.record_evicted(&victims);
         }
         Ok(())
     }
@@ -6026,6 +6137,7 @@ impl Store {
                 if s.map.get(&key).is_some_and(|e| e.exp == Some(at)) {
                     s.remove(&key);
                     self.log(|j| j.del(&[&key]));
+                    self.record_expired(&key);
                     removed += 1;
                 }
             }
@@ -6033,7 +6145,6 @@ impl Store {
             drop(s);
             self.finish_tracking_changes(index, keys, flush);
         }
-        self.expired.fetch_add(removed as u64, Relaxed);
         removed
     }
 
@@ -6358,7 +6469,7 @@ impl Store {
         };
         if !victims.is_empty() {
             txn.effects.push(Effect::Del(victims.clone()));
-            self.evicted.fetch_add(victims.len() as u64, Relaxed);
+            self.record_evicted(&victims);
         }
         if replace {
             txn.del(std::slice::from_ref(&key), now);
@@ -8208,7 +8319,7 @@ impl Txn<'_> {
             for victim in &victims {
                 shard.remove(victim);
             }
-            store.evicted.fetch_add(victims.len() as u64, Relaxed);
+            store.record_evicted(&victims);
         }
         sink.list_move(store, src, dst, from, to, &value, None);
         {

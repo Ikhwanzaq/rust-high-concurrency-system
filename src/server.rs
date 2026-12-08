@@ -69,6 +69,7 @@ pub struct Config {
     pub sweep_budget: usize,
     /// Maximum queued Pub/Sub messages per subscribed connection.
     pub pubsub_buffer: usize,
+    pub notify_keyspace_events: String,
     /// Data directory and durability policy; `None` keeps everything in memory.
     pub persist: Option<PersistConfig>,
     pub repl: ReplConfig,
@@ -102,6 +103,7 @@ impl Default for Config {
             sweep_interval: Duration::from_millis(100),
             sweep_budget: 256,
             pubsub_buffer: 1024,
+            notify_keyspace_events: String::new(),
             persist: None,
             repl: ReplConfig::default(),
             cluster_enabled: false,
@@ -177,6 +179,10 @@ impl Server {
             cfg.eviction,
             cfg.tracking_table_max_keys,
         );
+        let notify_flags =
+            crate::notify::KeyspaceEvents::parse_flags(cfg.notify_keyspace_events.as_bytes())
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+        store.keyspace_events().set_flags(notify_flags);
         if cluster.is_some() {
             store.enable_cluster_index();
         }
@@ -210,6 +216,7 @@ impl Server {
         }
         let repl = Replication::new(repl_config, &store, metrics.repl.clone());
         let pubsub = PubSub::new(cfg.pubsub_buffer);
+        store.keyspace_events().attach_pubsub(pubsub.clone());
         let acl = Acl::new(cfg.acl.clone())?;
         let shared = Arc::new(Shared {
             repl,

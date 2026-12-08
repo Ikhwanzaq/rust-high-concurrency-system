@@ -1593,6 +1593,27 @@ fn emit_blocked_stream_read(
     }
 }
 
+fn create_blocking_stream_group_consumers(
+    store: &Store,
+    keys: &[Bytes],
+    group: &Bytes,
+    consumer: &Bytes,
+    now: Instant,
+    now_ms: u64,
+) -> Result<Vec<Bytes>, String> {
+    let mut txn = store.txn(keys, false);
+    let mut created = Vec::new();
+    for key in keys {
+        if txn
+            .stream_create_consumer(key, group, consumer.clone(), now_ms, now)
+            .map_err(|error| group_error(error, key, group))?
+        {
+            created.push(key.clone());
+        }
+    }
+    Ok(created)
+}
+
 pub async fn execute_blocking(
     args: &[Bytes],
     cx: &Ctx<'_>,
@@ -1625,11 +1646,23 @@ pub async fn execute_blocking(
             arity(args, args.len() >= 3)?;
             let timeout = blocking_timeout(&args[args.len() - 1])?;
             let keys = args[1..args.len() - 1].to_vec();
-            let future =
-                cx.store
-                    .blocking_zpop(keys, name.eq_ignore_ascii_case(b"BZPOPMIN"), timeout);
+            let future = cx.store.blocking_zpop_with_deleted(
+                keys,
+                name.eq_ignore_ascii_case(b"BZPOPMIN"),
+                timeout,
+            );
             match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
-                Some((key, member, score)) => {
+                Some((key, member, score, deleted)) => {
+                    let event = if name.eq_ignore_ascii_case(b"BZPOPMIN") {
+                        b"zpopmin".as_slice()
+                    } else {
+                        b"zpopmax".as_slice()
+                    };
+                    cx.store
+                        .notify_keyspace_event(crate::notify::CLASS_ZSET, event, &key);
+                    if deleted {
+                        notify_deleted_key(cx.store, &key);
+                    }
                     resp::array_len(out, 3);
                     resp::bulk(out, &key);
                     resp::bulk(out, &member);
@@ -1646,9 +1679,19 @@ pub async fn execute_blocking(
                 ListSide::Right
             };
             let keys = args[1..args.len() - 1].to_vec();
-            let future = cx.store.blocking_pop(keys, side, timeout);
+            let future = cx.store.blocking_pop_with_deleted(keys, side, timeout);
             match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
-                Some((key, value)) => {
+                Some((key, value, deleted)) => {
+                    let event = if side == ListSide::Left {
+                        b"lpop".as_slice()
+                    } else {
+                        b"rpop".as_slice()
+                    };
+                    cx.store
+                        .notify_keyspace_event(crate::notify::CLASS_LIST, event, &key);
+                    if deleted {
+                        notify_deleted_key(cx.store, &key);
+                    }
                     resp::array_len(out, 2);
                     resp::bulk(out, &key);
                     resp::bulk(out, &value);
@@ -1685,6 +1728,22 @@ pub async fn execute_blocking(
             let (count, timeout, streams_at, noack) = parse_blocking_stream_options(args, 4, true)?;
             let (keys, ids) = stream_keys_and_ids(args, streams_at)?;
             if ids.iter().all(|id| id.as_ref() == b">") {
+                let now = Instant::now();
+                let created_consumers = create_blocking_stream_group_consumers(
+                    cx.store,
+                    &keys,
+                    &args[2],
+                    &args[3],
+                    now,
+                    clock().unix_ms(now),
+                )?;
+                for key in created_consumers {
+                    cx.store.notify_keyspace_event(
+                        crate::notify::CLASS_STREAM,
+                        b"xgroup-createconsumer",
+                        &key,
+                    );
+                }
                 let future = cx.store.blocking_stream_group_read(
                     keys,
                     args[2].clone(),
@@ -1716,15 +1775,48 @@ pub async fn execute_blocking(
         } else {
             arity(args, args.len() == 6)?;
             let timeout = blocking_timeout(&args[5])?;
-            let future = cx.store.blocking_move(
+            let source_side = list_side(&args[3])?;
+            let destination_side = list_side(&args[4])?;
+            let future = cx.store.blocking_move_with_created(
                 args[1].clone(),
                 args[2].clone(),
-                list_side(&args[3])?,
-                list_side(&args[4])?,
+                source_side,
+                destination_side,
                 timeout,
             );
             match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
-                Some(value) => resp::bulk(out, &value),
+                Some((value, destination_created, source_deleted)) => {
+                    let push = if destination_side == ListSide::Left {
+                        b"lpush".as_slice()
+                    } else {
+                        b"rpush".as_slice()
+                    };
+                    let pop = if source_side == ListSide::Left {
+                        b"lpop".as_slice()
+                    } else {
+                        b"rpop".as_slice()
+                    };
+                    if args[1] == args[2] {
+                        cx.store
+                            .notify_keyspace_event(crate::notify::CLASS_LIST, push, &args[2]);
+                        cx.store
+                            .notify_keyspace_event(crate::notify::CLASS_LIST, pop, &args[1]);
+                    } else {
+                        notify_change(
+                            cx.store,
+                            crate::notify::CLASS_LIST,
+                            push,
+                            &args[2],
+                            destination_created,
+                        );
+                        cx.store
+                            .notify_keyspace_event(crate::notify::CLASS_LIST, pop, &args[1]);
+                    }
+                    if source_deleted {
+                        notify_deleted_key(cx.store, &args[1]);
+                    }
+                    resp::bulk(out, &value);
+                }
                 None => resp::null(out),
             }
         }
@@ -3463,9 +3555,89 @@ fn string_range_bounds(start: i64, stop: i64, length: usize) -> Option<(usize, u
     Some((start as usize, stop as usize + 1))
 }
 
+fn notify_new_key(store: &Store, key: &[u8]) {
+    store.notify_keyspace_event(crate::notify::CLASS_NEW, b"new", key);
+}
+
+fn notify_deleted_key(store: &Store, key: &[u8]) {
+    store.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"del", key);
+}
+
+fn notify_change(store: &Store, class: u32, event: &[u8], key: &[u8], created: bool) {
+    if created {
+        notify_new_key(store, key);
+    }
+    store.notify_keyspace_event(class, event, key);
+}
+
+fn keymiss_delivery_enabled(store: &Store) -> bool {
+    let events = store.keyspace_events();
+    events.enabled(crate::notify::CLASS_KEYMISS)
+        && events
+            .pubsub
+            .get()
+            .is_some_and(|pubsub| pubsub.has_active_subscriptions())
+}
+
+fn txn_key_misses(store: &Store, txn: &mut Txn<'_>, keys: &[Bytes], now: Instant) -> Vec<Bytes> {
+    if !keymiss_delivery_enabled(store) {
+        return Vec::new();
+    }
+    let mut misses = Vec::new();
+    for key in keys {
+        if txn.exists(std::slice::from_ref(key), now) == 0 {
+            misses.push(key.clone());
+        }
+    }
+    misses
+}
+
+fn notify_key_misses(store: &Store, keys: &[Bytes]) {
+    for key in keys {
+        store.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", key);
+    }
+}
+
+fn notify_read_misses(name: &[u8], args: &[Bytes], store: &Store, now: Instant) {
+    if !keymiss_delivery_enabled(store) {
+        return;
+    }
+    let name = name.to_ascii_uppercase();
+    if !is_readonly_command(&name) {
+        return;
+    }
+    for key in command_keys(&name, args).0 {
+        if store.exists(std::slice::from_ref(&key), now) == 0 {
+            store.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &key);
+        }
+    }
+}
+
+fn notify_txn_read_misses(
+    name: &[u8],
+    args: &[Bytes],
+    store: &Store,
+    txn: &mut Txn<'_>,
+    now: Instant,
+) {
+    if !keymiss_delivery_enabled(store) {
+        return;
+    }
+    let name = name.to_ascii_uppercase();
+    if !is_readonly_command(&name) {
+        return;
+    }
+    for key in command_keys(&name, args).0 {
+        if txn.exists(std::slice::from_ref(&key), now) == 0 {
+            store.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &key);
+        }
+    }
+}
+
 fn execute_string_command(
     name: &[u8],
     args: &[Bytes],
+    store: &Store,
     txn: &mut Txn<'_>,
     now: Instant,
     out: &mut dyn resp::ReplyOutput,
@@ -3478,6 +3650,15 @@ fn execute_string_command(
             let length = txn
                 .set_range(&args[1], offset, &args[2], now)
                 .map_err(store_err)?;
+            if length > offset {
+                notify_change(
+                    store,
+                    crate::notify::CLASS_STRING,
+                    b"append",
+                    &args[1],
+                    old.is_none(),
+                );
+            }
             resp::int(out, length as i64);
         }
         b"STRLEN" => {
@@ -3502,16 +3683,38 @@ fn execute_string_command(
             if offset < 0 {
                 return Err("ERR offset is out of range".into());
             }
+            let old = txn.get_checked(&args[1], now).map_err(store_err)?;
             let length = txn
                 .set_range(&args[1], offset as usize, &args[3], now)
                 .map_err(store_err)?;
+            let current = txn.get_checked(&args[1], now).map_err(store_err)?;
+            if current != old {
+                notify_change(
+                    store,
+                    crate::notify::CLASS_STRING,
+                    b"setrange",
+                    &args[1],
+                    old.is_none(),
+                );
+            }
             resp::int(out, length as i64);
         }
         b"GETSET" => {
             arity(args, args.len() == 3)?;
             let old = txn.get_checked(&args[1], now).map_err(store_err)?;
-            txn.set(args[1].clone(), args[2].clone(), SetOpts::default(), now)
+            let (_, previous) = txn
+                .set(args[1].clone(), args[2].clone(), SetOpts::default(), now)
                 .map_err(store_err)?;
+            if old.is_none() {
+                store.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &args[1]);
+            }
+            notify_change(
+                store,
+                crate::notify::CLASS_STRING,
+                b"set",
+                &args[1],
+                previous.is_none(),
+            );
             match old {
                 Some(value) => resp::bulk(out, &value),
                 None => resp::null(out),
@@ -3522,6 +3725,9 @@ fn execute_string_command(
             let old = txn.get_checked(&args[1], now).map_err(store_err)?;
             if old.is_some() {
                 txn.del(&args[1..2], now);
+                store.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"del", &args[1]);
+            } else {
+                store.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &args[1]);
             }
             match old {
                 Some(value) => resp::bulk(out, &value),
@@ -3535,12 +3741,26 @@ fn execute_string_command(
                 match action {
                     GetExAction::None => {}
                     GetExAction::ExpireAt(at) => {
-                        txn.expire_at(&args[1], at, now);
+                        if txn.expire_at(&args[1], at, now) && at > now {
+                            store.notify_keyspace_event(
+                                crate::notify::CLASS_GENERIC,
+                                b"expire",
+                                &args[1],
+                            );
+                        }
                     }
                     GetExAction::Persist => {
-                        txn.persist(&args[1], now);
+                        if txn.persist(&args[1], now) {
+                            store.notify_keyspace_event(
+                                crate::notify::CLASS_GENERIC,
+                                b"persist",
+                                &args[1],
+                            );
+                        }
                     }
                 }
+            } else {
+                store.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &args[1]);
             }
             match value {
                 Some(value) => resp::bulk(out, &value),
@@ -3549,7 +3769,7 @@ fn execute_string_command(
         }
         b"SETNX" => {
             arity(args, args.len() == 3)?;
-            let (ok, _) = txn
+            let (ok, previous) = txn
                 .set(
                     args[1].clone(),
                     args[2].clone(),
@@ -3560,6 +3780,15 @@ fn execute_string_command(
                     now,
                 )
                 .map_err(store_err)?;
+            if ok {
+                notify_change(
+                    store,
+                    crate::notify::CLASS_STRING,
+                    b"set",
+                    &args[1],
+                    previous.is_none(),
+                );
+            }
             resp::int(out, if ok { 1 } else { 0 });
         }
         b"SETEX" | b"PSETEX" => {
@@ -3571,16 +3800,25 @@ fn execute_string_command(
                 !seconds,
                 if seconds { "setex" } else { "psetex" },
             )?;
-            txn.set(
-                args[1].clone(),
-                args[3].clone(),
-                SetOpts {
-                    expires_at: Some(expires_at),
-                    ..SetOpts::default()
-                },
-                now,
-            )
-            .map_err(store_err)?;
+            let (_, previous) = txn
+                .set(
+                    args[1].clone(),
+                    args[3].clone(),
+                    SetOpts {
+                        expires_at: Some(expires_at),
+                        ..SetOpts::default()
+                    },
+                    now,
+                )
+                .map_err(store_err)?;
+            notify_change(
+                store,
+                crate::notify::CLASS_STRING,
+                b"set",
+                &args[1],
+                previous.is_none(),
+            );
+            store.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"expire", &args[1]);
             resp::simple(out, "OK");
         }
         b"MSETNX" => {
@@ -3590,14 +3828,18 @@ fn execute_string_command(
                 .map(|pair| (pair[0].clone(), pair[1].clone()))
                 .collect();
             let ok = txn.msetnx(pairs, now).map_err(store_err)?;
+            if ok {
+                for pair in args[1..].chunks(2) {
+                    notify_change(store, crate::notify::CLASS_STRING, b"set", &pair[0], true);
+                }
+            }
             resp::int(out, if ok { 1 } else { 0 });
         }
         b"INCRBYFLOAT" => {
             arity(args, args.len() == 3)?;
-            let current = txn
-                .get_checked(&args[1], now)
-                .map_err(store_err)?
-                .unwrap_or_else(|| Bytes::from_static(b"0"));
+            let current = txn.get_checked(&args[1], now).map_err(store_err)?;
+            let created = current.is_none();
+            let current = current.unwrap_or_else(|| Bytes::from_static(b"0"));
             let value =
                 crate::float::increment(&current, &args[2]).map_err(|error| match error {
                     crate::float::Error::Invalid => "ERR value is not a valid float",
@@ -3614,6 +3856,13 @@ fn execute_string_command(
                 now,
             )
             .map_err(store_err)?;
+            notify_change(
+                store,
+                crate::notify::CLASS_STRING,
+                b"incrbyfloat",
+                &args[1],
+                created,
+            );
             resp::bulk(out, &value);
         }
         b"LCS" => {
@@ -3761,6 +4010,7 @@ fn bitfield_result(
 fn execute_bitmap_command(
     name: &[u8],
     args: &[Bytes],
+    store: &Store,
     txn: &mut Txn<'_>,
     now: Instant,
     out: &mut dyn resp::ReplyOutput,
@@ -3786,6 +4036,13 @@ fn execute_bitmap_command(
                 crate::bitmap::set_bit(&mut byte, offset % 8, value);
                 txn.set_range(&args[1], byte_index, &byte, now)
                     .map_err(store_err)?;
+                notify_change(
+                    store,
+                    crate::notify::CLASS_STRING,
+                    b"setbit",
+                    &args[1],
+                    old.is_none(),
+                );
             }
             resp::int(out, i64::from(old_bit));
         }
@@ -3861,17 +4118,24 @@ fn execute_bitmap_command(
         }
         b"BITOP" => {
             let op = args[1].to_ascii_uppercase();
+            let notify_misses = keymiss_delivery_enabled(store);
+            let mut missing_sources = Vec::new();
             let mut sources = Vec::with_capacity(args.len() - 3);
             for key in &args[3..] {
-                sources.push(
-                    txn.get_checked(key, now)
-                        .map_err(store_err)?
-                        .unwrap_or_default(),
-                );
+                let value = txn.get_checked(key, now).map_err(store_err)?;
+                if notify_misses && value.is_none() {
+                    missing_sources.push(key.clone());
+                }
+                sources.push(value.unwrap_or_default());
             }
+            let destination_exists = txn.exists(std::slice::from_ref(&args[2]), now) != 0;
             let length = sources.iter().map(Bytes::len).max().unwrap_or(0);
             if length == 0 {
-                txn.del(&[args[2].clone()], now);
+                let deleted = txn.del(std::slice::from_ref(&args[2]), now);
+                notify_key_misses(store, &missing_sources);
+                if deleted != 0 {
+                    store.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"del", &args[2]);
+                }
             } else {
                 let mut output = vec![0; length];
                 for (index, byte) in output.iter_mut().enumerate() {
@@ -3895,15 +4159,28 @@ fn execute_bitmap_command(
                     now,
                 )
                 .map_err(store_err)?;
+                notify_key_misses(store, &missing_sources);
+                notify_change(
+                    store,
+                    crate::notify::CLASS_STRING,
+                    b"set",
+                    &args[2],
+                    !destination_exists,
+                );
             }
             resp::int(out, length as i64);
         }
         b"BITFIELD" | b"BITFIELD_RO" => {
             let operations = parse_bitfield_ops(name, args)?;
-            let data = txn
-                .get_checked(&args[1], now)
-                .map_err(store_err)?
-                .unwrap_or_default();
+            let stored = txn.get_checked(&args[1], now).map_err(store_err)?;
+            let created = stored.is_none();
+            let key_miss = created
+                && name == b"BITFIELD"
+                && operations
+                    .iter()
+                    .any(|operation| matches!(operation, BitfieldOp::Get { .. }))
+                && keymiss_delivery_enabled(store);
+            let data = stored.unwrap_or_default();
             let mut overlay = std::collections::BTreeMap::new();
             let mut ranges = Vec::<(usize, Bytes)>::new();
             let mut replies = Vec::<Option<i64>>::with_capacity(operations.len());
@@ -4013,8 +4290,21 @@ fn execute_bitmap_command(
                     }
                 }
             }
-            if !ranges.is_empty() {
+            let wrote = !ranges.is_empty();
+            if wrote {
                 txn.set_ranges(&args[1], &ranges, now).map_err(store_err)?;
+            }
+            if key_miss {
+                notify_key_misses(store, std::slice::from_ref(&args[1]));
+            }
+            if wrote {
+                notify_change(
+                    store,
+                    crate::notify::CLASS_STRING,
+                    b"setbit",
+                    &args[1],
+                    created,
+                );
             }
             resp::array_len(out, replies.len());
             for reply in replies {
@@ -4041,16 +4331,27 @@ fn hll_error(error: crate::hll::Error) -> String {
 fn execute_hll_command(
     name: &[u8],
     args: &[Bytes],
+    store: &Store,
     txn: &mut Txn<'_>,
     now: Instant,
     out: &mut dyn resp::ReplyOutput,
 ) -> R {
     match name {
         b"PFADD" => {
+            let created = txn.exists(std::slice::from_ref(&args[1]), now) == 0;
             let changed = txn
                 .pfadd(&args[1], &args[2..], now)
                 .map_err(store_err)?
                 .map_err(hll_error)?;
+            if changed {
+                notify_change(
+                    store,
+                    crate::notify::CLASS_STRING,
+                    b"pfadd",
+                    &args[1],
+                    created,
+                );
+            }
             resp::int(out, i64::from(changed));
         }
         b"PFCOUNT" => {
@@ -4075,9 +4376,15 @@ fn execute_hll_command(
             resp::int(out, count.min(i64::MAX as u64) as i64);
         }
         b"PFMERGE" => {
+            let notify_misses = keymiss_delivery_enabled(store);
+            let mut missing_keys = Vec::new();
             let mut values = Vec::with_capacity(args.len() - 1);
             for key in &args[1..] {
-                values.push(txn.get_checked(key, now).map_err(store_err)?);
+                let value = txn.get_checked(key, now).map_err(store_err)?;
+                if notify_misses && value.is_none() {
+                    missing_keys.push(key.clone());
+                }
+                values.push(value);
             }
             let inputs = values
                 .iter()
@@ -4097,6 +4404,14 @@ fn execute_hll_command(
                 )
                 .map_err(store_err)?;
             }
+            notify_key_misses(store, &missing_keys);
+            notify_change(
+                store,
+                crate::notify::CLASS_STRING,
+                b"pfadd",
+                &args[1],
+                created,
+            );
             resp::simple(out, "OK");
         }
         b"PFDEBUG" => {
@@ -5390,6 +5705,7 @@ fn execute_stream_command(
             let spec = crate::stream::StreamId::parse_spec(&a[index])
                 .ok_or("ERR Invalid stream ID specified as stream command argument")?;
             let key = a[1].clone();
+            let created = txn.exists(std::slice::from_ref(&key), now) == 0;
             if no_mkstream
                 && !txn
                     .with_stream(&key, now, |stream| stream.is_some())
@@ -5406,8 +5722,21 @@ fn execute_stream_command(
             let id = txn
                 .stream_add(key.clone(), spec, fields, now_ms, now)
                 .map_err(store_err)?;
-            if max_len.is_some() || min_id.is_some() {
-                trim_stream(txn, &key, max_len, min_id, now)?;
+            let trimmed = if max_len.is_some() || min_id.is_some() {
+                trim_stream(txn, &key, max_len, min_id, now)?
+            } else {
+                0
+            };
+            notify_change(
+                cx.store,
+                crate::notify::CLASS_STREAM,
+                b"xadd",
+                &key,
+                created,
+            );
+            if trimmed > 0 {
+                cx.store
+                    .notify_keyspace_event(crate::notify::CLASS_STREAM, b"xtrim", &key);
             }
             resp::bulk(out, stream_id_text(id).as_bytes());
         }
@@ -5458,6 +5787,10 @@ fn execute_stream_command(
                 .map(|id| parse_stream_id(id))
                 .collect::<Result<Vec<_>, _>>()?;
             let deleted = txn.stream_delete_ids(&a[1], &ids, now).map_err(store_err)?;
+            if deleted > 0 {
+                cx.store
+                    .notify_keyspace_event(crate::notify::CLASS_STREAM, b"xdel", &a[1]);
+            }
             resp::int(out, deleted as i64);
         }
         b"XTRIM" => {
@@ -5504,9 +5837,13 @@ fn execute_stream_command(
                     now,
                 )?
             };
+            if removed > 0 {
+                cx.store
+                    .notify_keyspace_event(crate::notify::CLASS_STREAM, b"xtrim", &a[1]);
+            }
             resp::int(out, removed as i64);
         }
-        _ => return execute_stream_group_read_command(name, a, txn, out, now, now_ms),
+        _ => return execute_stream_group_read_command(name, a, cx.store, txn, out, now, now_ms),
     }
     Ok(())
 }
@@ -5527,6 +5864,7 @@ fn group_start_id(
 fn execute_stream_group_read_command(
     name: &[u8],
     a: &[Bytes],
+    store: &Store,
     txn: &mut Txn<'_>,
     out: &mut dyn resp::ReplyOutput,
     now: Instant,
@@ -5567,6 +5905,7 @@ fn execute_stream_group_read_command(
                     } else {
                         group_start_id(&a[4], crate::stream::StreamId::ZERO)?
                     };
+                    let created = txn.exists(std::slice::from_ref(&a[2]), now) == 0;
                     if !mkstream
                         && !txn
                             .with_stream(&a[2], now, |stream| stream.is_some())
@@ -5595,6 +5934,13 @@ fn execute_stream_group_read_command(
                     {
                         return Err("BUSYGROUP Consumer Group name already exists".into());
                     }
+                    notify_change(
+                        store,
+                        crate::notify::CLASS_STREAM,
+                        b"xgroup-create",
+                        &a[2],
+                        created,
+                    );
                     resp::simple(out, "OK");
                 }
                 b"SETID" => {
@@ -5621,6 +5967,11 @@ fn execute_stream_group_read_command(
                     arity(a, index == a.len())?;
                     txn.stream_group_set_id(&a[2], &a[3], id, entries_read, now)
                         .map_err(store_err)?;
+                    store.notify_keyspace_event(
+                        crate::notify::CLASS_STREAM,
+                        b"xgroup-setid",
+                        &a[2],
+                    );
                     resp::simple(out, "OK");
                 }
                 b"DESTROY" => {
@@ -5628,6 +5979,13 @@ fn execute_stream_group_read_command(
                     let destroyed = txn
                         .stream_group_destroy(&a[2], &a[3], now)
                         .map_err(store_err)?;
+                    if destroyed {
+                        store.notify_keyspace_event(
+                            crate::notify::CLASS_STREAM,
+                            b"xgroup-destroy",
+                            &a[2],
+                        );
+                    }
                     resp::int(out, i64::from(destroyed));
                 }
                 b"CREATECONSUMER" => {
@@ -5635,14 +5993,28 @@ fn execute_stream_group_read_command(
                     let created = txn
                         .stream_create_consumer(&a[2], &a[3], a[4].clone(), now_ms, now)
                         .map_err(store_err)?;
+                    if created {
+                        store.notify_keyspace_event(
+                            crate::notify::CLASS_STREAM,
+                            b"xgroup-createconsumer",
+                            &a[2],
+                        );
+                    }
                     resp::int(out, i64::from(created));
                 }
                 b"DELCONSUMER" => {
                     arity(a, a.len() == 5)?;
-                    let deleted = txn
+                    let result = txn
                         .stream_delete_consumer(&a[2], &a[3], &a[4], now)
-                        .map_err(store_err)?
-                        .unwrap_or(0);
+                        .map_err(store_err)?;
+                    if result.is_some() {
+                        store.notify_keyspace_event(
+                            crate::notify::CLASS_STREAM,
+                            b"xgroup-delconsumer",
+                            &a[2],
+                        );
+                    }
+                    let deleted = result.unwrap_or(0);
                     resp::int(out, deleted as i64);
                 }
                 _ => return Err("ERR syntax error".into()),
@@ -5757,10 +6129,10 @@ fn execute_stream_group_read_command(
             }
         }
         b"XREAD" | b"XREADGROUP" => {
-            return execute_stream_read(name, a, txn, out, now, now_ms);
+            return execute_stream_read(name, a, store, txn, out, now, now_ms);
         }
         b"XCLAIM" | b"XAUTOCLAIM" | b"XINFO" => {
-            return execute_stream_claim_info(name, a, txn, out, now, now_ms);
+            return execute_stream_claim_info(name, a, store, txn, out, now, now_ms);
         }
         _ => return Err("ERR unknown command".into()),
     }
@@ -5782,6 +6154,7 @@ fn stream_keys_and_ids(a: &[Bytes], streams_at: usize) -> Result<(Vec<Bytes>, Ve
 fn execute_stream_read(
     name: &[u8],
     a: &[Bytes],
+    store: &Store,
     txn: &mut Txn<'_>,
     out: &mut dyn resp::ReplyOutput,
     now: Instant,
@@ -5821,15 +6194,19 @@ fn execute_stream_read(
         }
     }
     let mut response = Vec::new();
+    let mut created_consumers = Vec::new();
     for (key, id_arg) in keys.iter().zip(ids) {
         if is_group {
             let group = group_name.as_ref().expect("group command has a group");
             let consumer = consumer_name
                 .as_ref()
                 .expect("group command has a consumer");
-            let _ = txn
+            let created = txn
                 .stream_create_consumer(key, group, consumer.clone(), now_ms, now)
                 .map_err(|error| group_error(error, key, group))?;
+            if created {
+                created_consumers.push(key.clone());
+            }
             let group_state = txn
                 .with_stream(key, now, |stream| {
                     stream.and_then(|stream| stream.groups.get(group)).cloned()
@@ -5969,6 +6346,9 @@ fn execute_stream_read(
             }
         }
     }
+    for key in created_consumers {
+        store.notify_keyspace_event(crate::notify::CLASS_STREAM, b"xgroup-createconsumer", &key);
+    }
     if response.is_empty() {
         resp::null_array(out);
         return Ok(());
@@ -5995,6 +6375,7 @@ fn group_error(error: StoreError, key: &[u8], group: &[u8]) -> String {
 fn execute_stream_claim_info(
     name: &[u8],
     a: &[Bytes],
+    store: &Store,
     txn: &mut Txn<'_>,
     out: &mut dyn resp::ReplyOutput,
     now: Instant,
@@ -6059,6 +6440,7 @@ fn execute_stream_claim_info(
                 })
                 .map_err(store_err)?
                 .ok_or_else(|| group_error(StoreError::NoGroup, &a[1], &a[2]))?;
+            let consumer_created = !group.consumers.contains_key(&a[3]);
             let candidates = ids
                 .iter()
                 .filter_map(|id| {
@@ -6094,6 +6476,21 @@ fn execute_stream_claim_info(
             if let Some(last_id) = last_id {
                 txn.stream_group_set_id(&a[1], &a[2], last_id, None, now)
                     .map_err(|error| group_error(error, &a[1], &a[2]))?;
+            }
+            if consumer_created
+                && txn
+                    .with_stream(&a[1], now, |stream| {
+                        stream
+                            .and_then(|stream| stream.groups.get(&a[2]))
+                            .is_some_and(|group| group.consumers.contains_key(&a[3]))
+                    })
+                    .map_err(store_err)?
+            {
+                store.notify_keyspace_event(
+                    crate::notify::CLASS_STREAM,
+                    b"xgroup-createconsumer",
+                    &a[1],
+                );
             }
             if just_id {
                 resp::array_len(out, claimed.len());
@@ -6140,6 +6537,7 @@ fn execute_stream_claim_info(
                 })
                 .map_err(store_err)?
                 .ok_or_else(|| group_error(StoreError::NoGroup, &a[1], &a[2]))?;
+            let consumer_created = !group.consumers.contains_key(&a[3]);
             let mut candidates = Vec::new();
             let mut deleted = Vec::new();
             for (id, pending) in group.pel.range(start..) {
@@ -6167,6 +6565,21 @@ fn execute_stream_claim_info(
             let claimed = txn
                 .stream_claim_set(&a[1], &a[2], a[3].clone(), now_ms, &candidates, false, now)
                 .map_err(|error| group_error(error, &a[1], &a[2]))?;
+            if consumer_created
+                && txn
+                    .with_stream(&a[1], now, |stream| {
+                        stream
+                            .and_then(|stream| stream.groups.get(&a[2]))
+                            .is_some_and(|group| group.consumers.contains_key(&a[3]))
+                    })
+                    .map_err(store_err)?
+            {
+                store.notify_keyspace_event(
+                    crate::notify::CLASS_STREAM,
+                    b"xgroup-createconsumer",
+                    &a[1],
+                );
+            }
             let next = if candidates.len() + deleted.len() >= count {
                 candidates
                     .last()
@@ -6380,6 +6793,7 @@ fn stream_info_entry(
 fn execute_zset_command(
     name: &[u8],
     args: &[Bytes],
+    store: &Store,
     txn: &mut Txn<'_>,
     now: Instant,
     out: &mut dyn resp::ReplyOutput,
@@ -6387,9 +6801,13 @@ fn execute_zset_command(
     match name {
         b"ZADD" => {
             let (options, pairs) = parse_zadd_args(args)?;
+            let created = txn.exists(std::slice::from_ref(&args[1]), now) == 0;
             let result = txn
                 .zadd(args[1].clone(), &pairs, options, now)
                 .map_err(store_err)?;
+            if result.changed > 0 {
+                notify_change(store, crate::notify::CLASS_ZSET, b"zadd", &args[1], created);
+            }
             if options.incr {
                 match result.incremented {
                     Some(score) => resp::double(out, score),
@@ -6409,6 +6827,7 @@ fn execute_zset_command(
         b"ZINCRBY" => {
             arity(args, args.len() == 4)?;
             let increment = zset_score(&args[2])?;
+            let created = txn.exists(std::slice::from_ref(&args[1]), now) == 0;
             let options = ZAddOptions {
                 incr: true,
                 ..ZAddOptions::default()
@@ -6421,6 +6840,15 @@ fn execute_zset_command(
                     now,
                 )
                 .map_err(store_err)?;
+            if result.changed > 0 {
+                notify_change(
+                    store,
+                    crate::notify::CLASS_ZSET,
+                    b"zincr",
+                    &args[1],
+                    created,
+                );
+            }
             resp::double(
                 out,
                 result
@@ -6430,7 +6858,14 @@ fn execute_zset_command(
         }
         b"ZREM" => {
             arity(args, args.len() >= 3)?;
-            resp::int(out, txn.zrem(&args[1], &args[2..], now).map_err(store_err)?);
+            let removed = txn.zrem(&args[1], &args[2..], now).map_err(store_err)?;
+            if removed > 0 {
+                store.notify_keyspace_event(crate::notify::CLASS_ZSET, b"zrem", &args[1]);
+                if txn.zcard(&args[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(store, &args[1]);
+                }
+            }
+            resp::int(out, removed);
         }
         b"ZCARD" => {
             arity(args, args.len() == 2)?;
@@ -6682,6 +7117,17 @@ fn execute_zset_command(
             let values = txn
                 .zpop(&args[1], count, name == b"ZPOPMIN", now)
                 .map_err(store_err)?;
+            if !values.is_empty() {
+                let event = if name == b"ZPOPMIN" {
+                    b"zpopmin".as_slice()
+                } else {
+                    b"zpopmax".as_slice()
+                };
+                store.notify_keyspace_event(crate::notify::CLASS_ZSET, event, &args[1]);
+                if txn.zcard(&args[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(store, &args[1]);
+                }
+            }
             let resp3_pairs = args.len() == 3 && out.protocol() == resp::Protocol::Resp3;
             resp::array_len(
                 out,
@@ -6717,6 +7163,15 @@ fn execute_zset_command(
             }
             match found {
                 Some((key, member, score)) => {
+                    let event = if min {
+                        b"zpopmin".as_slice()
+                    } else {
+                        b"zpopmax".as_slice()
+                    };
+                    store.notify_keyspace_event(crate::notify::CLASS_ZSET, event, key);
+                    if txn.zcard(key, now).map_err(store_err)? == 0 {
+                        notify_deleted_key(store, key);
+                    }
                     resp::array_len(out, 3);
                     resp::bulk(out, key);
                     resp::bulk(out, &member);
@@ -6743,7 +7198,18 @@ fn execute_zset_command(
                 )
                 .map_err(store_err)?;
             let members: Vec<_> = values.into_iter().map(|(member, _)| member).collect();
-            resp::int(out, txn.zrem(&args[1], &members, now).map_err(store_err)?);
+            let removed = txn.zrem(&args[1], &members, now).map_err(store_err)?;
+            if removed > 0 {
+                store.notify_keyspace_event(
+                    crate::notify::CLASS_ZSET,
+                    b"zremrangebyscore",
+                    &args[1],
+                );
+                if txn.zcard(&args[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(store, &args[1]);
+                }
+            }
+            resp::int(out, removed);
         }
         b"ZREMRANGEBYRANK" => {
             arity(args, args.len() == 4)?;
@@ -6757,7 +7223,18 @@ fn execute_zset_command(
                 None => Vec::new(),
             };
             let members: Vec<_> = values.into_iter().map(|(member, _)| member).collect();
-            resp::int(out, txn.zrem(&args[1], &members, now).map_err(store_err)?);
+            let removed = txn.zrem(&args[1], &members, now).map_err(store_err)?;
+            if removed > 0 {
+                store.notify_keyspace_event(
+                    crate::notify::CLASS_ZSET,
+                    b"zremrangebyrank",
+                    &args[1],
+                );
+                if txn.zcard(&args[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(store, &args[1]);
+                }
+            }
+            resp::int(out, removed);
         }
         b"ZREMRANGEBYLEX" => {
             arity(args, args.len() == 4)?;
@@ -6767,7 +7244,14 @@ fn execute_zset_command(
                 .zrange_lex(&args[1], min, max, false, 0, None, now)
                 .map_err(store_err)?;
             let members: Vec<_> = values.into_iter().map(|(member, _)| member).collect();
-            resp::int(out, txn.zrem(&args[1], &members, now).map_err(store_err)?);
+            let removed = txn.zrem(&args[1], &members, now).map_err(store_err)?;
+            if removed > 0 {
+                store.notify_keyspace_event(crate::notify::CLASS_ZSET, b"zremrangebylex", &args[1]);
+                if txn.zcard(&args[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(store, &args[1]);
+                }
+            }
+            resp::int(out, removed);
         }
         _ => return Err("ERR command is not supported in MULTI".into()),
     }
@@ -6820,6 +7304,7 @@ fn execute_collection_scan_command(
 fn execute_set_command(
     name: &[u8],
     args: &[Bytes],
+    store: &Store,
     txn: &mut Txn<'_>,
     now: Instant,
     out: &mut dyn resp::ReplyOutput,
@@ -6827,15 +7312,25 @@ fn execute_set_command(
     match name {
         b"SADD" => {
             arity(args, args.len() >= 3)?;
-            resp::int(
-                out,
-                txn.sadd(args[1].clone(), &args[2..], now)
-                    .map_err(store_err)?,
-            );
+            let created = txn.exists(std::slice::from_ref(&args[1]), now) == 0;
+            let added = txn
+                .sadd(args[1].clone(), &args[2..], now)
+                .map_err(store_err)?;
+            if added > 0 {
+                notify_change(store, crate::notify::CLASS_SET, b"sadd", &args[1], created);
+            }
+            resp::int(out, added);
         }
         b"SREM" => {
             arity(args, args.len() >= 3)?;
-            resp::int(out, txn.srem(&args[1], &args[2..], now).map_err(store_err)?);
+            let removed = txn.srem(&args[1], &args[2..], now).map_err(store_err)?;
+            if removed > 0 {
+                store.notify_keyspace_event(crate::notify::CLASS_SET, b"srem", &args[1]);
+                if txn.scard(&args[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(store, &args[1]);
+                }
+            }
+            resp::int(out, removed);
         }
         b"SISMEMBER" => {
             arity(args, args.len() == 3)?;
@@ -6897,6 +7392,12 @@ fn execute_set_command(
                     now,
                 )
                 .map_err(store_err)?;
+            if !values.is_empty() {
+                store.notify_keyspace_event(crate::notify::CLASS_SET, b"spop", &args[1]);
+                if txn.scard(&args[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(store, &args[1]);
+                }
+            }
             if args.len() == 2 {
                 match values.first() {
                     Some(value) => resp::bulk(out, value),
@@ -6931,11 +7432,28 @@ fn execute_set_command(
         }
         b"SMOVE" => {
             arity(args, args.len() == 4)?;
-            resp::int(
-                out,
-                txn.smove(&args[1], &args[2], args[3].clone(), now)
-                    .map_err(store_err)? as i64,
-            );
+            let destination_created = txn.exists(std::slice::from_ref(&args[2]), now) == 0;
+            let destination_has_member =
+                txn.sismember(&args[2], &args[3], now).map_err(store_err)?;
+            let moved = txn
+                .smove(&args[1], &args[2], args[3].clone(), now)
+                .map_err(store_err)?;
+            if moved {
+                store.notify_keyspace_event(crate::notify::CLASS_SET, b"srem", &args[1]);
+                if txn.scard(&args[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(store, &args[1]);
+                }
+                if !destination_has_member {
+                    notify_change(
+                        store,
+                        crate::notify::CLASS_SET,
+                        b"sadd",
+                        &args[2],
+                        destination_created,
+                    );
+                }
+            }
+            resp::int(out, moved as i64);
         }
         b"SINTERCARD" => {
             let (keys, limit) = parse_sintercard_args(args)?;
@@ -6946,15 +7464,42 @@ fn execute_set_command(
         }
         b"SINTERSTORE" | b"SUNIONSTORE" | b"SDIFFSTORE" => {
             arity(args, args.len() >= 3)?;
+            let missing_sources = txn_key_misses(store, txn, &args[2..], now);
             let members = match name {
                 b"SINTERSTORE" => txn.sinter(&args[2..], now),
                 b"SUNIONSTORE" => txn.sunion(&args[2..], now),
                 _ => txn.sdiff(&args[2..], now),
             }
             .map_err(store_err)?;
+            let destination_existed = txn.exists(std::slice::from_ref(&args[1]), now) != 0;
+            let previous = if txn.key_type(&args[1], now) == Some(ValueType::Set) {
+                Some(txn.smembers(&args[1], now).map_err(store_err)?)
+            } else {
+                None
+            };
+            let changed = previous.as_ref() != Some(&members);
             let count = txn
                 .set_store(args[1].clone(), &members, now)
                 .map_err(store_err)?;
+            notify_key_misses(store, &missing_sources);
+            if count > 0 || destination_existed {
+                if count == 0 {
+                    notify_deleted_key(store, &args[1]);
+                } else if changed {
+                    let event = match name {
+                        b"SINTERSTORE" => b"sinterstore".as_slice(),
+                        b"SUNIONSTORE" => b"sunionstore".as_slice(),
+                        _ => b"sdiffstore".as_slice(),
+                    };
+                    notify_change(
+                        store,
+                        crate::notify::CLASS_SET,
+                        event,
+                        &args[1],
+                        !destination_existed,
+                    );
+                }
+            }
             resp::int(out, count as i64);
         }
         _ => return Err("ERR command is not supported".into()),
@@ -6963,6 +7508,20 @@ fn execute_set_command(
 }
 
 fn execute_txn_command(
+    name: &[u8],
+    a: &[Bytes],
+    cx: &mut Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let result = execute_txn_command_inner(name, a, cx, txn, out);
+    if result.is_ok() {
+        notify_txn_read_misses(name, a, cx.store, txn, cx.now);
+    }
+    result
+}
+
+fn execute_txn_command_inner(
     name: &[u8],
     a: &[Bytes],
     cx: &mut Ctx<'_>,
@@ -7127,22 +7686,22 @@ fn execute_txn_command(
         return execute_stream_command(name, a, cx, txn, out);
     }
     if is_zset_command(name) {
-        return execute_zset_command(name, a, txn, now, out);
+        return execute_zset_command(name, a, st, txn, now, out);
     }
     if is_collection_scan_command(name) {
         return execute_collection_scan_command(name, a, txn, now, out);
     }
     if is_set_command(name) {
-        return execute_set_command(name, a, txn, now, out);
+        return execute_set_command(name, a, st, txn, now, out);
     }
     if is_string_command(name) {
-        return execute_string_command(name, a, txn, now, out);
+        return execute_string_command(name, a, st, txn, now, out);
     }
     if is_bitmap_command(name) {
-        return execute_bitmap_command(name, a, txn, now, out);
+        return execute_bitmap_command(name, a, st, txn, now, out);
     }
     if is_hll_command(name) {
-        return execute_hll_command(name, a, txn, now, out);
+        return execute_hll_command(name, a, st, txn, now, out);
     }
     match name {
         b"PING" => {
@@ -7165,6 +7724,7 @@ fn execute_txn_command(
         },
         b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" => {
             arity(a, a.len() >= 3)?;
+            let created = txn.exists(std::slice::from_ref(&a[1]), now) == 0;
             let side = if name == b"LPUSH" || name == b"LPUSHX" {
                 ListSide::Left
             } else {
@@ -7173,9 +7733,16 @@ fn execute_txn_command(
             let only_existing = name == b"LPUSHX" || name == b"RPUSHX";
             let len = txn
                 .list_push(a[1].clone(), a[2..].to_vec(), side, only_existing, now)
-                .map_err(store_err)?
-                .unwrap_or(0);
-            resp::int(out, len as i64);
+                .map_err(store_err)?;
+            if len.is_some() {
+                let event = if side == ListSide::Left {
+                    b"lpush".as_slice()
+                } else {
+                    b"rpush".as_slice()
+                };
+                notify_change(st, crate::notify::CLASS_LIST, event, &a[1], created);
+            }
+            resp::int(out, len.unwrap_or(0) as i64);
         }
         b"LPOP" | b"RPOP" => {
             arity(a, a.len() == 2 || a.len() == 3)?;
@@ -7185,7 +7752,19 @@ fn execute_txn_command(
             } else {
                 ListSide::Right
             };
-            match txn.list_pop(&a[1], count, side, now).map_err(store_err)? {
+            let values = txn.list_pop(&a[1], count, side, now).map_err(store_err)?;
+            if values.as_ref().is_some_and(|values| !values.is_empty()) {
+                let event = if side == ListSide::Left {
+                    b"lpop".as_slice()
+                } else {
+                    b"rpop".as_slice()
+                };
+                st.notify_keyspace_event(crate::notify::CLASS_LIST, event, &a[1]);
+                if txn.list_len(&a[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
+            match values {
                 None if a.len() == 3 => resp::null_array(out),
                 None => resp::null(out),
                 Some(values) if a.len() == 3 => {
@@ -7228,29 +7807,73 @@ fn execute_txn_command(
             arity(a, a.len() == 4)?;
             txn.list_set(&a[1], int_arg(&a[2])?, a[3].clone(), now)
                 .map_err(store_err)?;
+            st.notify_keyspace_event(crate::notify::CLASS_LIST, b"lset", &a[1]);
             resp::simple(out, "OK");
         }
         b"LTRIM" => {
             arity(a, a.len() == 4)?;
+            let old_len = txn.list_len(&a[1], now).map_err(store_err)?;
             txn.list_trim(&a[1], int_arg(&a[2])?, int_arg(&a[3])?, now)
                 .map_err(store_err)?;
+            let new_len = txn.list_len(&a[1], now).map_err(store_err)?;
+            if old_len > 0 {
+                st.notify_keyspace_event(crate::notify::CLASS_LIST, b"ltrim", &a[1]);
+                if new_len == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
             resp::simple(out, "OK");
         }
         b"LREM" => {
             arity(a, a.len() == 4)?;
-            resp::int(
-                out,
-                txn.list_rem(&a[1], int_arg(&a[2])?, &a[3], now)
-                    .map_err(store_err)? as i64,
-            );
+            let removed = txn
+                .list_rem(&a[1], int_arg(&a[2])?, &a[3], now)
+                .map_err(store_err)?;
+            if removed > 0 {
+                st.notify_keyspace_event(crate::notify::CLASS_LIST, b"lrem", &a[1]);
+                if txn.list_len(&a[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
+            resp::int(out, removed as i64);
         }
         b"LMOVE" | b"BLMOVE" => {
             arity(a, a.len() == if name == b"LMOVE" { 5 } else { 6 })?;
-            let value = txn
-                .list_move(&a[1], &a[2], list_side(&a[3])?, list_side(&a[4])?, now)
-                .map_err(store_err)?;
             if name == b"BLMOVE" {
                 validate_block_timeout(&a[5])?;
+            }
+            let source_side = list_side(&a[3])?;
+            let destination_side = list_side(&a[4])?;
+            let destination_created = txn.exists(std::slice::from_ref(&a[2]), now) == 0;
+            let value = txn
+                .list_move(&a[1], &a[2], source_side, destination_side, now)
+                .map_err(store_err)?;
+            if value.is_some() {
+                let push = if destination_side == ListSide::Left {
+                    b"lpush".as_slice()
+                } else {
+                    b"rpush".as_slice()
+                };
+                let pop = if source_side == ListSide::Left {
+                    b"lpop".as_slice()
+                } else {
+                    b"rpop".as_slice()
+                };
+                if a[1] == a[2] {
+                    st.notify_keyspace_event(crate::notify::CLASS_LIST, push, &a[2]);
+                } else {
+                    notify_change(
+                        st,
+                        crate::notify::CLASS_LIST,
+                        push,
+                        &a[2],
+                        destination_created,
+                    );
+                }
+                st.notify_keyspace_event(crate::notify::CLASS_LIST, pop, &a[1]);
+                if a[1] != a[2] && txn.list_len(&a[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
             }
             match value {
                 Some(value) => resp::bulk(out, &value),
@@ -7277,6 +7900,15 @@ fn execute_txn_command(
             }
             match found {
                 Some((key, value)) => {
+                    let event = if side == ListSide::Left {
+                        b"lpop".as_slice()
+                    } else {
+                        b"rpop".as_slice()
+                    };
+                    st.notify_keyspace_event(crate::notify::CLASS_LIST, event, key);
+                    if txn.list_len(key, now).map_err(store_err)? == 0 {
+                        notify_deleted_key(st, key);
+                    }
                     resp::array_len(out, 2);
                     resp::bulk(out, key);
                     resp::bulk(out, &value);
@@ -7303,9 +7935,25 @@ fn execute_txn_command(
             } else {
                 None
             };
-            let (ok, _) = txn
+            let has_ttl = opts.expires_at.is_some();
+            let (ok, previous) = txn
                 .set(a[1].clone(), a[2].clone(), opts, now)
                 .map_err(store_err)?;
+            if get && old.is_none() {
+                st.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &a[1]);
+            }
+            if ok {
+                notify_change(
+                    st,
+                    crate::notify::CLASS_STRING,
+                    b"set",
+                    &a[1],
+                    previous.is_none(),
+                );
+                if has_ttl {
+                    st.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"expire", &a[1]);
+                }
+            }
             if get {
                 match old {
                     Some(value) => resp::bulk(out, &value),
@@ -7317,11 +7965,27 @@ fn execute_txn_command(
                 resp::null(out);
             }
         }
-        b"DEL" | b"UNLINK" => resp::int(out, txn.del(&a[1..], now)),
+        b"DEL" | b"UNLINK" => {
+            let mut seen = std::collections::HashSet::new();
+            let mut deleted = Vec::new();
+            for key in &a[1..] {
+                if seen.insert(key.clone()) && txn.exists(std::slice::from_ref(key), now) != 0 {
+                    deleted.push(key.clone());
+                }
+            }
+            let count = txn.del(&a[1..], now);
+            for key in deleted {
+                notify_deleted_key(st, &key);
+            }
+            resp::int(out, count);
+        }
         b"EXISTS" => resp::int(out, txn.exists(&a[1..], now)),
         b"INCR" | b"DECR" => {
             let delta = if name == b"INCR" { 1 } else { -1 };
-            resp::int(out, txn.incr_by(&a[1], delta, now).map_err(store_err)?);
+            let created = txn.exists(std::slice::from_ref(&a[1]), now) == 0;
+            let value = txn.incr_by(&a[1], delta, now).map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_STRING, b"incrby", &a[1], created);
+            resp::int(out, value);
         }
         b"INCRBY" | b"DECRBY" => {
             let mut delta = int_arg(&a[2])?;
@@ -7330,7 +7994,10 @@ fn execute_txn_command(
                     .checked_neg()
                     .ok_or_else(|| store_err(StoreError::Overflow))?;
             }
-            resp::int(out, txn.incr_by(&a[1], delta, now).map_err(store_err)?);
+            let created = txn.exists(std::slice::from_ref(&a[1]), now) == 0;
+            let value = txn.incr_by(&a[1], delta, now).map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_STRING, b"incrby", &a[1], created);
+            resp::int(out, value);
         }
         b"MGET" => {
             let values = txn.mget_checked(&a[1..], now).map_err(store_err)?;
@@ -7343,28 +8010,41 @@ fn execute_txn_command(
             }
         }
         b"MSET" => {
-            txn.mset(
-                a[1..]
-                    .chunks(2)
-                    .map(|pair| (pair[0].clone(), pair[1].clone()))
-                    .collect(),
-                now,
-            )
-            .map_err(store_err)?;
+            let pairs = a[1..]
+                .chunks(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect::<Vec<_>>();
+            let keys = pairs.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+            let created = keys
+                .iter()
+                .map(|key| txn.exists(std::slice::from_ref(key), now) == 0)
+                .collect::<Vec<_>>();
+            txn.mset(pairs, now).map_err(store_err)?;
+            for (key, created) in keys.iter().zip(created) {
+                notify_change(st, crate::notify::CLASS_STRING, b"set", key, created);
+            }
             resp::simple(out, "OK");
         }
         b"HSET" => {
+            let created = txn.exists(std::slice::from_ref(&a[1]), now) == 0;
             let fields = a[2..]
                 .chunks(2)
                 .map(|pair| (pair[0].clone(), pair[1].clone()))
                 .collect();
-            resp::int(out, txn.hset(a[1].clone(), fields, now).map_err(store_err)?);
+            let added = txn.hset(a[1].clone(), fields, now).map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_HASH, b"hset", &a[1], created);
+            resp::int(out, added);
         }
-        b"HSETNX" => resp::int(
-            out,
-            txn.hsetnx(a[1].clone(), a[2].clone(), a[3].clone(), now)
-                .map_err(store_err)? as i64,
-        ),
+        b"HSETNX" => {
+            let created = txn.exists(std::slice::from_ref(&a[1]), now) == 0;
+            let added = txn
+                .hsetnx(a[1].clone(), a[2].clone(), a[3].clone(), now)
+                .map_err(store_err)?;
+            if added {
+                notify_change(st, crate::notify::CLASS_HASH, b"hset", &a[1], created);
+            }
+            resp::int(out, added as i64);
+        }
         b"HGET" => match txn.hget(&a[1], &a[2], now).map_err(store_err)? {
             Some(value) => resp::bulk(out, &value),
             None => resp::null(out),
@@ -7380,7 +8060,16 @@ fn execute_txn_command(
                 }
             }
         }
-        b"HDEL" => resp::int(out, txn.hdel(&a[1], &a[2..], now).map_err(store_err)?),
+        b"HDEL" => {
+            let removed = txn.hdel(&a[1], &a[2..], now).map_err(store_err)?;
+            if removed > 0 {
+                st.notify_keyspace_event(crate::notify::CLASS_HASH, b"hdel", &a[1]);
+                if txn.hlen(&a[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
+            resp::int(out, removed);
+        }
         b"HLEN" => resp::int(out, txn.hlen(&a[1], now).map_err(store_err)? as i64),
         b"HEXISTS" => resp::int(
             out,
@@ -7416,15 +8105,26 @@ fn execute_txn_command(
                 .map_err(store_err)?
                 .map_or(0, |value| value.len()) as i64,
         ),
-        b"HINCRBY" => resp::int(
-            out,
-            txn.hincrby(a[1].clone(), a[2].clone(), int_arg(&a[3])?, now)
-                .map_err(store_err)?,
-        ),
+        b"HINCRBY" => {
+            let created = txn.exists(std::slice::from_ref(&a[1]), now) == 0;
+            let value = txn
+                .hincrby(a[1].clone(), a[2].clone(), int_arg(&a[3])?, now)
+                .map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_HASH, b"hincrby", &a[1], created);
+            resp::int(out, value);
+        }
         b"HINCRBYFLOAT" => {
+            let created = txn.exists(std::slice::from_ref(&a[1]), now) == 0;
             let value = txn
                 .hincrbyfloat(a[1].clone(), a[2].clone(), float_arg(&a[3])?, now)
                 .map_err(store_err)?;
+            notify_change(
+                st,
+                crate::notify::CLASS_HASH,
+                b"hincrbyfloat",
+                &a[1],
+                created,
+            );
             resp::bulk(out, &value);
         }
         b"EXPIRE" | b"PEXPIRE" => {
@@ -7440,7 +8140,11 @@ fn execute_txn_command(
             } else {
                 now.checked_add(duration).ok_or("ERR invalid expire time")?
             };
-            resp::int(out, txn.expire_at(&a[1], at, now) as i64);
+            let applied = txn.expire_at(&a[1], at, now);
+            if applied && amount > 0 {
+                st.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"expire", &a[1]);
+            }
+            resp::int(out, applied as i64);
         }
         b"TTL" | b"PTTL" => resp::int(
             out,
@@ -7451,7 +8155,13 @@ fn execute_txn_command(
                 Ttl::Expires(duration) => (duration.as_millis() as i64 + 500) / 1000,
             },
         ),
-        b"PERSIST" => resp::int(out, txn.persist(&a[1], now) as i64),
+        b"PERSIST" => {
+            let changed = txn.persist(&a[1], now);
+            if changed {
+                st.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"persist", &a[1]);
+            }
+            resp::int(out, changed as i64);
+        }
         b"DBSIZE" => resp::int(out, txn.len() as i64),
         b"FLUSHALL" | b"FLUSHDB" => {
             txn.flush();
@@ -7460,7 +8170,7 @@ fn execute_txn_command(
         b"SELECT" => resp::simple(out, "OK"),
         b"INFO" => {
             let mut info = format!(
-                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\nscan_cursor_bytes:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\nscan_cursor_bytes:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\nkeyspace_notifications_total:{}\r\n",
                 u8::from(cx.cluster.is_some()),
                 env!("CARGO_PKG_VERSION"),
                 st.shard_count(),
@@ -7470,7 +8180,8 @@ fn execute_txn_command(
                 st.evicted_total(),
                 st.scan_cursor_bytes(),
                 txn.len(),
-                st.expired_total()
+                st.expired_total(),
+                st.keyspace_notifications_total()
             );
             info.push_str(&format!(
                 "# Clients\r\nblocked_clients:{}\r\n",
@@ -7768,11 +8479,35 @@ fn append_reply(out: &mut dyn resp::ReplyOutput, reply: resp::Reply) {
 }
 
 fn config_command(args: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOutput) -> R {
+    if args
+        .get(1)
+        .is_some_and(|subcommand| subcommand.eq_ignore_ascii_case(b"SET"))
+    {
+        arity(args, args.len() == 4)?;
+        if !args[2].eq_ignore_ascii_case(b"notify-keyspace-events") {
+            return Err(format!(
+                "ERR Unknown option or number of arguments for CONFIG SET - '{}'",
+                String::from_utf8_lossy(&args[2])
+            ));
+        }
+        let flags = crate::notify::KeyspaceEvents::parse_flags(&args[3]).map_err(|error| {
+            format!(
+                "ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - {error}"
+            )
+        })?;
+        cx.store.keyspace_events().set_flags(flags);
+        resp::simple(out, "OK");
+        return Ok(());
+    }
     arity(args, args.len() == 3)?;
     if !args[1].eq_ignore_ascii_case(b"GET") {
         return Err("ERR CONFIG subcommand is not supported".into());
     }
     let mut values = vec![
+        (
+            "notify-keyspace-events",
+            cx.store.keyspace_events().canonical_flags(),
+        ),
         ("maxmemory", cx.store.maxmemory().to_string()),
         (
             "maxmemory-policy",
@@ -7834,6 +8569,19 @@ fn config_pattern_matches(pattern: &[u8], value: &[u8]) -> bool {
 }
 
 fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::ReplyOutput) -> R {
+    let result = dispatch_inner(name, a, cx, out);
+    if result.is_ok() {
+        notify_read_misses(name, a, cx.store, cx.now);
+    }
+    result
+}
+
+fn dispatch_inner(
+    name: &[u8],
+    a: &[Bytes],
+    cx: &mut Ctx<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
     let st = cx.store;
     let now = cx.now;
     if is_stream_command(name) {
@@ -7859,7 +8607,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
             a.get(1).cloned().into_iter().collect()
         };
         let mut txn = st.txn(&keys, false);
-        let result = execute_zset_command(name, a, &mut txn, now, out);
+        let result = execute_zset_command(name, a, st, &mut txn, now, out);
         drop(txn);
         if result.is_ok() && matches!(name, b"ZADD" | b"ZINCRBY") && a.len() > 1 {
             st.serve_blocked(&a[1]);
@@ -7872,7 +8620,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         let result = if is_collection_scan_command(name) {
             execute_collection_scan_command(name, a, &mut txn, now, out)
         } else {
-            execute_set_command(name, a, &mut txn, now, out)
+            execute_set_command(name, a, st, &mut txn, now, out)
         };
         drop(txn);
         return result;
@@ -7880,21 +8628,21 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
     if is_string_command(name) {
         let keys = command_keys(name, a).0;
         let mut txn = st.txn(&keys, false);
-        let result = execute_string_command(name, a, &mut txn, now, out);
+        let result = execute_string_command(name, a, st, &mut txn, now, out);
         drop(txn);
         return result;
     }
     if is_bitmap_command(name) {
         let keys = command_keys(name, a).0;
         let mut txn = st.txn(&keys, false);
-        let result = execute_bitmap_command(name, a, &mut txn, now, out);
+        let result = execute_bitmap_command(name, a, st, &mut txn, now, out);
         drop(txn);
         return result;
     }
     if is_hll_command(name) {
         let keys = command_keys(name, a).0;
         let mut txn = st.txn(&keys, false);
-        let result = execute_hll_command(name, a, &mut txn, now, out);
+        let result = execute_hll_command(name, a, st, &mut txn, now, out);
         drop(txn);
         return result;
     }
@@ -8021,8 +8769,10 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
             } else {
                 payload_expiry
             };
+            let created = st.exists(std::slice::from_ref(&a[1]), now) == 0;
             st.restore_value(a[1].clone(), value, expires_at, replace, now)
                 .map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_GENERIC, b"restore", &a[1], created);
             resp::simple(out, "OK");
         }
         b"SET" => {
@@ -8032,9 +8782,25 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
             } else {
                 None
             };
-            let (ok, _) = st
+            let has_ttl = opts.expires_at.is_some();
+            let (ok, previous) = st
                 .set(a[1].clone(), a[2].clone(), opts, now)
                 .map_err(store_err)?;
+            if get && old.is_none() {
+                st.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &a[1]);
+            }
+            if ok {
+                notify_change(
+                    st,
+                    crate::notify::CLASS_STRING,
+                    b"set",
+                    &a[1],
+                    previous.is_none(),
+                );
+                if has_ttl {
+                    st.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"expire", &a[1]);
+                }
+            }
             if get {
                 match old {
                     Some(value) => resp::bulk(out, &value),
@@ -8048,7 +8814,18 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         }
         b"DEL" | b"UNLINK" => {
             arity(a, a.len() >= 2)?;
-            resp::int(out, st.del(&a[1..], now));
+            let mut seen = std::collections::HashSet::new();
+            let mut deleted = Vec::new();
+            for key in &a[1..] {
+                if seen.insert(key.clone()) && st.exists(std::slice::from_ref(key), now) != 0 {
+                    deleted.push(key.clone());
+                }
+            }
+            let count = st.del(&a[1..], now);
+            for key in deleted {
+                notify_deleted_key(st, &key);
+            }
+            resp::int(out, count);
         }
         b"EXISTS" => {
             arity(a, a.len() >= 2)?;
@@ -8057,7 +8834,10 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         b"INCR" | b"DECR" => {
             arity(a, a.len() == 2)?;
             let d = if name == b"INCR" { 1 } else { -1 };
-            resp::int(out, st.incr_by(&a[1], d, now).map_err(store_err)?);
+            let created = st.exists(std::slice::from_ref(&a[1]), now) == 0;
+            let value = st.incr_by(&a[1], d, now).map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_STRING, b"incrby", &a[1], created);
+            resp::int(out, value);
         }
         b"INCRBY" | b"DECRBY" => {
             arity(a, a.len() == 3)?;
@@ -8067,7 +8847,10 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
                     .checked_neg()
                     .ok_or_else(|| store_err(StoreError::Overflow))?;
             }
-            resp::int(out, st.incr_by(&a[1], d, now).map_err(store_err)?);
+            let created = st.exists(std::slice::from_ref(&a[1]), now) == 0;
+            let value = st.incr_by(&a[1], d, now).map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_STRING, b"incrby", &a[1], created);
+            resp::int(out, value);
         }
         b"MGET" => {
             arity(a, a.len() >= 2)?;
@@ -8082,18 +8865,25 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         }
         b"MSET" => {
             arity(a, a.len() >= 3 && a.len() % 2 == 1)?;
-            st.mset(
-                a[1..]
-                    .chunks(2)
-                    .map(|p| (p[0].clone(), p[1].clone()))
-                    .collect(),
-                now,
-            )
-            .map_err(store_err)?;
+            let pairs = a[1..]
+                .chunks(2)
+                .map(|pair| (pair[0].clone(), pair[1].clone()))
+                .collect::<Vec<_>>();
+            let keys = pairs.iter().map(|(key, _)| key.clone()).collect::<Vec<_>>();
+            let mut txn = st.txn(&keys, false);
+            let created = keys
+                .iter()
+                .map(|key| txn.exists(std::slice::from_ref(key), now) == 0)
+                .collect::<Vec<_>>();
+            txn.mset(pairs, now).map_err(store_err)?;
+            for (key, created) in keys.iter().zip(created) {
+                notify_change(st, crate::notify::CLASS_STRING, b"set", key, created);
+            }
             resp::simple(out, "OK");
         }
         b"LPUSH" | b"RPUSH" | b"LPUSHX" | b"RPUSHX" => {
             arity(a, a.len() >= 3)?;
+            let created = st.exists(std::slice::from_ref(&a[1]), now) == 0;
             let side = if name == b"LPUSH" || name == b"LPUSHX" {
                 ListSide::Left
             } else {
@@ -8102,9 +8892,16 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
             let only_existing = name == b"LPUSHX" || name == b"RPUSHX";
             let len = st
                 .list_push(a[1].clone(), a[2..].to_vec(), side, only_existing, now)
-                .map_err(store_err)?
-                .unwrap_or(0);
-            resp::int(out, len as i64);
+                .map_err(store_err)?;
+            if len.is_some() {
+                let event = if side == ListSide::Left {
+                    b"lpush".as_slice()
+                } else {
+                    b"rpush".as_slice()
+                };
+                notify_change(st, crate::notify::CLASS_LIST, event, &a[1], created);
+            }
+            resp::int(out, len.unwrap_or(0) as i64);
         }
         b"LPOP" | b"RPOP" => {
             arity(a, a.len() == 2 || a.len() == 3)?;
@@ -8114,7 +8911,19 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
             } else {
                 ListSide::Right
             };
-            match st.list_pop(&a[1], count, side, now).map_err(store_err)? {
+            let values = st.list_pop(&a[1], count, side, now).map_err(store_err)?;
+            if values.as_ref().is_some_and(|values| !values.is_empty()) {
+                let event = if side == ListSide::Left {
+                    b"lpop".as_slice()
+                } else {
+                    b"rpop".as_slice()
+                };
+                st.notify_keyspace_event(crate::notify::CLASS_LIST, event, &a[1]);
+                if st.list_len(&a[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
+            match values {
                 None if a.len() == 3 => resp::null_array(out),
                 None => resp::null(out),
                 Some(values) if a.len() == 3 => {
@@ -8157,37 +8966,81 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
             arity(a, a.len() == 4)?;
             st.list_set(&a[1], int_arg(&a[2])?, a[3].clone(), now)
                 .map_err(store_err)?;
+            st.notify_keyspace_event(crate::notify::CLASS_LIST, b"lset", &a[1]);
             resp::simple(out, "OK");
         }
         b"LTRIM" => {
             arity(a, a.len() == 4)?;
+            let old_len = st.list_len(&a[1], now).map_err(store_err)?;
             st.list_trim(&a[1], int_arg(&a[2])?, int_arg(&a[3])?, now)
                 .map_err(store_err)?;
+            let new_len = st.list_len(&a[1], now).map_err(store_err)?;
+            if old_len > 0 {
+                st.notify_keyspace_event(crate::notify::CLASS_LIST, b"ltrim", &a[1]);
+                if new_len == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
             resp::simple(out, "OK");
         }
         b"LREM" => {
             arity(a, a.len() == 4)?;
-            resp::int(
-                out,
-                st.list_rem(&a[1], int_arg(&a[2])?, &a[3], now)
-                    .map_err(store_err)? as i64,
-            );
+            let removed = st
+                .list_rem(&a[1], int_arg(&a[2])?, &a[3], now)
+                .map_err(store_err)?;
+            if removed > 0 {
+                st.notify_keyspace_event(crate::notify::CLASS_LIST, b"lrem", &a[1]);
+                if st.list_len(&a[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
+            resp::int(out, removed as i64);
         }
         b"LMOVE" | b"BLMOVE" => {
             arity(a, a.len() == if name == b"LMOVE" { 5 } else { 6 })?;
             if name == b"BLMOVE" {
                 validate_block_timeout(&a[5])?;
             }
-            match st
+            let source_side = list_side(&a[3])?;
+            let destination_side = list_side(&a[4])?;
+            let destination_created = st.exists(std::slice::from_ref(&a[2]), now) == 0;
+            let value = st
                 .list_move(
                     a[1].clone(),
                     a[2].clone(),
-                    list_side(&a[3])?,
-                    list_side(&a[4])?,
+                    source_side,
+                    destination_side,
                     now,
                 )
-                .map_err(store_err)?
-            {
+                .map_err(store_err)?;
+            if value.is_some() {
+                let push = if destination_side == ListSide::Left {
+                    b"lpush".as_slice()
+                } else {
+                    b"rpush".as_slice()
+                };
+                let pop = if source_side == ListSide::Left {
+                    b"lpop".as_slice()
+                } else {
+                    b"rpop".as_slice()
+                };
+                if a[1] == a[2] {
+                    st.notify_keyspace_event(crate::notify::CLASS_LIST, push, &a[2]);
+                } else {
+                    notify_change(
+                        st,
+                        crate::notify::CLASS_LIST,
+                        push,
+                        &a[2],
+                        destination_created,
+                    );
+                }
+                st.notify_keyspace_event(crate::notify::CLASS_LIST, pop, &a[1]);
+                if a[1] != a[2] && st.list_len(&a[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
+            match value {
                 Some(value) => resp::bulk(out, &value),
                 None => resp::null(out),
             }
@@ -8211,6 +9064,15 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
             }
             match found {
                 Some((key, value)) => {
+                    let event = if side == ListSide::Left {
+                        b"lpop".as_slice()
+                    } else {
+                        b"rpop".as_slice()
+                    };
+                    st.notify_keyspace_event(crate::notify::CLASS_LIST, event, key);
+                    if st.list_len(key, now).map_err(store_err)? == 0 {
+                        notify_deleted_key(st, key);
+                    }
                     resp::array_len(out, 2);
                     resp::bulk(out, key);
                     resp::bulk(out, &value);
@@ -8220,19 +9082,25 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         }
         b"HSET" => {
             arity(a, a.len() >= 4 && a.len() % 2 == 0)?;
+            let created = st.exists(std::slice::from_ref(&a[1]), now) == 0;
             let fields = a[2..]
                 .chunks(2)
                 .map(|pair| (pair[0].clone(), pair[1].clone()))
                 .collect();
-            resp::int(out, st.hset(a[1].clone(), fields, now).map_err(store_err)?);
+            let added = st.hset(a[1].clone(), fields, now).map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_HASH, b"hset", &a[1], created);
+            resp::int(out, added);
         }
         b"HSETNX" => {
             arity(a, a.len() == 4)?;
-            resp::int(
-                out,
-                st.hsetnx(a[1].clone(), a[2].clone(), a[3].clone(), now)
-                    .map_err(store_err)? as i64,
-            );
+            let created = st.exists(std::slice::from_ref(&a[1]), now) == 0;
+            let added = st
+                .hsetnx(a[1].clone(), a[2].clone(), a[3].clone(), now)
+                .map_err(store_err)?;
+            if added {
+                notify_change(st, crate::notify::CLASS_HASH, b"hset", &a[1], created);
+            }
+            resp::int(out, added as i64);
         }
         b"HGET" => {
             arity(a, a.len() == 3)?;
@@ -8255,7 +9123,14 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         }
         b"HDEL" => {
             arity(a, a.len() >= 3)?;
-            resp::int(out, st.hdel(&a[1], &a[2..], now).map_err(store_err)?);
+            let removed = st.hdel(&a[1], &a[2..], now).map_err(store_err)?;
+            if removed > 0 {
+                st.notify_keyspace_event(crate::notify::CLASS_HASH, b"hdel", &a[1]);
+                if st.hlen(&a[1], now).map_err(store_err)? == 0 {
+                    notify_deleted_key(st, &a[1]);
+                }
+            }
+            resp::int(out, removed);
         }
         b"HLEN" => {
             arity(a, a.len() == 2)?;
@@ -8304,17 +9179,26 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         }
         b"HINCRBY" => {
             arity(a, a.len() == 4)?;
-            resp::int(
-                out,
-                st.hincrby(a[1].clone(), a[2].clone(), int_arg(&a[3])?, now)
-                    .map_err(store_err)?,
-            );
+            let created = st.exists(std::slice::from_ref(&a[1]), now) == 0;
+            let value = st
+                .hincrby(a[1].clone(), a[2].clone(), int_arg(&a[3])?, now)
+                .map_err(store_err)?;
+            notify_change(st, crate::notify::CLASS_HASH, b"hincrby", &a[1], created);
+            resp::int(out, value);
         }
         b"HINCRBYFLOAT" => {
             arity(a, a.len() == 4)?;
+            let created = st.exists(std::slice::from_ref(&a[1]), now) == 0;
             let value = st
                 .hincrbyfloat(a[1].clone(), a[2].clone(), float_arg(&a[3])?, now)
                 .map_err(store_err)?;
+            notify_change(
+                st,
+                crate::notify::CLASS_HASH,
+                b"hincrbyfloat",
+                &a[1],
+                created,
+            );
             resp::bulk(out, &value);
         }
         b"EXPIRE" | b"PEXPIRE" => {
@@ -8331,7 +9215,11 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
             } else {
                 now.checked_add(d).ok_or("ERR invalid expire time")?
             };
-            resp::int(out, st.expire_at(&a[1], at, now) as i64);
+            let applied = st.expire_at(&a[1], at, now);
+            if applied && n > 0 {
+                st.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"expire", &a[1]);
+            }
+            resp::int(out, applied as i64);
         }
         b"TTL" | b"PTTL" => {
             arity(a, a.len() == 2)?;
@@ -8347,7 +9235,11 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         }
         b"PERSIST" => {
             arity(a, a.len() == 2)?;
-            resp::int(out, st.persist(&a[1], now) as i64);
+            let changed = st.persist(&a[1], now);
+            if changed {
+                st.notify_keyspace_event(crate::notify::CLASS_GENERIC, b"persist", &a[1]);
+            }
+            resp::int(out, changed as i64);
         }
         b"DBSIZE" => {
             arity(a, a.len() == 1)?;
@@ -8366,7 +9258,7 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
         }
         b"INFO" => {
             let mut s = format!(
-                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\nscan_cursor_bytes:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\n",
+                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\nscan_cursor_bytes:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\nkeyspace_notifications_total:{}\r\n",
                 u8::from(cx.cluster.is_some()),
                 env!("CARGO_PKG_VERSION"),
                 st.shard_count(),
@@ -8376,7 +9268,8 @@ fn dispatch(name: &[u8], a: &[Bytes], cx: &mut Ctx<'_>, out: &mut dyn resp::Repl
                 st.evicted_total(),
                 st.scan_cursor_bytes(),
                 st.len(),
-                st.expired_total()
+                st.expired_total(),
+                st.keyspace_notifications_total()
             );
             s.push_str(&format!(
                 "# Clients\r\nblocked_clients:{}\r\n",

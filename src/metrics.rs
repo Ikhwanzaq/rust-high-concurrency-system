@@ -132,6 +132,12 @@ impl Metrics {
             store.expired_total(),
         );
         put(
+            "keyspace_notifications_total",
+            "counter",
+            "Keyspace notification events generated.",
+            store.keyspace_notifications_total(),
+        );
+        put(
             "client_tracking_disconnects_total",
             "counter",
             "Tracked clients disconnected after overflowing their push queue.",

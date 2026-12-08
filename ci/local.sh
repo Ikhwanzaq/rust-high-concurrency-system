@@ -28,7 +28,7 @@ step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/
 step "release build"; cargo build -q --release --bins --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
 docker_clean() {
-  docker rm -f rhcs-ci rhcs-sets-diff-redis rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-acl-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-strings-diff-redis rhcs-strings-peer rhcs-strings-diff-kvd rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
+  docker rm -f rhcs-ci rhcs-sets-diff-redis rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-notify-diff-redis rhcs-acl-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-strings-diff-redis rhcs-strings-peer rhcs-strings-diff-kvd rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
   docker volume rm -f rhcs-ci-data rhcs-strings-peer-data rhcs-cluster-a-data rhcs-cluster-b-data rhcs-cluster-c-data >/dev/null 2>&1
   true
 }
@@ -119,6 +119,10 @@ wait_for_redis rhcs-stream-diff-redis
 python3 scripts/stream_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16381
 step "stream consumer-group at-least-once TCP test"
 python3 scripts/stream_at_least_once.py --addr 127.0.0.1:16379
+step "Redis 7.4 keyspace notification differential"
+docker run -d --name rhcs-notify-diff-redis -p 127.0.0.1:16389:6379 redis:7.4 >/dev/null
+wait_for_redis rhcs-notify-diff-redis
+python3 scripts/keyspace_notifications_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16389
 step "Redis 7.4 Lua scripting differential"
 docker run -d --name rhcs-lua-diff-redis -p 127.0.0.1:16383:6379 redis:7.4 >/dev/null
 wait_for_redis rhcs-lua-diff-redis
