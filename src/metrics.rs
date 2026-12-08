@@ -8,6 +8,7 @@ use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::Arc;
 
+use crate::introspection::Introspection;
 use crate::persist::PersistStats;
 use crate::store::Store;
 
@@ -24,6 +25,7 @@ pub struct Metrics {
     pub batches_total: AtomicU64,
     pub persist: Arc<PersistStats>,
     pub repl: Arc<crate::replication::ReplStats>,
+    pub introspection: Arc<Introspection>,
 }
 
 impl Metrics {

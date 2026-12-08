@@ -14,6 +14,7 @@ use tokio::sync::{oneshot, Semaphore};
 use tokio::time::timeout;
 
 use crate::cluster::{ClusterState, ClusterViewCache};
+use crate::introspection::{ClientEntry, UnblockReason};
 use crate::journal::{clock, Journal};
 use crate::metrics::Metrics;
 use crate::persist::Persistence;
@@ -52,6 +53,20 @@ pub struct Ctx<'a> {
 pub struct Tally {
     pub commands: u64,
     pub errors: u64,
+    error_prefixes: Vec<String>,
+}
+
+impl Tally {
+    fn record_error(&mut self, error: &str) {
+        self.errors += 1;
+        self.error_prefixes.push(
+            error
+                .split_ascii_whitespace()
+                .next()
+                .unwrap_or("ERR")
+                .to_owned(),
+        );
+    }
 }
 
 struct MultiQueue {
@@ -81,9 +96,19 @@ pub struct ConnectionState<'a> {
     asking: bool,
     read_only: bool,
     cluster_view: ClusterViewCache,
+    client_entry: Option<Arc<ClientEntry>>,
+    entry_user: String,
+    no_evict: bool,
+    close_after_reply: bool,
+    reply_enabled: bool,
+    reply_skip: bool,
 }
 
 static NEXT_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(crate) fn allocate_client_id() -> u64 {
+    NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 thread_local! {
     static LUA_SCRIPT_OFFLOADED: Cell<bool> = const { Cell::new(false) };
@@ -155,7 +180,7 @@ impl<'a> ConnectionState<'a> {
             store,
             acl,
             acl_connection: acl.connection(),
-            client_id: NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed),
+            client_id: allocate_client_id(),
             tracking_owner: true,
             protocol: resp::Protocol::Resp2,
             client_name: None,
@@ -171,6 +196,12 @@ impl<'a> ConnectionState<'a> {
             asking: false,
             read_only: false,
             cluster_view: ClusterViewCache::default(),
+            client_entry: None,
+            entry_user: "default".to_owned(),
+            no_evict: false,
+            close_after_reply: false,
+            reply_enabled: true,
+            reply_skip: false,
         }
     }
 
@@ -184,6 +215,69 @@ impl<'a> ConnectionState<'a> {
 
     pub fn client_id(&self) -> u64 {
         self.client_id
+    }
+
+    pub fn attach_client_entry(&mut self, entry: Arc<ClientEntry>) {
+        self.client_entry = Some(entry);
+    }
+
+    pub fn client_entry(&self) -> Option<&Arc<ClientEntry>> {
+        self.client_entry.as_ref()
+    }
+
+    pub fn kill_receiver(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.client_entry
+            .as_ref()
+            .map(|entry| entry.kill.subscribe())
+    }
+
+    pub fn unblock_receiver(&self) -> Option<tokio::sync::watch::Receiver<UnblockReason>> {
+        self.client_entry
+            .as_ref()
+            .map(|entry| entry.unblock.subscribe())
+    }
+
+    pub fn mark_client_command(&mut self, id: Option<usize>, command: &[u8], started: Instant) {
+        let Some(entry) = self.client_entry.as_ref() else {
+            return;
+        };
+        entry.mark_command(id, command, started);
+    }
+
+    pub fn sync_client_state(&mut self, subscriptions: (usize, usize)) {
+        let Some(entry) = self.client_entry.as_ref() else {
+            return;
+        };
+        let user = crate::acl::Acl::username(&self.acl_connection);
+        if self.entry_user != user {
+            self.entry_user = user.to_owned();
+            entry.set_user(self.entry_user.clone());
+        }
+        entry.sync_state(crate::introspection::ClientStateUpdate {
+            multi_count: self.multi.as_ref().map(|multi| multi.commands.len()),
+            watch_count: self.watches.len(),
+            sub: subscriptions.0,
+            psub: subscriptions.1,
+            ssub: 0,
+            tracking: self.tracking_enabled,
+            no_evict: self.no_evict,
+            readonly: self.read_only,
+            resp3: self.protocol == resp::Protocol::Resp3,
+        });
+    }
+
+    pub fn set_client_role_flag(&self, flag: Option<char>) {
+        if let Some(entry) = &self.client_entry {
+            entry.set_role_flag(flag);
+        }
+    }
+
+    pub fn reply_enabled(&self) -> bool {
+        self.reply_enabled
+    }
+
+    pub fn consume_reply_skip(&mut self) -> bool {
+        std::mem::take(&mut self.reply_skip)
     }
 
     pub fn take_tracking_receivers(
@@ -254,12 +348,79 @@ pub fn execute(
     tally: &mut Tally,
     state: &mut ConnectionState<'_>,
 ) -> Outcome {
+    tally.error_prefixes.clear();
+    let started = Instant::now();
+    let errors_before = tally.errors;
+    let mut command_name = [0u8; 64];
+    let command_len = command_identity(args, &mut command_name);
+    let command = &command_name[..command_len];
+    let command_id = crate::introspection::Introspection::command_id(command);
+    state.mark_client_command(command_id, command, started);
+
+    let mut outcome = execute_inner(args, cx, out, tally, state);
+
+    let failed = tally.errors > errors_before;
+    let usec = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    cx.metrics
+        .introspection
+        .record_command(crate::introspection::CommandRecord {
+            id: command_id,
+            usec,
+            failed,
+            rejected: false,
+            error_prefixes: &tally.error_prefixes,
+            args,
+            entry: state.client_entry().map(Arc::as_ref),
+        });
+    tally.error_prefixes.clear();
+    state.sync_client_state(cx.session.subscription_counts());
+    if std::mem::take(&mut state.close_after_reply) {
+        outcome = Outcome::Close;
+    }
+    outcome
+}
+
+fn command_identity(args: &[Bytes], buffer: &mut [u8; 64]) -> usize {
+    let Some(name) = args.first() else {
+        return 0;
+    };
+    if name.len() > 32 {
+        return 0;
+    }
+    buffer[..name.len()].copy_from_slice(name);
+    buffer[..name.len()].make_ascii_uppercase();
+    let mut len = name.len();
+    let compound =
+        &buffer[..len] == b"CLIENT" || &buffer[..len] == b"CONFIG" || &buffer[..len] == b"SLOWLOG";
+    if compound {
+        if let Some(subcommand) = args.get(1) {
+            if subcommand.len() + len + 1 > buffer.len() {
+                return 0;
+            }
+            buffer[len] = b'|';
+            let start = len + 1;
+            buffer[start..start + subcommand.len()].copy_from_slice(subcommand);
+            buffer[start..start + subcommand.len()].make_ascii_uppercase();
+            len = start + subcommand.len();
+        }
+    }
+    len
+}
+
+fn execute_inner(
+    args: &[Bytes],
+    cx: &mut Ctx<'_>,
+    out: &mut dyn resp::ReplyOutput,
+    tally: &mut Tally,
+    state: &mut ConnectionState<'_>,
+) -> Outcome {
     tally.commands += 1;
     let profile_seq = LUA_PROFILE_SAMPLE.with(Cell::get);
     let execute_started = profile_seq.map(|_| Instant::now());
     if args.is_empty() {
-        tally.errors += 1;
-        resp::error(out, "ERR Protocol error: empty command");
+        let error = "ERR Protocol error: empty command";
+        tally.record_error(error);
+        resp::error(out, error);
         return Outcome::Continue;
     }
     let mut name = [0u8; 16];
@@ -286,7 +447,7 @@ pub fn execute(
             if let Some(multi) = state.multi.as_mut() {
                 multi.dirty = true;
             }
-            tally.errors += 1;
+            tally.record_error(&error);
             resp::error(out, &error);
             return Outcome::Continue;
         }
@@ -302,8 +463,9 @@ pub fn execute(
                 if let (Some(slot), Some(multi)) = (slot, state.multi.as_mut()) {
                     if multi.slot.is_some_and(|queued| queued != slot) {
                         multi.dirty = true;
-                        tally.errors += 1;
-                        resp::error(out, "CROSSSLOT Keys in request don't hash to the same slot");
+                        let error = "CROSSSLOT Keys in request don't hash to the same slot";
+                        tally.record_error(error);
+                        resp::error(out, error);
                         return Outcome::Continue;
                     }
                     multi.slot = Some(slot);
@@ -313,7 +475,7 @@ pub fn execute(
                 if let Some(multi) = state.multi.as_mut() {
                     multi.dirty = true;
                 }
-                tally.errors += 1;
+                tally.record_error(&error);
                 resp::error(out, &error);
                 return Outcome::Continue;
             }
@@ -330,8 +492,9 @@ pub fn execute(
             match cx.store.try_write_permit(&keys) {
                 Ok(permit) => Some(permit),
                 Err(error) => {
-                    tally.errors += 1;
-                    resp::error(out, &store_err(error));
+                    let error = store_err(error);
+                    tally.record_error(&error);
+                    resp::error(out, &error);
                     return Outcome::Continue;
                 }
             }
@@ -468,7 +631,8 @@ pub fn execute(
                 }
             }
             b"HELLO" => hello_command(args, cx, out, state),
-            b"CLIENT" => client_command(args, out, state),
+            b"CLIENT" => client_command(args, cx, out, state),
+            b"SLOWLOG" => slowlog_command(args, cx, out),
             b"RESET" => {
                 arity(args, args.len() == 1)?;
                 state.clear_watches();
@@ -535,7 +699,7 @@ pub fn execute(
         }
     }
     if let Err(e) = r {
-        tally.errors += 1;
+        tally.record_error(&e);
         resp::error(out, &e);
     }
     if let (Some(seq), Some(started)) = (profile_seq, execute_started) {
@@ -636,6 +800,7 @@ fn hello_command(
 
 fn client_command(
     args: &[Bytes],
+    cx: &Ctx<'_>,
     out: &mut dyn resp::ReplyOutput,
     state: &mut ConnectionState<'_>,
 ) -> R {
@@ -665,8 +830,113 @@ fn client_command(
             if args[2].is_empty() {
                 return Err("ERR Client names cannot be empty".into());
             }
-            state.client_name = Some(String::from_utf8_lossy(&args[2]).into_owned());
+            let name = String::from_utf8_lossy(&args[2]).into_owned();
+            state.client_name = Some(name.clone());
+            if let Some(entry) = state.client_entry() {
+                entry.set_name(Some(name));
+            }
             resp::simple(out, "OK");
+        }
+        b"LIST" => {
+            let (type_filter, ids) = parse_client_list_options(args)?;
+            let mut clients = cx.metrics.introspection.clients();
+            clients.sort_unstable_by_key(|entry| entry.id);
+            let mut output = String::new();
+            for entry in clients {
+                if !ids.is_empty() && !ids.contains(&entry.id) {
+                    continue;
+                }
+                let snapshot = entry.snapshot();
+                if type_filter.is_some_and(|kind| !client_matches_type(&entry, &snapshot, kind)) {
+                    continue;
+                }
+                output.push_str(&format_client_info(&entry, &snapshot));
+                output.push('\n');
+            }
+            resp::bulk(out, output.as_bytes());
+        }
+        b"INFO" => {
+            arity(args, args.len() == 2)?;
+            let entry = state
+                .client_entry()
+                .cloned()
+                .ok_or_else(|| "ERR client is not registered".to_owned())?;
+            let snapshot = entry.snapshot();
+            let output = format_client_info(&entry, &snapshot);
+            resp::bulk(out, output.as_bytes());
+        }
+        b"KILL" => client_kill(args, cx, state, out)?,
+        b"SETINFO" => client_setinfo(args, state, out)?,
+        b"NO-EVICT" => {
+            arity(args, args.len() == 3)?;
+            state.no_evict = if args[2].eq_ignore_ascii_case(b"ON") {
+                true
+            } else if args[2].eq_ignore_ascii_case(b"OFF") {
+                false
+            } else {
+                return Err("ERR CLIENT NO-EVICT should be 'ON' or 'OFF'".into());
+            };
+            resp::simple(out, "OK");
+        }
+        b"PAUSE" => {
+            arity(args, args.len() == 3 || args.len() == 4)?;
+            let timeout = int_arg(&args[2])?;
+            if timeout < 0 {
+                return Err("ERR timeout is negative".into());
+            }
+            let mode = if args.len() == 3 || args[3].eq_ignore_ascii_case(b"ALL") {
+                crate::introspection::PauseMode::All
+            } else if args[3].eq_ignore_ascii_case(b"WRITE") {
+                crate::introspection::PauseMode::Write
+            } else {
+                return Err("ERR CLIENT PAUSE mode must be WRITE or ALL".into());
+            };
+            cx.metrics
+                .introspection
+                .set_pause(Duration::from_millis(timeout as u64), mode);
+            resp::simple(out, "OK");
+        }
+        b"UNPAUSE" => {
+            arity(args, args.len() == 2)?;
+            cx.metrics.introspection.unpause();
+            resp::simple(out, "OK");
+        }
+        b"REPLY" => {
+            arity(args, args.len() == 3)?;
+            if args[2].eq_ignore_ascii_case(b"ON") {
+                state.reply_enabled = true;
+                state.reply_skip = false;
+            } else if args[2].eq_ignore_ascii_case(b"OFF") {
+                state.reply_enabled = false;
+                state.reply_skip = false;
+            } else if args[2].eq_ignore_ascii_case(b"SKIP") {
+                state.reply_skip = true;
+            } else {
+                return Err("ERR syntax error".into());
+            }
+            resp::simple(out, "OK");
+        }
+        b"UNBLOCK" => {
+            arity(args, args.len() == 3 || args.len() == 4)?;
+            let id = u64::try_from(int_arg(&args[2])?).ok();
+            let reason = if args.len() == 3 || args[3].eq_ignore_ascii_case(b"TIMEOUT") {
+                UnblockReason::Timeout
+            } else if args[3].eq_ignore_ascii_case(b"ERROR") {
+                UnblockReason::Error
+            } else {
+                return Err("ERR CLIENT UNBLOCK reason should be TIMEOUT or ERROR".into());
+            };
+            let unblocked = id.is_some_and(|id| {
+                cx.metrics
+                    .introspection
+                    .client(id)
+                    .is_some_and(|entry| entry.unblock(reason))
+            });
+            resp::int(out, i64::from(unblocked));
+        }
+        b"HELP" => {
+            arity(args, args.len() == 2)?;
+            emit_client_help(out);
         }
         b"TRACKING" => client_tracking(args, out, state)?,
         b"CACHING" => {
@@ -720,9 +990,340 @@ fn client_command(
                 resp::bulk(out, prefix);
             }
         }
-        _ => return Err("ERR unknown subcommand or wrong number of arguments for 'client'".into()),
+        b"NO-TOUCH" => return Err("ERR unknown subcommand 'NO-TOUCH'. Try CLIENT HELP.".into()),
+        _ => {
+            let subcommand = String::from_utf8_lossy(args.get(1).map_or(&[][..], AsRef::as_ref));
+            return Err(format!(
+                "ERR unknown subcommand '{subcommand}'. Try CLIENT HELP."
+            ));
+        }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ClientType {
+    Normal,
+    Master,
+    Replica,
+    PubSub,
+}
+
+fn parse_client_type(value: &[u8]) -> Result<ClientType, String> {
+    if value.eq_ignore_ascii_case(b"NORMAL") {
+        Ok(ClientType::Normal)
+    } else if value.eq_ignore_ascii_case(b"MASTER") {
+        Ok(ClientType::Master)
+    } else if value.eq_ignore_ascii_case(b"REPLICA") {
+        Ok(ClientType::Replica)
+    } else if value.eq_ignore_ascii_case(b"PUBSUB") {
+        Ok(ClientType::PubSub)
+    } else {
+        Err(format!(
+            "ERR Unknown client type '{}'",
+            String::from_utf8_lossy(value)
+        ))
+    }
+}
+
+fn client_matches_type(
+    _: &ClientEntry,
+    snapshot: &crate::introspection::ClientSnapshot,
+    kind: ClientType,
+) -> bool {
+    match kind {
+        ClientType::Normal => snapshot.role_flag.is_none() && !snapshot.flags.starts_with('P'),
+        ClientType::Master => snapshot.role_flag == Some('M'),
+        ClientType::Replica => snapshot.role_flag == Some('S'),
+        ClientType::PubSub => snapshot.sub + snapshot.psub + snapshot.ssub > 0,
+    }
+}
+
+fn parse_client_list_options(
+    args: &[Bytes],
+) -> Result<(Option<ClientType>, std::collections::HashSet<u64>), String> {
+    let mut type_filter = None;
+    let mut ids = std::collections::HashSet::new();
+    let mut index = 2;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"TYPE") {
+            let value = args.get(index + 1).ok_or("ERR syntax error")?;
+            if type_filter.is_some() {
+                return Err("ERR syntax error".into());
+            }
+            type_filter = Some(parse_client_type(value)?);
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"ID") {
+            index += 1;
+            let start = index;
+            while index < args.len()
+                && !args[index].eq_ignore_ascii_case(b"TYPE")
+                && !args[index].eq_ignore_ascii_case(b"ID")
+            {
+                let id =
+                    u64::try_from(int_arg(&args[index])?).map_err(|_| "ERR Invalid client ID")?;
+                ids.insert(id);
+                index += 1;
+            }
+            if start == index {
+                return Err("ERR syntax error".into());
+            }
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    Ok((type_filter, ids))
+}
+
+fn format_client_info(
+    entry: &ClientEntry,
+    snapshot: &crate::introspection::ClientSnapshot,
+) -> String {
+    let age = entry.connected_at.elapsed().as_secs();
+    let idle = snapshot
+        .last_command_at
+        .map_or(age, |last| last.elapsed().as_secs());
+    format!(
+        "id={} addr={} laddr={} fd={} name={} age={} idle={} flags={} db={} sub={} psub={} ssub={} multi={} watch={} qbuf=0 qbuf-free=0 argv-mem=0 multi-mem=0 rbs=0 rbp=0 obl=0 oll=0 omem=0 tot-mem=0 events=r cmd={} user={} redir={} resp={} lib-name={} lib-ver={}",
+        entry.id,
+        entry.addr,
+        entry.laddr,
+        entry.fd,
+        snapshot.name.as_deref().unwrap_or(""),
+        age,
+        idle,
+        snapshot.flags,
+        snapshot.db,
+        snapshot.sub,
+        snapshot.psub,
+        snapshot.ssub,
+        if snapshot.multi == usize::MAX {
+            -1
+        } else {
+            snapshot.multi as i64
+        },
+        snapshot.watch,
+        snapshot.cmd,
+        snapshot.user,
+        snapshot.redir,
+        snapshot.resp,
+        snapshot.lib_name.as_deref().unwrap_or(""),
+        snapshot.lib_ver.as_deref().unwrap_or("")
+    )
+}
+
+fn client_kill(
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    state: &mut ConnectionState<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    arity(args, args.len() >= 3)?;
+    if args.len() == 3 {
+        let address = &args[2];
+        let client = cx
+            .metrics
+            .introspection
+            .clients()
+            .into_iter()
+            .find(|entry| entry.addr.as_bytes() == address.as_ref())
+            .ok_or("ERR No such client")?;
+        if client.id == state.client_id() {
+            state.close_after_reply = true;
+        } else {
+            client.kill();
+        }
+        resp::simple(out, "OK");
+        return Ok(());
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut addr = None;
+    let mut laddr = None;
+    let mut user = None;
+    let mut type_filter = None;
+    let mut max_age = None;
+    let mut skip_self = true;
+    let mut index = 2;
+    while index < args.len() {
+        let option = args[index].to_ascii_uppercase();
+        index += 1;
+        let value = args.get(index).ok_or("ERR syntax error")?;
+        index += 1;
+        match option.as_slice() {
+            b"ID" => {
+                let id = u64::try_from(int_arg(value)?).map_err(|_| "ERR Invalid client ID")?;
+                ids.insert(id);
+            }
+            b"ADDR" => addr = Some(value.clone()),
+            b"LADDR" => laddr = Some(value.clone()),
+            b"USER" => user = Some(value.clone()),
+            b"SKIPME" => {
+                skip_self = if value.eq_ignore_ascii_case(b"YES") {
+                    true
+                } else if value.eq_ignore_ascii_case(b"NO") {
+                    false
+                } else {
+                    return Err("ERR SKIPME options can be 'YES' or 'NO'".into());
+                };
+            }
+            b"TYPE" => type_filter = Some(parse_client_type(value)?),
+            b"MAXAGE" => {
+                let age = int_arg(value)?;
+                if age < 0 {
+                    return Err("ERR Invalid maxage value".into());
+                }
+                max_age = Some(age as u64);
+            }
+            _ => return Err("ERR syntax error".into()),
+        }
+    }
+    let now = Instant::now();
+    let current_id = state.client_id();
+    let killed = cx
+        .metrics
+        .introspection
+        .clients()
+        .into_iter()
+        .filter(|entry| {
+            if skip_self && entry.id == current_id {
+                return false;
+            }
+            if !ids.is_empty() && !ids.contains(&entry.id) {
+                return false;
+            }
+            if addr
+                .as_ref()
+                .is_some_and(|value| value.as_ref() != entry.addr.as_bytes())
+            {
+                return false;
+            }
+            if laddr
+                .as_ref()
+                .is_some_and(|value| value.as_ref() != entry.laddr.as_bytes())
+            {
+                return false;
+            }
+            let snapshot = entry.snapshot();
+            if user
+                .as_ref()
+                .is_some_and(|value| value.as_ref() != snapshot.user.as_bytes())
+            {
+                return false;
+            }
+            if type_filter.is_some_and(|kind| !client_matches_type(entry, &snapshot, kind)) {
+                return false;
+            }
+            if max_age.is_some_and(|age| now.duration_since(entry.connected_at).as_secs() < age) {
+                return false;
+            }
+            true
+        })
+        .collect::<Vec<_>>();
+    for entry in &killed {
+        if entry.id == current_id {
+            state.close_after_reply = true;
+        } else {
+            entry.kill();
+        }
+    }
+    resp::int(out, killed.len() as i64);
+    Ok(())
+}
+
+fn client_setinfo(
+    args: &[Bytes],
+    state: &ConnectionState<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    arity(args, args.len() == 4)?;
+    let option = args[2].to_ascii_uppercase();
+    if !matches!(option.as_slice(), b"LIB-NAME" | b"LIB-VER") {
+        return Err(format!(
+            "ERR Unrecognized option '{}'",
+            String::from_utf8_lossy(&args[2])
+        ));
+    }
+    if args[3].iter().any(|byte| !byte.is_ascii_graphic()) {
+        return Err(format!(
+            "ERR {} cannot contain spaces, newlines or special characters.",
+            String::from_utf8_lossy(&args[2]).to_ascii_uppercase()
+        ));
+    }
+    let value = String::from_utf8_lossy(&args[3]).into_owned();
+    if let Some(entry) = state.client_entry() {
+        if option == b"LIB-NAME" {
+            entry.set_library(Some(value), None);
+        } else {
+            entry.set_library(None, Some(value));
+        }
+    }
+    resp::simple(out, "OK");
+    Ok(())
+}
+
+fn emit_client_help(out: &mut dyn resp::ReplyOutput) {
+    const HELP: &[&str] = &[
+        "CLIENT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+        "CACHING (YES|NO)",
+        "    Enable/disable tracking of the keys for next command in OPTIN/OPTOUT modes.",
+        "GETREDIR",
+        "    Return the client ID we are redirecting to when tracking is enabled.",
+        "GETNAME",
+        "    Return the name of the current connection.",
+        "ID",
+        "    Return the ID of the current connection.",
+        "INFO",
+        "    Return information about the current client connection.",
+        "KILL <ip:port>",
+        "    Kill connection made from <ip:port>.",
+        "KILL <option> <value> [<option> <value> [...]]",
+        "    Kill connections. Options are:",
+        "    * ADDR (<ip:port>|<unixsocket>:0)",
+        "      Kill connections made from the specified address",
+        "    * LADDR (<ip:port>|<unixsocket>:0)",
+        "      Kill connections made to specified local address",
+        "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+        "      Kill connections by type.",
+        "    * USER <username>",
+        "      Kill connections authenticated by <username>.",
+        "    * SKIPME (YES|NO)",
+        "      Skip killing current connection (default: yes).",
+        "    * ID <client-id>",
+        "      Kill connections by client id.",
+        "    * MAXAGE <maxage>",
+        "      Kill connections older than the specified age.",
+        "LIST [options ...]",
+        "    Return information about client connections. Options:",
+        "    * TYPE (NORMAL|MASTER|REPLICA|PUBSUB)",
+        "      Return clients of specified type.",
+        "UNPAUSE",
+        "    Stop the current client pause, resuming traffic.",
+        "PAUSE <timeout> [WRITE|ALL]",
+        "    Suspend all, or just write, clients for <timeout> milliseconds.",
+        "REPLY (ON|OFF|SKIP)",
+        "    Control the replies sent to the current connection.",
+        "SETNAME <name>",
+        "    Assign the name <name> to the current connection.",
+        "SETINFO <option> <value>",
+        "    Set client meta attr. Options are:",
+        "    * LIB-NAME: the client lib name.",
+        "    * LIB-VER: the client lib version.",
+        "UNBLOCK <clientid> [TIMEOUT|ERROR]",
+        "    Unblock the specified blocked client.",
+        "TRACKING (ON|OFF) [REDIRECT <id>] [BCAST] [PREFIX <prefix> [...]]",
+        "         [OPTIN] [OPTOUT] [NOLOOP]",
+        "    Control server assisted client side caching.",
+        "TRACKINGINFO",
+        "    Report tracking status for the current connection.",
+        "NO-EVICT (ON|OFF)",
+        "    Protect current client connection from eviction.",
+        "HELP",
+        "    Print this help.",
+    ];
+    resp::array_len(out, HELP.len());
+    for line in HELP {
+        resp::bulk(out, line.as_bytes());
+    }
 }
 
 fn client_tracking(
@@ -898,8 +1499,9 @@ pub async fn execute_script_offloaded(
         ));
     })) {
         tally.commands += 1;
-        tally.errors += 1;
-        resp::error(out, "ERR Lua script worker failed");
+        let error = "ERR Lua script worker failed";
+        tally.record_error(error);
+        resp::error(out, error);
         return Outcome::Continue;
     }
     match rx.await {
@@ -909,12 +1511,14 @@ pub async fn execute_script_offloaded(
             out.buffer().extend_from_slice(&reply);
             tally.commands += worker_tally.commands;
             tally.errors += worker_tally.errors;
+            tally.error_prefixes.extend(worker_tally.error_prefixes);
             outcome
         }
         Err(_) => {
             tally.commands += 1;
-            tally.errors += 1;
-            resp::error(out, "ERR Lua script worker failed");
+            let error = "ERR Lua script worker failed";
+            tally.record_error(error);
+            resp::error(out, error);
             Outcome::Continue
         }
     }
@@ -1134,7 +1738,7 @@ pub fn authorize_acl(
         return Ok(());
     };
     let normalized = name.to_ascii_uppercase();
-    let command = String::from_utf8_lossy(&normalized).to_ascii_lowercase();
+    let command = acl_command_name(&normalized, args);
     if command == "auth" || command == "reset" {
         return Ok(());
     }
@@ -1164,6 +1768,19 @@ pub fn authorize_acl(
             .authorize_channels(&mut state.acl_connection, &channels)?;
     }
     Ok(())
+}
+
+fn acl_command_name(name: &[u8], args: &[Bytes]) -> String {
+    let command = String::from_utf8_lossy(name).to_ascii_lowercase();
+    if matches!(name, b"CLIENT" | b"CONFIG" | b"SLOWLOG") {
+        if let Some(subcommand) = args.get(1) {
+            return format!(
+                "{command}|{}",
+                String::from_utf8_lossy(subcommand).to_ascii_lowercase()
+            );
+        }
+    }
+    command
 }
 
 fn cluster_command_slot(
@@ -3059,7 +3676,65 @@ fn execute_zmpop(
     Ok(())
 }
 
+struct BlockedClientGuard(Option<Arc<ClientEntry>>);
+
+impl BlockedClientGuard {
+    fn new(entry: Option<Arc<ClientEntry>>) -> BlockedClientGuard {
+        if let Some(entry) = &entry {
+            entry.set_blocked(true);
+        }
+        BlockedClientGuard(entry)
+    }
+}
+
+impl Drop for BlockedClientGuard {
+    fn drop(&mut self) {
+        if let Some(entry) = &self.0 {
+            entry.set_blocked(false);
+        }
+    }
+}
+
 pub async fn execute_blocking(
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    out: &mut dyn resp::ReplyOutput,
+    tally: &mut Tally,
+    state: &mut ConnectionState<'_>,
+) {
+    tally.error_prefixes.clear();
+    let started = Instant::now();
+    let errors_before = tally.errors;
+    let mut command_name = [0u8; 64];
+    let command_len = command_identity(args, &mut command_name);
+    let command = &command_name[..command_len];
+    let command_id = crate::introspection::Introspection::command_id(command);
+    state.mark_client_command(command_id, command, started);
+    state.sync_client_state(cx.session.subscription_counts());
+    let entry = state.client_entry().cloned();
+    let blocked =
+        (!command.eq_ignore_ascii_case(b"MIGRATE")).then(|| BlockedClientGuard::new(entry.clone()));
+    execute_blocking_inner(args, cx, out, tally, state).await;
+    drop(blocked);
+    let failed = tally.errors > errors_before;
+    let usec = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    cx.metrics
+        .introspection
+        .record_command(crate::introspection::CommandRecord {
+            id: command_id,
+            usec,
+            failed,
+            rejected: false,
+            error_prefixes: &tally.error_prefixes,
+            args,
+            entry: entry.as_deref(),
+        });
+    tally.error_prefixes.clear();
+    state.mark_client_command(command_id, command, started);
+    state.sync_client_state(cx.session.subscription_counts());
+}
+
+async fn execute_blocking_inner(
     args: &[Bytes],
     cx: &Ctx<'_>,
     out: &mut dyn resp::ReplyOutput,
@@ -3069,6 +3744,7 @@ pub async fn execute_blocking(
     tally.commands += 1;
     let track_read = state.should_track_command(args);
     let asking = std::mem::replace(&mut state.asking, false);
+    let mut unblock = state.unblock_receiver();
     let result = async {
         let name = args.first().ok_or("ERR Protocol error: empty command")?;
         let normalized = name.to_ascii_uppercase();
@@ -3092,7 +3768,16 @@ pub async fn execute_blocking(
             let future = cx
                 .store
                 .blocking_lmpop_with_deleted(keys, side, count, timeout);
-            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+            match await_blocking(
+                cx,
+                &normalized,
+                args,
+                &mut state.cluster_view,
+                future,
+                unblock.as_mut(),
+            )
+            .await?
+            {
                 Some((key, values, deleted)) => {
                     let event = if side == ListSide::Left {
                         b"lpop".as_slice()
@@ -3118,7 +3803,16 @@ pub async fn execute_blocking(
             let future =
                 cx.store
                     .blocking_zmpop_with_deleted(keys, side == ListSide::Left, count, timeout);
-            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+            match await_blocking(
+                cx,
+                &normalized,
+                args,
+                &mut state.cluster_view,
+                future,
+                unblock.as_mut(),
+            )
+            .await?
+            {
                 Some((key, values, deleted)) => {
                     let event = if side == ListSide::Left {
                         b"zpopmin".as_slice()
@@ -3145,7 +3839,16 @@ pub async fn execute_blocking(
                 name.eq_ignore_ascii_case(b"BZPOPMIN"),
                 timeout,
             );
-            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+            match await_blocking(
+                cx,
+                &normalized,
+                args,
+                &mut state.cluster_view,
+                future,
+                unblock.as_mut(),
+            )
+            .await?
+            {
                 Some((key, member, score, deleted)) => {
                     let event = if name.eq_ignore_ascii_case(b"BZPOPMIN") {
                         b"zpopmin".as_slice()
@@ -3174,7 +3877,16 @@ pub async fn execute_blocking(
             };
             let keys = args[1..args.len() - 1].to_vec();
             let future = cx.store.blocking_pop_with_deleted(keys, side, timeout);
-            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+            match await_blocking(
+                cx,
+                &normalized,
+                args,
+                &mut state.cluster_view,
+                future,
+                unblock.as_mut(),
+            )
+            .await?
+            {
                 Some((key, value, deleted)) => {
                     let event = if side == ListSide::Left {
                         b"lpop".as_slice()
@@ -3210,7 +3922,16 @@ pub async fn execute_blocking(
                 })
                 .collect::<Result<Vec<_>, String>>()?;
             let future = cx.store.blocking_stream_read(streams, count, timeout);
-            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+            match await_blocking(
+                cx,
+                &normalized,
+                args,
+                &mut state.cluster_view,
+                future,
+                unblock.as_mut(),
+            )
+            .await?
+            {
                 Some(entries) => emit_blocked_stream_read(out, &entries),
                 None => resp::null_array(out),
             }
@@ -3246,7 +3967,15 @@ pub async fn execute_blocking(
                     noack,
                     timeout,
                 );
-                match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await?
+                match await_blocking(
+                    cx,
+                    &normalized,
+                    args,
+                    &mut state.cluster_view,
+                    future,
+                    unblock.as_mut(),
+                )
+                .await?
                 {
                     Some(entries) => emit_blocked_stream_read(out, &entries),
                     None => resp::null_array(out),
@@ -3278,7 +4007,16 @@ pub async fn execute_blocking(
                 destination_side,
                 timeout,
             );
-            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+            match await_blocking(
+                cx,
+                &normalized,
+                args,
+                &mut state.cluster_view,
+                future,
+                unblock.as_mut(),
+            )
+            .await?
+            {
                 Some((value, destination_created, source_deleted)) => {
                     let push = if destination_side == ListSide::Left {
                         b"lpush".as_slice()
@@ -3318,7 +4056,7 @@ pub async fn execute_blocking(
     }
     .await;
     if let Err(error) = result {
-        tally.errors += 1;
+        tally.record_error(&error);
         resp::error(out, &error);
     }
 }
@@ -3329,9 +4067,10 @@ async fn await_blocking<T, F>(
     args: &[Bytes],
     cache: &mut ClusterViewCache,
     future: F,
-) -> Result<T, String>
+    unblock: Option<&mut tokio::sync::watch::Receiver<UnblockReason>>,
+) -> Result<Option<T>, String>
 where
-    F: Future<Output = Result<T, StoreError>>,
+    F: Future<Output = Result<Option<T>, StoreError>>,
 {
     let map_error = |error| {
         if name == b"XREADGROUP" && matches!(&error, StoreError::NoSuchKey | StoreError::NoGroup) {
@@ -3342,14 +4081,54 @@ where
         }
         store_err(error)
     };
+    let mut unblock = unblock;
+    if let Some(receiver) = unblock.as_mut() {
+        match *receiver.borrow_and_update() {
+            UnblockReason::Timeout => return Ok(None),
+            UnblockReason::Error => {
+                return Err("UNBLOCKED client unblocked via CLIENT UNBLOCK".into())
+            }
+            UnblockReason::None => {}
+        }
+    }
     let Some(cluster) = cx.cluster else {
+        if let Some(receiver) = unblock.as_mut() {
+            return tokio::select! {
+                result = future => result.map_err(map_error),
+                reason = receiver.changed() => {
+                    if reason.is_err() {
+                        return Ok(None);
+                    }
+                    match *receiver.borrow_and_update() {
+                        UnblockReason::Timeout => Ok(None),
+                        UnblockReason::Error => Err("UNBLOCKED client unblocked via CLIENT UNBLOCK".into()),
+                        UnblockReason::None => Ok(None),
+                    }
+                }
+            };
+        }
         return future.await.map_err(map_error);
     };
     let mut revision = cluster.subscribe();
     tokio::pin!(future);
     loop {
+        let unblock_changed = async {
+            match unblock.as_mut() {
+                Some(receiver) => {
+                    let _ = receiver.changed().await;
+                    *receiver.borrow_and_update()
+                }
+                None => std::future::pending().await,
+            }
+        };
+        tokio::pin!(unblock_changed);
         tokio::select! {
             result = &mut future => return result.map_err(map_error),
+            reason = &mut unblock_changed => match reason {
+                UnblockReason::Timeout => return Ok(None),
+                UnblockReason::Error => return Err("UNBLOCKED client unblocked via CLIENT UNBLOCK".into()),
+                UnblockReason::None => {},
+            },
             changed = revision.changed() => {
                 if changed.is_err() {
                     continue;
@@ -6381,7 +7160,8 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
             Ok(())
         }
         b"DBSIZE" | b"FLUSHALL" | b"FLUSHDB" | b"LASTSAVE" => arity(a, a.len() == 1),
-        b"INFO" => arity(a, a.len() <= 2),
+        b"INFO" => arity(a, true),
+        b"SLOWLOG" => arity(a, a.len() >= 2),
         b"DEBUG" => {
             arity(a, a.len() == 2 && a[1].eq_ignore_ascii_case(b"DIGEST"))?;
             Ok(())
@@ -7048,7 +7828,7 @@ fn exec_transaction(
         {
             let mut writer = resp::ProtocolWriter::new(&mut reply, out.protocol());
             if let Err(error) = execute_txn_command(&name, args, cx, &mut txn, &mut writer) {
-                tally.errors += 1;
+                tally.record_error(&error);
                 resp::error(&mut writer, &error);
             }
         }
@@ -9849,47 +10629,7 @@ fn execute_txn_command_inner(
             resp::simple(out, "OK");
         }
         b"SELECT" => resp::simple(out, "OK"),
-        b"INFO" => {
-            let mut info = format!(
-                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\nscan_cursor_bytes:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\nkeyspace_notifications_total:{}\r\n",
-                u8::from(cx.cluster.is_some()),
-                env!("CARGO_PKG_VERSION"),
-                st.shard_count(),
-                txn.used_memory(),
-                st.maxmemory(),
-                st.eviction_policy(),
-                st.evicted_total(),
-                st.scan_cursor_bytes(),
-                txn.len(),
-                st.expired_total(),
-                st.keyspace_notifications_total()
-            );
-            info.push_str(&format!(
-                "# Clients\r\nblocked_clients:{}\r\n",
-                st.blocked_clients()
-            ));
-            if let Some(persist) = cx.persist {
-                let config = persist.config();
-                info.push_str(&format!(
-                    "# Persistence\r\naof_enabled:{}\r\nappendfsync:{}\r\ndir:{}\r\n",
-                    u8::from(config.appendonly),
-                    config.fsync.as_str(),
-                    config.dir.display()
-                ));
-            }
-            info.push_str(&cx.repl.info(cx.journal.offset()));
-            info.push_str("# Metrics\r\n");
-            for line in cx
-                .metrics
-                .render_with_keyspace(st, txn.len(), txn.used_memory())
-                .lines()
-                .filter(|line| !line.starts_with('#'))
-            {
-                info.push_str(&line.replacen(' ', ":", 1));
-                info.push_str("\r\n");
-            }
-            resp::bulk(out, info.as_bytes());
-        }
+        b"INFO" => info_command(a, cx, out)?,
         b"DEBUG" => {
             let (keys, digest) = txn.digest();
             resp::simple(out, &format!("{keys}:{digest:016x}"));
@@ -9901,6 +10641,7 @@ fn execute_txn_command_inner(
                 .last_save_unix
                 .load(std::sync::atomic::Ordering::Relaxed) as i64,
         ),
+        b"SLOWLOG" => slowlog_command(a, cx, out)?,
         b"COMMAND" => command_command(a, out)?,
         b"CONFIG" => config_command(a, cx, out)?,
         _ => return Err("ERR command is not supported in MULTI".into()),
@@ -10172,71 +10913,581 @@ fn append_reply(out: &mut dyn resp::ReplyOutput, reply: resp::Reply) {
 }
 
 fn config_command(args: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOutput) -> R {
-    if args
-        .get(1)
-        .is_some_and(|subcommand| subcommand.eq_ignore_ascii_case(b"SET"))
-    {
-        arity(args, args.len() == 4)?;
-        if !args[2].eq_ignore_ascii_case(b"notify-keyspace-events") {
+    #[derive(Clone)]
+    enum Update {
+        Notify(Bytes),
+        SlowThreshold(i64),
+        SlowMaxLen(usize),
+        MaxClients(usize),
+        Timeout(Option<u64>),
+    }
+
+    let Some(subcommand) = args.get(1) else {
+        return Err("ERR wrong number of arguments for 'config' command".into());
+    };
+    match subcommand.to_ascii_uppercase().as_slice() {
+        b"GET" => {
+            arity(args, args.len() >= 3)?;
+            let persist_config = cx.persist.map(|persist| persist.config());
+            let repl_config = cx.repl.config();
+            let timeout = cx.metrics.introspection.timeout_millis().unwrap_or(0) / 1000;
+            let dir = persist_config.map_or_else(
+                || {
+                    std::env::current_dir()
+                        .unwrap_or_default()
+                        .display()
+                        .to_string()
+                },
+                |config| config.dir.display().to_string(),
+            );
+            let values = vec![
+                (
+                    "appendfsync",
+                    persist_config
+                        .map_or("everysec", |c| c.fsync.as_str())
+                        .to_owned(),
+                ),
+                (
+                    "appendonly",
+                    if persist_config.is_some_and(|c| c.appendonly) {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                    .to_owned(),
+                ),
+                ("bind", cx.metrics.introspection.bind()),
+                (
+                    "cluster-enabled",
+                    if cx.cluster.is_some() { "yes" } else { "no" }.to_owned(),
+                ),
+                ("databases", "1".to_owned()),
+                ("dir", dir),
+                ("lua-maxmemory", cx.lua_maxmemory.to_string()),
+                ("lua-time-limit", cx.lua_time_limit.as_millis().to_string()),
+                (
+                    "maxclients",
+                    cx.metrics
+                        .introspection
+                        .max_clients
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .to_string(),
+                ),
+                ("maxmemory", cx.store.maxmemory().to_string()),
+                (
+                    "maxmemory-policy",
+                    cx.store.eviction_policy().as_str().to_owned(),
+                ),
+                (
+                    "min-replicas-max-lag",
+                    repl_config.min_replicas_max_lag.as_secs().to_string(),
+                ),
+                (
+                    "min-replicas-to-write",
+                    repl_config.min_replicas_to_write.to_string(),
+                ),
+                (
+                    "notify-keyspace-events",
+                    cx.store.keyspace_events().canonical_flags(),
+                ),
+                (
+                    "port",
+                    cx.metrics
+                        .introspection
+                        .port
+                        .load(std::sync::atomic::Ordering::Relaxed)
+                        .to_string(),
+                ),
+                ("save", String::new()),
+                (
+                    "slowlog-log-slower-than",
+                    cx.metrics
+                        .introspection
+                        .slowlog_threshold_usec()
+                        .to_string(),
+                ),
+                (
+                    "slowlog-max-len",
+                    cx.metrics.introspection.slowlog_max_len().to_string(),
+                ),
+                ("timeout", timeout.to_string()),
+                (
+                    "tracking-table-max-keys",
+                    cx.store.tracking_table_max_keys().to_string(),
+                ),
+            ];
+            let mut matched = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for (key, value) in values {
+                if args
+                    .iter()
+                    .skip(2)
+                    .any(|pattern| config_pattern_matches(pattern, key.as_bytes()))
+                    && seen.insert(key)
+                {
+                    matched.push((key, value));
+                }
+            }
+            resp::map_len(out, matched.len());
+            for (key, value) in matched {
+                resp::bulk(out, key.as_bytes());
+                resp::bulk(out, value.as_bytes());
+            }
+        }
+        b"SET" => {
+            if args.len() < 4 || args.len() % 2 != 0 {
+                return Err("ERR CONFIG SET requires one or more parameter-value pairs".into());
+            }
+            let mut updates = Vec::new();
+            let mut maxmemory = cx.store.maxmemory();
+            let mut policy = cx.store.eviction_policy();
+            for pair in args[2..].chunks_exact(2) {
+                let option = String::from_utf8_lossy(&pair[0]).to_ascii_lowercase();
+                match option.as_str() {
+                    "maxmemory" => {
+                        maxmemory = parse_config_memory(&pair[1]).map_err(|error| {
+                            format!("ERR CONFIG SET failed (possibly related to argument 'maxmemory') - {error}")
+                        })?;
+                    }
+                    "maxmemory-policy" => {
+                        policy = match pair[1].to_ascii_lowercase().as_slice() {
+                            b"noeviction" => crate::store::Eviction::NoEviction,
+                            b"allkeys-lru" => crate::store::Eviction::AllKeysLru,
+                            b"volatile-lru" => crate::store::Eviction::VolatileLru,
+                            b"allkeys-random" => crate::store::Eviction::AllKeysRandom,
+                            _ => {
+                                return Err("ERR CONFIG SET failed (possibly related to argument 'maxmemory-policy') - argument(s) must be one of the following: volatile-lru, volatile-lfu, volatile-random, volatile-ttl, allkeys-lru, allkeys-lfu, allkeys-random, noeviction".into())
+                            }
+                        };
+                    }
+                    "notify-keyspace-events" => {
+                        crate::notify::KeyspaceEvents::parse_flags(&pair[1]).map_err(|error| {
+                            format!("ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - {error}")
+                        })?;
+                        updates.push(Update::Notify(pair[1].clone()));
+                    }
+                    "slowlog-log-slower-than" => {
+                        let value = std::str::from_utf8(&pair[1])
+                            .ok()
+                            .and_then(|value| value.parse::<i64>().ok())
+                            .ok_or("ERR CONFIG SET failed (possibly related to argument 'slowlog-log-slower-than') - argument couldn't be parsed into an integer")?;
+                        if value < -1 {
+                            return Err("ERR CONFIG SET failed (possibly related to argument 'slowlog-log-slower-than') - argument must be between -1 and 9223372036854775807 inclusive".into());
+                        }
+                        updates.push(Update::SlowThreshold(value));
+                    }
+                    "slowlog-max-len" => {
+                        let value = std::str::from_utf8(&pair[1])
+                            .ok()
+                            .and_then(|value| value.parse::<i64>().ok())
+                            .ok_or("ERR CONFIG SET failed (possibly related to argument 'slowlog-max-len') - argument couldn't be parsed into an integer")?;
+                        if value < 0 {
+                            return Err("ERR CONFIG SET failed (possibly related to argument 'slowlog-max-len') - argument must be between 0 and 9223372036854775807 inclusive".into());
+                        }
+                        updates.push(Update::SlowMaxLen(value as usize));
+                    }
+                    "maxclients" => {
+                        let value = std::str::from_utf8(&pair[1])
+                            .ok()
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .ok_or("ERR CONFIG SET failed (possibly related to argument 'maxclients') - argument couldn't be parsed into an integer")?;
+                        if !(1..=u32::MAX as u64).contains(&value) {
+                            return Err("ERR CONFIG SET failed (possibly related to argument 'maxclients') - argument must be between 1 and 4294967295 inclusive".into());
+                        }
+                        updates.push(Update::MaxClients(value as usize));
+                    }
+                    "timeout" => {
+                        let value = std::str::from_utf8(&pair[1])
+                            .ok()
+                            .and_then(|value| value.parse::<u64>().ok())
+                            .ok_or("ERR CONFIG SET failed (possibly related to argument 'timeout') - argument couldn't be parsed into an integer")?;
+                        if value > i32::MAX as u64 {
+                            return Err("ERR CONFIG SET failed (possibly related to argument 'timeout') - argument must be between 0 and 2147483647 inclusive".into());
+                        }
+                        updates.push(Update::Timeout((value > 0).then_some(value * 1000)));
+                    }
+                    _ => {
+                        return Err(format!(
+                            "ERR Unknown option or number of arguments for CONFIG SET - '{}'",
+                            String::from_utf8_lossy(&pair[0])
+                        ));
+                    }
+                }
+            }
+            cx.store.set_memory_config(maxmemory, policy);
+            for update in updates {
+                match update {
+                    Update::Notify(value) => {
+                        let flags = crate::notify::KeyspaceEvents::parse_flags(&value)
+                            .expect("validated notification events");
+                        cx.store.keyspace_events().set_flags(flags);
+                    }
+                    Update::SlowThreshold(value) => {
+                        cx.metrics.introspection.set_slowlog_threshold_usec(value);
+                    }
+                    Update::SlowMaxLen(value) => {
+                        cx.metrics.introspection.set_slowlog_max_len(value);
+                    }
+                    Update::MaxClients(value) => {
+                        cx.metrics.introspection.set_max_clients(value);
+                    }
+                    Update::Timeout(value) => {
+                        cx.metrics.introspection.set_timeout_millis(value);
+                    }
+                }
+            }
+            resp::simple(out, "OK");
+        }
+        b"RESETSTAT" => {
+            arity(args, args.len() == 2)?;
+            cx.metrics.introspection.reset_stats();
+            cx.metrics.introspection.stats_reset_metrics(cx.metrics);
+            cx.store.reset_stats();
+            resp::simple(out, "OK");
+        }
+        b"REWRITE" => {
+            arity(args, args.len() == 2)?;
+            return Err("ERR The server is running without a config file".into());
+        }
+        b"HELP" => {
+            arity(args, args.len() == 2)?;
+            const HELP: &[&str] = &[
+                "CONFIG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "GET <pattern>",
+                "    Return parameters matching the glob-like <pattern>.",
+                "SET <directive> <value>",
+                "    Set the configuration <directive> to <value>.",
+                "RESETSTAT",
+                "    Reset statistics reported by INFO.",
+                "REWRITE",
+                "    Rewrite the configuration file.",
+                "HELP",
+                "    Prints this help.",
+            ];
+            resp::array_len(out, HELP.len());
+            for line in HELP {
+                resp::bulk(out, line.as_bytes());
+            }
+        }
+        _ => {
+            return Err(
+                "ERR Unknown subcommand or wrong number of arguments for 'CONFIG'. Try CONFIG HELP."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn parse_config_memory(value: &[u8]) -> Result<usize, String> {
+    let text = std::str::from_utf8(value)
+        .map_err(|_| "argument must be a memory value".to_owned())?
+        .trim()
+        .to_ascii_lowercase();
+    let split = text
+        .find(|character: char| !character.is_ascii_digit())
+        .unwrap_or(text.len());
+    let number = text[..split]
+        .parse::<u64>()
+        .map_err(|_| "argument must be a memory value".to_owned())?;
+    let suffix = &text[split..];
+    let multiplier = match suffix {
+        "" => 1,
+        "k" => 1_000,
+        "kb" => 1 << 10,
+        "m" => 1_000_000,
+        "mb" => 1 << 20,
+        "g" => 1_000_000_000,
+        "gb" => 1 << 30,
+        "t" => 1_000_000_000_000,
+        "tb" => 1 << 40,
+        _ => return Err("argument must be a memory value".into()),
+    };
+    usize::try_from(
+        number
+            .checked_mul(multiplier)
+            .ok_or_else(|| "argument must be a memory value".to_owned())?,
+    )
+    .map_err(|_| "argument must be a memory value".to_owned())
+}
+
+fn slowlog_command(args: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOutput) -> R {
+    arity(args, args.len() >= 2)?;
+    match args[1].to_ascii_uppercase().as_slice() {
+        b"GET" => {
+            arity(args, args.len() == 2 || args.len() == 3)?;
+            let count = match args.get(2) {
+                None => 10,
+                Some(value) => {
+                    let count = int_arg(value)?;
+                    if count < -1 {
+                        return Err("ERR count should be greater than or equal to -1".into());
+                    }
+                    if count == -1 {
+                        usize::MAX
+                    } else {
+                        count as usize
+                    }
+                }
+            };
+            let entries = cx.metrics.introspection.slowlog_get(count);
+            resp::array_len(out, entries.len());
+            for entry in entries {
+                resp::array_len(out, 6);
+                resp::int(out, entry.id as i64);
+                resp::int(out, entry.timestamp as i64);
+                resp::int(out, entry.usec as i64);
+                resp::array_len(out, entry.argv.len());
+                for arg in entry.argv {
+                    resp::bulk(out, arg.as_bytes());
+                }
+                resp::bulk(out, entry.addr.as_bytes());
+                resp::bulk(out, entry.name.as_bytes());
+            }
+        }
+        b"LEN" => {
+            arity(args, args.len() == 2)?;
+            resp::int(out, cx.metrics.introspection.slowlog_len() as i64);
+        }
+        b"RESET" => {
+            arity(args, args.len() == 2)?;
+            cx.metrics.introspection.slowlog_reset();
+            resp::simple(out, "OK");
+        }
+        b"HELP" => {
+            arity(args, args.len() == 2)?;
+            const HELP: &[&str] = &[
+                "SLOWLOG <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+                "GET [<count>]",
+                "    Return top <count> entries from the slowlog (default: 10, -1 mean all).",
+                "    Entries are made of:",
+                "    id, timestamp, time in microseconds, arguments array, client IP and port,",
+                "    client name",
+                "LEN",
+                "    Return the length of the slowlog.",
+                "RESET",
+                "    Reset the slowlog.",
+                "HELP",
+                "    Print this help.",
+            ];
+            resp::array_len(out, HELP.len());
+            for line in HELP {
+                resp::bulk(out, line.as_bytes());
+            }
+        }
+        _ => {
+            let subcommand = String::from_utf8_lossy(&args[1]);
             return Err(format!(
-                "ERR Unknown option or number of arguments for CONFIG SET - '{}'",
-                String::from_utf8_lossy(&args[2])
+                "ERR unknown subcommand '{subcommand}'. Try SLOWLOG HELP."
             ));
         }
-        let flags = crate::notify::KeyspaceEvents::parse_flags(&args[3]).map_err(|error| {
-            format!(
-                "ERR CONFIG SET failed (possibly related to argument 'notify-keyspace-events') - {error}"
-            )
-        })?;
-        cx.store.keyspace_events().set_flags(flags);
-        resp::simple(out, "OK");
-        return Ok(());
     }
-    arity(args, args.len() == 3)?;
-    if !args[1].eq_ignore_ascii_case(b"GET") {
-        return Err("ERR CONFIG subcommand is not supported".into());
-    }
-    let mut values = vec![
-        (
-            "notify-keyspace-events",
-            cx.store.keyspace_events().canonical_flags(),
-        ),
-        ("maxmemory", cx.store.maxmemory().to_string()),
-        (
-            "maxmemory-policy",
-            cx.store.eviction_policy().as_str().to_owned(),
-        ),
-        (
-            "tracking-table-max-keys",
-            cx.store.tracking_table_max_keys().to_string(),
-        ),
-        ("lua-time-limit", cx.lua_time_limit.as_millis().to_string()),
-        ("lua-maxmemory", cx.lua_maxmemory.to_string()),
-        (
-            "appendonly",
-            if cx
-                .persist
-                .is_some_and(|persist| persist.config().appendonly)
-            {
-                "yes".to_owned()
-            } else {
-                "no".to_owned()
-            },
-        ),
+    Ok(())
+}
+
+fn info_command(args: &[Bytes], cx: &Ctx<'_>, out: &mut dyn resp::ReplyOutput) -> R {
+    const SECTIONS: &[&str] = &[
+        "server",
+        "clients",
+        "memory",
+        "persistence",
+        "stats",
+        "replication",
+        "cpu",
+        "modules",
+        "commandstats",
+        "errorstats",
+        "latencystats",
+        "cluster",
+        "keyspace",
     ];
-    if let Some(persist) = cx.persist {
-        values.push(("appendfsync", persist.config().fsync.as_str().to_owned()));
-        values.push(("dir", persist.config().dir.display().to_string()));
-    }
-    let values = values
-        .into_iter()
-        .filter(|(key, _)| config_pattern_matches(&args[2], key.as_bytes()))
+    let requested = args
+        .iter()
+        .skip(1)
+        .map(|section| String::from_utf8_lossy(section).to_ascii_lowercase())
         .collect::<Vec<_>>();
-    resp::map_len(out, values.len());
-    for (key, value) in values {
-        resp::bulk(out, key.as_bytes());
-        resp::bulk(out, value.as_bytes());
+    let all = requested
+        .iter()
+        .any(|section| matches!(section.as_str(), "all" | "everything"));
+    let default = requested.is_empty()
+        || requested
+            .iter()
+            .any(|section| section.as_str() == "default");
+    let selected = requested
+        .iter()
+        .filter(|section| !matches!(section.as_str(), "default" | "all" | "everything"))
+        .collect::<std::collections::HashSet<_>>();
+    let mut info = String::with_capacity(4096);
+    let clients = cx.metrics.introspection.clients();
+    let snapshots = clients
+        .iter()
+        .map(|client| (client, client.snapshot()))
+        .collect::<Vec<_>>();
+    let (keys, expires) = cx.store.keyspace_counts(cx.now);
+    let used_memory = cx.store.try_keyspace_stats().1;
+    let maxmemory = cx.store.maxmemory();
+    let uptime = cx.metrics.introspection.uptime().as_secs();
+    let timeout_configured = cx.metrics.introspection.timeout_millis().is_some();
+    let command_total = cx
+        .metrics
+        .commands_total
+        .load(std::sync::atomic::Ordering::Relaxed);
+    let client_count = snapshots
+        .iter()
+        .filter(|(_, snapshot)| snapshot.role_flag.is_none())
+        .count();
+
+    for section in SECTIONS {
+        let default_section = !matches!(*section, "commandstats" | "latencystats");
+        if !all
+            && !(default && default_section)
+            && !selected
+                .iter()
+                .any(|requested| requested.as_str() == *section)
+        {
+            continue;
+        }
+        match *section {
+            "server" => {
+                let exe = std::env::current_exe()
+                    .ok()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_default();
+                info.push_str(&format!(
+                    "# Server\r\nredis_version:7.4.0\r\nkvd_version:{}\r\nrhcs_version:{}\r\nredis_mode:{}\r\nos:{}\r\narch_bits:{}\r\nprocess_id:{}\r\nrun_id:{}\r\ntcp_port:{}\r\nuptime_in_seconds:{}\r\nuptime_in_days:{}\r\nexecutable:{}\r\nconfig_file:\r\n",
+                    env!("CARGO_PKG_VERSION"),
+                    env!("CARGO_PKG_VERSION"),
+                    if cx.cluster.is_some() { "cluster" } else { "standalone" },
+                    std::env::consts::OS,
+                    usize::BITS,
+                    std::process::id(),
+                    cx.metrics.introspection.run_id(),
+                    cx.metrics.introspection.port.load(std::sync::atomic::Ordering::Relaxed),
+                    uptime,
+                    uptime / 86_400,
+                    exe
+                ));
+            }
+            "clients" => {
+                let blocked = snapshots
+                    .iter()
+                    .filter(|(_, snapshot)| snapshot.blocked)
+                    .count();
+                let pubsub_clients = snapshots
+                    .iter()
+                    .filter(|(_, snapshot)| snapshot.sub + snapshot.psub + snapshot.ssub > 0)
+                    .count();
+                let watching = snapshots.iter().filter(|(_, s)| s.watch > 0).count();
+                let watched_keys = snapshots.iter().map(|(_, s)| s.watch).sum::<usize>();
+                info.push_str(&format!(
+                    "# Clients\r\nconnected_clients:{}\r\nmaxclients:{}\r\nblocked_clients:{}\r\npubsub_clients:{}\r\nwatching_clients:{}\r\nclients_in_timeout_table:{}\r\ntotal_watched_keys:{}\r\ntotal_blocking_keys:{}\r\n",
+                    client_count,
+                    cx.metrics.introspection.max_clients.load(std::sync::atomic::Ordering::Relaxed),
+                    blocked,
+                    pubsub_clients,
+                    watching,
+                    if timeout_configured { client_count } else { 0 },
+                    watched_keys,
+                    blocked
+                ));
+            }
+            "memory" => {
+                info.push_str(&format!(
+                    "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\nused_memory_peak:{}\r\nmaxmemory:{}\r\nmaxmemory_human:{}\r\nmaxmemory_policy:{}\r\nshards:{}\r\nscan_cursor_bytes:{}\r\n",
+                    used_memory,
+                    crate::introspection::human_bytes(used_memory),
+                    used_memory,
+                    maxmemory,
+                    crate::introspection::human_bytes(maxmemory),
+                    cx.store.eviction_policy(),
+                    cx.store.shard_count(),
+                    cx.store.scan_cursor_bytes()
+                ));
+            }
+            "persistence" => {
+                let config = cx.persist.map(|persist| persist.config());
+                info.push_str(&format!(
+                    "# Persistence\r\nloading:0\r\nrdb_bgsave_in_progress:0\r\nrdb_last_save_time:{}\r\naof_enabled:{}\r\naof_rewrite_in_progress:0\r\nappendfsync:{}\r\ndir:{}\r\nkv_aof_size_bytes:{}\r\nkv_aof_fsyncs_total:{}\r\nkv_aof_write_errors_total:{}\r\nkv_snapshot_size_bytes:{}\r\nkv_rewrites_total:{}\r\nkv_rewrite_failures_total:{}\r\nkv_last_save_timestamp_seconds:{}\r\nkv_recovery_snapshot_keys:{}\r\nkv_recovery_aof_records:{}\r\nkv_recovery_truncated_bytes:{}\r\n",
+                    cx.metrics.persist.last_save_unix.load(std::sync::atomic::Ordering::Relaxed),
+                    u8::from(config.is_some_and(|config| config.appendonly)),
+                    config.map_or("everysec", |config| config.fsync.as_str()),
+                    config.map_or_else(String::new, |config| config.dir.display().to_string()),
+                    cx.metrics.persist.aof_size.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.aof_fsyncs.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.aof_write_errors.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.snapshot_size.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.rewrites.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.rewrite_failures.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.last_save_unix.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.loaded_keys.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.replayed_records.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.persist.truncated_bytes.load(std::sync::atomic::Ordering::Relaxed)
+                ));
+            }
+            "stats" => {
+                let (channels, patterns) = cx.pubsub.counts();
+                info.push_str(&format!(
+                    "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\ninstantaneous_ops_per_sec:{}\r\ntotal_net_input_bytes:{}\r\ntotal_net_output_bytes:{}\r\nrejected_connections:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\nkeyspace_hits:0\r\nkeyspace_misses:0\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\nkeyspace_notifications_total:{}\r\n",
+                    cx.metrics.connections_total.load(std::sync::atomic::Ordering::Relaxed),
+                    command_total,
+                    command_total / uptime.max(1),
+                    cx.metrics.bytes_read_total.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.bytes_written_total.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.metrics.connections_rejected.load(std::sync::atomic::Ordering::Relaxed),
+                    cx.store.expired_total(),
+                    cx.store.evicted_total(),
+                    channels,
+                    patterns,
+                    cx.store.keyspace_notifications_total()
+                ));
+            }
+            "replication" => {
+                info.push_str(&cx.repl.info(cx.journal.offset()));
+            }
+            "cpu" => {
+                let (system, user) = crate::introspection::cpu_times_seconds();
+                info.push_str(&format!(
+                    "# CPU\r\nused_cpu_sys:{system:.2}\r\nused_cpu_user:{user:.2}\r\n"
+                ));
+            }
+            "modules" => info.push_str("# Modules\r\n"),
+            "latencystats" => info.push_str("# Latencystats\r\n"),
+            "errorstats" => {
+                info.push_str("# Errorstats\r\n");
+                for (prefix, count) in cx.metrics.introspection.error_stats() {
+                    info.push_str(&format!(
+                        "errorstat_{}:count={count}\r\n",
+                        prefix.to_ascii_uppercase()
+                    ));
+                }
+            }
+            "cluster" => {
+                info.push_str(&format!(
+                    "# Cluster\r\ncluster_enabled:{}\r\n",
+                    u8::from(cx.cluster.is_some())
+                ));
+            }
+            "keyspace" => {
+                info.push_str("# Keyspace\r\n");
+                if keys > 0 {
+                    info.push_str(&format!("db0:keys={keys},expires={expires},avg_ttl=0\r\n"));
+                }
+            }
+            "commandstats" => {
+                info.push_str("# Commandstats\r\n");
+                let mut stats = cx.metrics.introspection.command_stats();
+                stats.sort_unstable_by_key(|entry| entry.0);
+                for (name, calls, usec, rejected, failed) in stats {
+                    let per_call = usec as f64 / calls as f64;
+                    info.push_str(&format!(
+                        "cmdstat_{name}:calls={calls},usec={usec},usec_per_call={per_call:.2},rejected_calls={rejected},failed_calls={failed}\r\n"
+                    ));
+                }
+            }
+            _ => unreachable!(),
+        }
     }
+    resp::bulk(out, info.as_bytes());
     Ok(())
 }
 
@@ -10961,47 +12212,7 @@ fn dispatch_inner(
             }
             resp::simple(out, "OK");
         }
-        b"INFO" => {
-            let mut s = format!(
-                "# Server\r\ncluster_enabled:{}\r\nrhcs_version:{}\r\nshards:{}\r\n# Memory\r\nused_memory:{}\r\nmaxmemory:{}\r\nmaxmemory_policy:{}\r\nevicted_keys:{}\r\nscan_cursor_bytes:{}\r\n# Keyspace\r\nkeys:{}\r\nexpired_keys:{}\r\nkeyspace_notifications_total:{}\r\n",
-                u8::from(cx.cluster.is_some()),
-                env!("CARGO_PKG_VERSION"),
-                st.shard_count(),
-                st.used_memory(),
-                st.maxmemory(),
-                st.eviction_policy(),
-                st.evicted_total(),
-                st.scan_cursor_bytes(),
-                st.len(),
-                st.expired_total(),
-                st.keyspace_notifications_total()
-            );
-            s.push_str(&format!(
-                "# Clients\r\nblocked_clients:{}\r\n",
-                st.blocked_clients()
-            ));
-            if let Some(p) = cx.persist {
-                let c = p.config();
-                s.push_str(&format!(
-                    "# Persistence\r\naof_enabled:{}\r\nappendfsync:{}\r\ndir:{}\r\n",
-                    u8::from(c.appendonly),
-                    c.fsync.as_str(),
-                    c.dir.display()
-                ));
-            }
-            s.push_str(&cx.repl.info(cx.journal.offset()));
-            s.push_str("# Metrics\r\n");
-            for l in cx
-                .metrics
-                .render(st)
-                .lines()
-                .filter(|l| !l.starts_with('#'))
-            {
-                s.push_str(&l.replacen(' ', ":", 1));
-                s.push_str("\r\n");
-            }
-            resp::bulk(out, s.as_bytes());
-        }
+        b"INFO" => info_command(a, cx, out)?,
         // Enough for redis-cli and redis-benchmark handshakes.
         b"BGSAVE" | b"BGREWRITEAOF" => {
             let p = cx

@@ -123,6 +123,10 @@ pub struct Replication {
 }
 
 impl Replication {
+    pub fn config(&self) -> &ReplConfig {
+        &self.cfg
+    }
+
     pub fn new(cfg: ReplConfig, store: &Store, stats: Arc<ReplStats>) -> Replication {
         let h = RandomState::new();
         let id = format!(
@@ -315,21 +319,21 @@ impl Replication {
         let s = &self.stats;
         let mut out = String::from("# Replication\r\n");
         let leader = self.role.lock().leader.clone();
+        let r = self.replicas.lock();
         match leader {
-            None => out.push_str("role:master\r\n"),
+            None => out.push_str(&format!("role:master\r\nconnected_slaves:{}\r\n", r.len())),
             Some((host, port)) => out.push_str(&format!(
-                "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:{}\r\nmaster_sync_in_progress:{}\r\nslave_repl_offset:{}\r\nslave_priority:{}\r\n",
+                "role:slave\r\nmaster_host:{host}\r\nmaster_port:{port}\r\nmaster_link_status:{}\r\nmaster_sync_in_progress:{}\r\nslave_repl_offset:{}\r\nslave_priority:{}\r\nconnected_slaves:{}\r\n",
                 if s.link_up.load(Relaxed) == 1 { "up" } else { "down" },
                 u8::from(self.is_loading()),
                 s.leader_offset.load(Relaxed),
                 self.cfg.replica_priority,
+                r.len()
             )),
         }
-        let r = self.replicas.lock();
         out.push_str(&format!(
-            "master_replid:{}\r\nmaster_repl_offset:{journal_offset}\r\nconnected_slaves:{}\r\n",
-            self.id,
-            r.len()
+            "master_replid:{}\r\nmaster_repl_offset:{journal_offset}\r\n",
+            self.id
         ));
         for (i, r) in r.values().enumerate() {
             out.push_str(&format!(
@@ -375,6 +379,7 @@ pub async fn serve_replica(
     sh: &Shared,
     args: &[Bytes],
     mut stop: watch::Receiver<bool>,
+    mut kill: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let (repl, j) = (&sh.repl, &sh.journal);
     let d = repl.cfg.timeout;
@@ -612,7 +617,9 @@ pub async fn serve_replica(
                 let mark = mark.to_string();
                 resp::encode_command(&mut out, &["SYNCSHARD", &shard_count, &shard, &mark]);
                 if out.len() >= 64 << 10 {
-                    send(&mut sock, d, &out).await?;
+                    if !send_or_killed(&mut sock, d, &out, &mut kill).await? {
+                        return Ok(());
+                    }
                     out.clear();
                 }
             }
@@ -620,7 +627,9 @@ pub async fn serve_replica(
             from
         }
     };
-    send(&mut sock, d, &out).await?;
+    if !send_or_killed(&mut sock, d, &out, &mut kill).await? {
+        return Ok(());
+    }
 
     let id = repl.next_replica.fetch_add(1, Relaxed);
     let addr = sock.peer_addr()?;
@@ -646,7 +655,9 @@ pub async fn serve_replica(
             match j.read_backlog(from, 256 << 10) {
                 Ok(b) if b.is_empty() => break,
                 Ok(b) => {
-                    send(&mut wr, d, &b).await?;
+                    if !send_or_killed(&mut wr, d, &b, &mut kill).await? {
+                        return Ok(());
+                    }
                     from += b.len() as u64;
                 }
                 Err(Lagged) => {
@@ -658,6 +669,7 @@ pub async fn serve_replica(
         tokio::select! {
             biased;
             _ = stop.changed() => return Ok(()),
+            _ = kill.changed() => return Ok(()),
             n = rd.read_buf(&mut rbuf) => {
                 if n? == 0 {
                     return Ok(());
@@ -696,13 +708,40 @@ pub async fn serve_replica(
                 }
             }
             _ = tick.changed() => {}
-            _ = sleep(Duration::from_secs(1)) => send(&mut wr, d, b"*1\r\n$4\r\nPING\r\n").await?,
+            _ = sleep(Duration::from_secs(1)) => {
+                if !send_or_killed(&mut wr, d, b"*1\r\n$4\r\nPING\r\n", &mut kill).await? {
+                    return Ok(());
+                }
+            }
         }
+    }
+}
+
+async fn send_or_killed(
+    sock: &mut (impl AsyncWriteExt + Unpin),
+    duration: Duration,
+    bytes: &[u8],
+    kill: &mut watch::Receiver<bool>,
+) -> io::Result<bool> {
+    tokio::select! {
+        result = send(sock, duration, bytes) => result.map(|()| true),
+        _ = kill.changed() => Ok(false),
     }
 }
 
 /// Follower side: follows whatever leader the role names, reconnecting until
 /// the role changes or the server stops.
+struct MasterClientRegistration {
+    introspection: Arc<crate::introspection::Introspection>,
+    id: u64,
+}
+
+impl Drop for MasterClientRegistration {
+    fn drop(&mut self) {
+        self.introspection.unregister_client(self.id);
+    }
+}
+
 pub async fn follower(sh: Arc<Shared>, limits: Limits, mut stop: watch::Receiver<bool>) {
     let repl = &sh.repl;
     let mut changed = repl.role_changed.subscribe();
@@ -719,7 +758,37 @@ pub async fn follower(sh: Arc<Shared>, limits: Limits, mut stop: watch::Receiver
             // What this follower has of the current leader process.
             let mut have: Option<(String, u64, Option<ReplayWatermarks>)> = None;
             loop {
-                let r = sync(&sh, &limits, epoch, &host, port, &mut have).await;
+                let id = crate::cmd::allocate_client_id();
+                let result = {
+                    let client = sh.metrics.introspection.register_client(
+                        id,
+                        format!("{host}:{port}"),
+                        String::new(),
+                        -1,
+                    );
+                    client.set_role_flag(Some('M'));
+                    let _registration = MasterClientRegistration {
+                        introspection: sh.metrics.introspection.clone(),
+                        id,
+                    };
+                    let mut kill = client.kill.subscribe();
+                    if *kill.borrow() {
+                        Err(io::Error::new(
+                            io::ErrorKind::Interrupted,
+                            "replication link killed by CLIENT KILL",
+                        ))
+                    } else {
+                        tokio::select! {
+                            biased;
+                            _ = kill.changed() => Err(io::Error::new(
+                                io::ErrorKind::Interrupted,
+                                "replication link killed by CLIENT KILL",
+                            )),
+                            result = sync(&sh, &limits, epoch, &host, port, &mut have) => result,
+                        }
+                    }
+                };
+                let r = result;
                 if repl.stats.link_up.swap(0, Relaxed) == 1 {
                     repl.stats.link_drops.fetch_add(1, Relaxed);
                 }
