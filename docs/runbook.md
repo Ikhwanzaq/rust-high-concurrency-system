@@ -109,11 +109,21 @@ known replicas/sentinels after state changes.
   `INFO scan_cursor_bytes`. Cursors can restart after idle expiry or eviction, so callers must
   tolerate duplicates and restart iteration when a cursor becomes unknown.
 - **Lists**: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`,
-  `LSET`, `LTRIM`, `LREM`, and `LMOVE` operate on one list key (two for `LMOVE`). Blocking
-  `BLPOP`, `BRPOP`, `BLMOVE`, and `BZPOP*` timeouts are seconds; `XREAD` and `XREADGROUP`
-  `BLOCK` values are integer milliseconds. Zero waits forever. Watch
+  `LSET`, `LTRIM`, `LREM`, `LINSERT`, `LPOS`, `LMOVE`, and `LMPOP` operate on list values;
+  `LMOVE` and multipop commands can examine several keys. `BLPOP`, `BRPOP`, `BLMOVE`, `BLMPOP`,
+  and `BZPOP*` timeouts are seconds; `XREAD` and `XREADGROUP` `BLOCK` values are integer
+  milliseconds. Zero waits forever. Watch
   `kv_blocked_clients` and `INFO blocked_clients` when diagnosing consumers that are waiting longer
   than expected.
+- **Sorted sets and sorting**: `ZUNION`, `ZINTER`, `ZDIFF`, `ZINTERCARD`, and `ZMPOP` read across
+  multiple keys; their STORE forms and `ZRANGESTORE` replace a destination atomically. `BZMPOP`
+  shares the FIFO blocking waiter path with `BZPOPMIN`/`BZPOPMAX`. `SORT` and `SORT_RO` can use
+  `BY`/`GET` patterns to read external keys; in cluster mode those patterns must resolve within the
+  command's slot. `SORT STORE` replaces its destination, including deleting it for an empty result.
+- **Generic key commands**: `RENAME` preserves the source value and TTL at the destination, while
+  `RENAMENX` leaves an existing destination unchanged. `TOUCH`, `EXPIRETIME`, and `PEXPIRETIME`
+  expose key access and expiration metadata. `OBJECT ENCODING` reports the encoding selected from
+  the stored value size and collection cardinality.
 - **Snapshot compatibility**: `KVDSNAP3` includes the source shard count and per-shard AOF
   watermarks along with string, hash, and list tags. Recovery still accepts `KVDSNAP1` and
   `KVDSNAP2`, assigning them zero watermarks. Full replication resync remains RESP-based and

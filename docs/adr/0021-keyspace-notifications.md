@@ -26,11 +26,6 @@ XGROUP SETID publishes `xgroup-setid`; XCLAIM and XAUTOCLAIM publish
 HyperLogLog's string-class events, but excludes `m` and `n`. Redis 7.4's canonical CONFIG value omits
 an explicitly enabled `n` when `A` is also set, while that `n` flag still produces `new` events.
 
-KVD does not currently implement Redis's `LINSERT` command, so it is excluded from the notification
-differential corpus; this feature does not add command support.
-KVD also does not implement `ZUNIONSTORE`, `ZINTERSTORE`, `ZDIFFSTORE`, or `ZRANGESTORE`; these
-Redis zset write commands are likewise outside the supported-command notification corpus.
-
 The notification differential compares CONFIG/subscription replies and ordered event frames, not
 general command replies. One pre-existing RESP2 difference is that KVD encodes a one-element
 `ZPOPMIN`/`ZPOPMAX` result as a nested member/score array, while Redis 7.4 returns a flat pair.

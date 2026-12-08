@@ -160,6 +160,12 @@ pub enum Effect {
         values: Vec<Bytes>,
         left: bool,
     },
+    ListInsert {
+        key: Bytes,
+        before: bool,
+        pivot: Bytes,
+        value: Bytes,
+    },
     ListPop {
         key: Bytes,
         count: usize,
@@ -274,6 +280,7 @@ impl Effect {
             Effect::ZAdd { entries, .. } => 2 + 2 * entries.len(),
             Effect::ZRem { members, .. } => 2 + members.len(),
             Effect::ListPush { values, .. } => 2 + values.len(),
+            Effect::ListInsert { .. } => 5,
             Effect::ListPop { .. } => 3,
             Effect::ListSet { .. } | Effect::ListTrim { .. } | Effect::ListRem { .. } => 4,
             Effect::XAdd { fields, .. } => 3 + fields.len() * 2,
@@ -386,6 +393,18 @@ impl Effect {
                 for value in values {
                     resp::bulk(out, value);
                 }
+            }
+            Effect::ListInsert {
+                key,
+                before,
+                pivot,
+                value,
+            } => {
+                resp::bulk(out, b"LINSERT");
+                resp::bulk(out, key);
+                resp::bulk(out, if *before { b"BEFORE" } else { b"AFTER" });
+                resp::bulk(out, pivot);
+                resp::bulk(out, value);
             }
             Effect::ListPop { key, count, left } => {
                 resp::bulk(out, if *left { b"LPOP" } else { b"RPOP" });
@@ -698,6 +717,16 @@ impl Effect {
                 values: a[2..].to_vec(),
                 left: &a[0][..] == b"LPUSH",
             },
+            (b"LINSERT", 5)
+                if a[2].eq_ignore_ascii_case(b"BEFORE") || a[2].eq_ignore_ascii_case(b"AFTER") =>
+            {
+                Effect::ListInsert {
+                    key: a[1].clone(),
+                    before: a[2].eq_ignore_ascii_case(b"BEFORE"),
+                    pivot: a[3].clone(),
+                    value: a[4].clone(),
+                }
+            }
             (b"LPOP" | b"RPOP", 3) => Effect::ListPop {
                 key: a[1].clone(),
                 count: usize::try_from(signed(&a[2])?)

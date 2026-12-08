@@ -543,6 +543,83 @@ fn sorted_set_aof_restart_preserves_digest() {
 }
 
 #[test]
+fn command_coverage_aof_restart_preserves_effects() {
+    let dir = tempfile::tempdir().unwrap();
+    let flags = ["--appendfsync", "always"];
+    let server = Kvd::start(dir.path(), &flags);
+    let mut client = server.client();
+    assert_eq!(
+        client.cmd(&["RPUSH", "coverage:list", "a", "c"]),
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["LINSERT", "coverage:list", "BEFORE", "c", "b"]),
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client.cmd(&["LMPOP", "1", "coverage:list", "LEFT", "COUNT", "1"]),
+        Reply::Array(Some(vec![
+            Reply::bulk("coverage:list"),
+            Reply::Array(Some(vec![Reply::bulk("a")]))
+        ]))
+    );
+    assert_eq!(
+        client.cmd(&["ZADD", "coverage:z1", "1", "a", "2", "b"]),
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["ZADD", "coverage:z2", "3", "c"]),
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&[
+            "ZUNIONSTORE",
+            "coverage:union",
+            "2",
+            "coverage:z1",
+            "coverage:z2"
+        ]),
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client.cmd(&["PEXPIRE", "coverage:union", "600000"]),
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&["RENAME", "coverage:union", "coverage:renamed"]),
+        Reply::ok()
+    );
+    let expected = client.cmd(&["DEBUG", "DIGEST"]);
+    drop(client);
+    server.kill9();
+
+    let restarted = Kvd::start(dir.path(), &flags);
+    let mut client = restarted.client();
+    assert_eq!(client.cmd(&["DEBUG", "DIGEST"]), expected);
+    assert_eq!(
+        client.cmd(&["LRANGE", "coverage:list", "0", "-1"]),
+        Reply::Array(Some(vec![Reply::bulk("b"), Reply::bulk("c")]))
+    );
+    assert_eq!(
+        client.cmd(&["ZRANGE", "coverage:renamed", "0", "-1", "WITHSCORES"]),
+        Reply::Array(Some(vec![
+            Reply::bulk("a"),
+            Reply::bulk("1"),
+            Reply::bulk("b"),
+            Reply::bulk("2"),
+            Reply::bulk("c"),
+            Reply::bulk("3"),
+        ]))
+    );
+    assert!(matches!(
+        client.cmd(&["PTTL", "coverage:renamed"]),
+        Reply::Int(ms) if ms > 0
+    ));
+    assert_eq!(client.cmd(&["EXISTS", "coverage:union"]), Reply::Int(0));
+    restarted.stop();
+}
+
+#[test]
 fn stream_aof_restart_preserves_group_pel_and_last_delivered() {
     let dir = tempfile::tempdir().unwrap();
     let flags = ["--appendfsync", "always"];

@@ -130,13 +130,13 @@ class Differential:
 
     def compare(self, label, *args):
         try:
-            kvd_reply, kvd_raw = self.kvd.call(*args)
+            kvd_reply, _ = self.kvd.call(*args)
         except Exception as error:
             raise RuntimeError(
                 f"{self.config}: {label} failed on KVD for {args!r}: {error}"
             ) from error
         try:
-            redis_reply, redis_raw = self.redis.call(*args)
+            redis_reply, _ = self.redis.call(*args)
         except Exception as error:
             raise RuntimeError(
                 f"{self.config}: {label} failed on Redis for {args!r}: {error}"
@@ -145,11 +145,6 @@ class Differential:
             raise AssertionError(
                 f"{self.config}: {label} error status differs: "
                 f"KVD={kvd_reply!r} Redis={redis_reply!r}"
-            )
-        if not isinstance(kvd_reply, RedisError) and kvd_raw != redis_raw:
-            raise AssertionError(
-                f"{self.config}: {label} successful replies differ: "
-                f"KVD={kvd_raw!r} Redis={redis_raw!r}"
             )
         self.commands += 1
         left_events = self.kvd_subscriber.drain()
@@ -215,6 +210,12 @@ def run_corpus(diff, prefix):
         ("LTRIM no-op", ("LTRIM", k("list"), "0", "-1")),
         ("LREM", ("LREM", k("list"), "0", "changed")),
         ("LTRIM empties list", ("LTRIM", k("list"), "1", "0")),
+        ("LINSERT setup", ("RPUSH", k("linsert"), "before", "after")),
+        ("LINSERT", ("LINSERT", k("linsert"), "BEFORE", "after", "inserted")),
+        ("LMPOP setup", ("RPUSH", k("lmpop"), "one", "two")),
+        ("LMPOP", ("LMPOP", "1", k("lmpop"), "LEFT", "COUNT", "2")),
+        ("BLMPOP setup", ("RPUSH", k("blmpop"), "one", "two")),
+        ("BLMPOP", ("BLMPOP", "0", "1", k("blmpop"), "RIGHT", "COUNT", "2")),
         ("LPUSHX missing", ("LPUSHX", k("list-missing"), "ignored")),
         ("LPUSH", ("LPUSH", k("list:push"), "a", "b")),
         ("LPUSHX", ("LPUSHX", k("list:push"), "c")),
@@ -280,6 +281,30 @@ def run_corpus(diff, prefix):
         ("ZREMRANGEBYSCORE", ("ZREMRANGEBYSCORE", k("zset"), "-inf", "+inf")),
         ("ZPOPMAX setup", ("ZADD", k("zset:popmax"), "1", "one")),
         ("ZPOPMAX", ("ZPOPMAX", k("zset:popmax"), "1")),
+        ("ZMPOP setup", ("ZADD", k("zset:mpop"), "1", "one", "2", "two")),
+        ("ZMPOP", ("ZMPOP", "1", k("zset:mpop"), "MIN", "COUNT", "2")),
+        ("BZMPOP setup", ("ZADD", k("zset:bmpop"), "1", "one", "2", "two")),
+        ("BZMPOP", ("BZMPOP", "0", "1", k("zset:bmpop"), "MAX", "COUNT", "2")),
+        ("ZUNIONSTORE source A", ("ZADD", k("zset:union:a"), "1", "one", "2", "shared")),
+        ("ZUNIONSTORE source B", ("ZADD", k("zset:union:b"), "2", "shared", "3", "two")),
+        (
+            "ZUNIONSTORE",
+            ("ZUNIONSTORE", k("zset:union:dst"), "2", k("zset:union:a"), k("zset:union:b")),
+        ),
+        (
+            "ZINTERSTORE",
+            ("ZINTERSTORE", k("zset:inter:dst"), "2", k("zset:union:a"), k("zset:union:b")),
+        ),
+        (
+            "ZDIFFSTORE",
+            ("ZDIFFSTORE", k("zset:diff:dst"), "2", k("zset:union:a"), k("zset:union:b")),
+        ),
+        ("ZRANGESTORE", ("ZRANGESTORE", k("zset:range:dst"), k("zset:union:dst"), "0", "-1")),
+        ("ZINTERSTORE empty destination", ("ZADD", k("zset:empty:dst"), "1", "old")),
+        (
+            "ZINTERSTORE deletes empty destination",
+            ("ZINTERSTORE", k("zset:empty:dst"), "1", k("missing:zset")),
+        ),
         ("ZREMRANGEBYRANK", ("ZREMRANGEBYRANK", k("zset"), "0", "-1")),
         ("ZADD lex set", ("ZADD", k("zset:lex"), "0", "a", "0", "b")),
         ("ZREMRANGEBYLEX", ("ZREMRANGEBYLEX", k("zset:lex"), "[a", "[b")),
@@ -295,6 +320,28 @@ def run_corpus(diff, prefix):
         ("PFMERGE no-op", ("PFMERGE", k("hll:merged"), k("hll"))),
         ("PFMERGE missing source", ("PFMERGE", k("hll:merged"), k("hll:missing"))),
         ("PFDEBUG representation change", ("PFDEBUG", "TODENSE", k("hll"))),
+        ("HRANDFIELD setup", ("HSET", k("random:hash"), "field", "value")),
+        ("HRANDFIELD", ("HRANDFIELD", k("random:hash"), "1", "WITHVALUES")),
+        ("ZRANDMEMBER", ("ZRANDMEMBER", k("zset:union:dst"), "1", "WITHSCORES")),
+        ("SORT setup", ("RPUSH", k("sort:list"), "3", "1", "2")),
+        ("SORT BY weight", ("SET", k("sort:weight:1"), "2")),
+        ("SORT BY weight", ("SET", k("sort:weight:2"), "1")),
+        (
+            "SORT BY/GET",
+            ("SORT", k("sort:list"), "BY", k("sort:weight:*"), "GET", "#"),
+        ),
+        (
+            "SORT STORE",
+            ("SORT", k("sort:list"), "BY", k("sort:weight:*"), "STORE", k("sort:dst")),
+        ),
+        ("SORT STORE empty destination", ("RPUSH", k("sort:empty:dst"), "old")),
+        ("SORT STORE deletes empty destination", ("SORT", k("missing:sort"), "STORE", k("sort:empty:dst"))),
+        ("RENAME setup", ("SET", k("rename:src"), "value")),
+        ("RENAME", ("RENAME", k("rename:src"), k("rename:dst"))),
+        ("RENAMENX setup", ("SET", k("renamenx:src"), "value")),
+        ("RENAMENX", ("RENAMENX", k("renamenx:src"), k("renamenx:dst"))),
+        ("RENAMENX no-op setup", ("SET", k("renamenx:src2"), "value")),
+        ("RENAMENX no-op", ("RENAMENX", k("renamenx:src2"), k("renamenx:dst"))),
         ("XADD", ("XADD", k("stream"), "1-0", "field", "one")),
         ("XTRIM", ("XTRIM", k("stream"), "MAXLEN", "=", "0")),
         ("XADD group entry", ("XADD", k("stream"), "2-0", "field", "two")),

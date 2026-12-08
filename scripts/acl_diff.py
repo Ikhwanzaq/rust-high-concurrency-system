@@ -114,17 +114,31 @@ def main():
         "acl-bitmap-write",
         "acl-hll-read",
         "acl-hll-write",
+        "acl-coverage-read",
+        "acl-coverage-write",
+        "acl-coverage-store",
+        "acl-coverage-rename",
     )
     for client in (kvd, redis):
         client.call("ACL", "DELUSER", *test_users)
 
     require_equal("default ACL GETUSER", kvd.call("ACL", "GETUSER", "default"), redis.call("ACL", "GETUSER", "default"))
     require_equal("default ACL LIST", kvd.call("ACL", "LIST"), redis.call("ACL", "LIST"))
-    commands = set(kvd.call("ACL", "CAT", "all"))
     categories = kvd.call("ACL", "CAT")
+    require_equal("ACL CAT categories", categories, redis.call("ACL", "CAT"))
+    for category in ("all", "ALL", "@read", "missing"):
+        require_equal(
+            f"ACL CAT {category}",
+            kvd.call("ACL", "CAT", category),
+            redis.call("ACL", "CAT", category),
+        )
+    category_commands = {
+        category: set(kvd.call("ACL", "CAT", category)) for category in categories
+    }
+    commands = set().union(*category_commands.values())
     category_count = 0
     for category in categories:
-        kvd_commands = set(kvd.call("ACL", "CAT", category))
+        kvd_commands = category_commands[category]
         redis_commands = set(redis.call("ACL", "CAT", category)) & commands
         if kvd_commands != redis_commands:
             raise RuntimeError(
@@ -345,6 +359,238 @@ def main():
     require_error_contains("Redis Set store needs source read permission", store_denials[1], "NOPERM")
     require_equal("SMOVE read/write key specs", *move_replies)
 
+    coverage_results = {
+        "read key allowed": [],
+        "read key denied": [],
+        "touch read allowed": [],
+        "touch read denied": [],
+        "object read allowed": [],
+        "object read denied": [],
+        "zunion read allowed": [],
+        "zunion read denied": [],
+        "random read allowed": [],
+        "random read denied": [],
+        "expiry read allowed": [],
+        "expiry read denied": [],
+        "zintercard read allowed": [],
+        "zintercard read denied": [],
+        "write key allowed": [],
+        "write key denied": [],
+        "linsert write allowed": [],
+        "linsert write denied": [],
+        "zmpop write allowed": [],
+        "zmpop write denied": [],
+        "blmpop read/write allowed": [],
+        "blmpop read/write denied": [],
+        "bzmpop read/write allowed": [],
+        "bzmpop read/write denied": [],
+        "store key specs allowed": [],
+        "store destination denied": [],
+        "range store key specs allowed": [],
+        "range store destination denied": [],
+        "sort key specs allowed": [],
+        "sort destination denied": [],
+        "rename key specs allowed": [],
+        "rename key denied": [],
+        "renamenx key specs allowed": [],
+        "renamenx key denied": [],
+    }
+    for admin in (kvd, redis):
+        for name, rules in (
+            (
+                "acl-coverage-read",
+                (
+                    "reset", "on", ">coverage-secret", "-@all", "%R~acl:coverage:read:*",
+                    "+lpos", "+zunion", "+hrandfield", "+zrandmember", "+object",
+                    "+expiretime", "+pexpiretime", "+touch", "+zintercard",
+                ),
+            ),
+            (
+                "acl-coverage-write",
+                (
+                    "reset", "on", ">coverage-secret", "-@all",
+                    "%R~acl:coverage:write:*", "%W~acl:coverage:write:*",
+                    "+linsert", "+lmpop", "+blmpop", "+zmpop", "+bzmpop",
+                ),
+            ),
+            (
+                "acl-coverage-store",
+                (
+                    "reset", "on", ">coverage-secret", "-@all",
+                    "%W~acl:coverage:dst:*", "%R~acl:coverage:src:*",
+                    "+zrangestore", "+zunionstore", "+sort",
+                ),
+            ),
+            (
+                "acl-coverage-rename",
+                (
+                    "reset", "on", ">coverage-secret", "-@all",
+                    "%R~acl:coverage:rename:*", "%W~acl:coverage:rename:*",
+                    "+rename", "+renamenx",
+                ),
+            ),
+        ):
+            require_equal(
+                f"{name} setup",
+                admin.call("ACL", "SETUSER", name, *rules),
+                "OK",
+            )
+    for admin in (kvd, redis):
+        cases = (
+            ("read key allowed", "acl-coverage-read", ("LPOS", "acl:coverage:read:list", "x")),
+            ("read key denied", "acl-coverage-read", ("LPOS", "acl:coverage:write:list", "x")),
+            ("touch read allowed", "acl-coverage-read", ("TOUCH", "acl:coverage:read:key")),
+            ("touch read denied", "acl-coverage-read", ("TOUCH", "acl:coverage:write:key")),
+            (
+                "expiry read allowed",
+                "acl-coverage-read",
+                ("EXPIRETIME", "acl:coverage:read:key"),
+            ),
+            (
+                "expiry read denied",
+                "acl-coverage-read",
+                ("PEXPIRETIME", "acl:coverage:write:key"),
+            ),
+            (
+                "object read allowed",
+                "acl-coverage-read",
+                ("OBJECT", "ENCODING", "acl:coverage:read:key"),
+            ),
+            (
+                "object read denied",
+                "acl-coverage-read",
+                ("OBJECT", "ENCODING", "acl:coverage:write:key"),
+            ),
+            (
+                "zunion read allowed",
+                "acl-coverage-read",
+                ("ZUNION", "1", "acl:coverage:read:zset"),
+            ),
+            (
+                "zunion read denied",
+                "acl-coverage-read",
+                ("ZUNION", "1", "acl:coverage:write:zset"),
+            ),
+            (
+                "zintercard read allowed",
+                "acl-coverage-read",
+                ("ZINTERCARD", "1", "acl:coverage:read:zset"),
+            ),
+            (
+                "zintercard read denied",
+                "acl-coverage-read",
+                ("ZINTERCARD", "1", "acl:coverage:write:zset"),
+            ),
+            (
+                "random read allowed",
+                "acl-coverage-read",
+                ("HRANDFIELD", "acl:coverage:read:hash"),
+            ),
+            (
+                "random read denied",
+                "acl-coverage-read",
+                ("HRANDFIELD", "acl:coverage:write:hash"),
+            ),
+            ("write key allowed", "acl-coverage-write", ("LMPOP", "1", "acl:coverage:write:list", "LEFT")),
+            ("write key denied", "acl-coverage-write", ("LMPOP", "1", "acl:coverage:read:list", "LEFT")),
+            (
+                "blmpop read/write allowed",
+                "acl-coverage-write",
+                ("BLMPOP", "0", "1", "acl:coverage:write:list", "LEFT", "COUNT", "1"),
+            ),
+            (
+                "blmpop read/write denied",
+                "acl-coverage-write",
+                ("BLMPOP", "0", "1", "acl:coverage:read:list", "LEFT", "COUNT", "1"),
+            ),
+            (
+                "linsert write allowed",
+                "acl-coverage-write",
+                ("LINSERT", "acl:coverage:write:list", "BEFORE", "pivot", "value"),
+            ),
+            (
+                "linsert write denied",
+                "acl-coverage-write",
+                ("LINSERT", "acl:coverage:read:list", "BEFORE", "pivot", "value"),
+            ),
+            (
+                "zmpop write allowed",
+                "acl-coverage-write",
+                ("ZMPOP", "1", "acl:coverage:write:zset", "MIN"),
+            ),
+            (
+                "zmpop write denied",
+                "acl-coverage-write",
+                ("ZMPOP", "1", "acl:coverage:read:zset", "MIN"),
+            ),
+            (
+                "bzmpop read/write allowed",
+                "acl-coverage-write",
+                ("BZMPOP", "0", "1", "acl:coverage:write:zset", "MIN", "COUNT", "1"),
+            ),
+            (
+                "bzmpop read/write denied",
+                "acl-coverage-write",
+                ("BZMPOP", "0", "1", "acl:coverage:read:zset", "MIN", "COUNT", "1"),
+            ),
+            (
+                "store key specs allowed",
+                "acl-coverage-store",
+                ("ZUNIONSTORE", "acl:coverage:dst:zset", "1", "acl:coverage:src:zset"),
+            ),
+            (
+                "store destination denied",
+                "acl-coverage-store",
+                ("ZUNIONSTORE", "acl:coverage:outside:zset", "1", "acl:coverage:src:zset"),
+            ),
+            (
+                "range store key specs allowed",
+                "acl-coverage-store",
+                ("ZRANGESTORE", "acl:coverage:dst:range", "acl:coverage:src:range", "0", "-1"),
+            ),
+            (
+                "range store destination denied",
+                "acl-coverage-store",
+                ("ZRANGESTORE", "acl:coverage:outside:range", "acl:coverage:src:range", "0", "-1"),
+            ),
+            (
+                "sort key specs allowed",
+                "acl-coverage-store",
+                ("SORT", "acl:coverage:src:list", "STORE", "acl:coverage:dst:list"),
+            ),
+            (
+                "sort destination denied",
+                "acl-coverage-store",
+                ("SORT", "acl:coverage:src:list", "STORE", "acl:coverage:outside:list"),
+            ),
+            (
+                "rename key specs allowed",
+                "acl-coverage-rename",
+                ("RENAME", "acl:coverage:rename:src", "acl:coverage:rename:dst"),
+            ),
+            (
+                "rename key denied",
+                "acl-coverage-rename",
+                ("RENAME", "acl:coverage:rename:src", "acl:coverage:outside:dst"),
+            ),
+            (
+                "renamenx key specs allowed",
+                "acl-coverage-rename",
+                ("RENAMENX", "acl:coverage:rename:src", "acl:coverage:rename:dst"),
+            ),
+            (
+                "renamenx key denied",
+                "acl-coverage-rename",
+                ("RENAMENX", "acl:coverage:rename:src", "acl:coverage:outside:dst"),
+            ),
+        )
+        for label, username, command in cases:
+            coverage_results[label].append(
+                admin.call("ACL", "DRYRUN", username, *command)
+            )
+    for label, replies in coverage_results.items():
+        require_equal(f"Command coverage ACL {label}", *replies)
+
     bitmap_permissions = []
     hll_permissions = []
     for name, category, pattern, allowed, denied, target in (
@@ -447,7 +693,7 @@ def main():
     print(
         "ACL differential: PASS "
         f"(commands={len(commands)} categories={category_count} "
-        f"permission_cases=22 tcp_commands={command_count})"
+        f"permission_cases=56 tcp_commands={command_count})"
     )
 
 

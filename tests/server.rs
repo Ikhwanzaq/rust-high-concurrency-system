@@ -420,9 +420,42 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
             servers[0].addr.port()
         ))
     );
+    let crossslot = Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into());
+    assert_eq!(clients[0].cmd(&["MGET", &key_a, &key_b]).await, crossslot);
+    assert_eq!(clients[0].cmd(&["RENAME", &key_a, &key_b]).await, crossslot);
     assert_eq!(
-        clients[0].cmd(&["MGET", &key_a, &key_b]).await,
-        Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
+        clients[0].cmd(&["ZUNION", "2", &key_a, &key_b]).await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["ZUNIONSTORE", "z:dst", "2", &key_a, &key_b])
+            .await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0].cmd(&["ZINTERCARD", "2", &key_a, &key_b]).await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["LMPOP", "2", &key_a, &key_b, "LEFT"])
+            .await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0]
+            .cmd(&["BZMPOP", "0", "2", &key_a, &key_b, "MIN"])
+            .await,
+        crossslot
+    );
+    assert_eq!(
+        clients[0].cmd(&["SORT", &key_a, "BY", "weight:*"]).await,
+        Reply::Error("ERR BY option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.".into())
+    );
+    assert_eq!(
+        clients[0].cmd(&["SORT", &key_a, "GET", "value:*"]).await,
+        Reply::Error("ERR GET option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.".into())
     );
     let slot_b = key_slot(key_b.as_bytes());
     let set_tag = (0..100_000)
@@ -474,7 +507,6 @@ async fn cluster_commands_route_slots_and_rehash_exactly() {
             .await,
         Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into())
     );
-    let crossslot = Reply::Error("CROSSSLOT Keys in request don't hash to the same slot".into());
     assert_eq!(
         clients[0]
             .cmd(&["BITOP", "OR", "bitmap:destination", &key_a, &key_b])
@@ -2560,6 +2592,368 @@ async fn blocking_list_conservation_32_producers_32_consumers() {
         assert_eq!(client.cmd(&["LLEN", key]).await, Reply::Int(0));
     }
     assert_eq!(srv.shared.store.blocked_clients(), 0);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn blocking_multipop_conservation_32_producers_32_consumers() {
+    const CLIENTS: usize = 32;
+    const ITEMS_PER_CLIENT: usize = 32;
+    let srv = start(Config { shards: 4, ..cfg() }).await;
+
+    let mut list_consumers = tokio::task::JoinSet::new();
+    for _ in 0..CLIENTS {
+        let addr = srv.addr;
+        list_consumers.spawn(async move {
+            let mut client = Client::connect(addr).await;
+            let mut values = Vec::with_capacity(ITEMS_PER_CLIENT);
+            while values.len() < ITEMS_PER_CLIENT {
+                match client
+                    .cmd(&[
+                        "BLMPOP", "5", "4", "list:0", "list:1", "list:2", "list:3", "LEFT",
+                        "COUNT", "1",
+                    ])
+                    .await
+                {
+                    Reply::Array(Some(mut result)) if result.len() == 2 => {
+                        let Reply::Array(Some(mut values_reply)) = result.pop().unwrap() else {
+                            panic!("BLMPOP returned invalid values");
+                        };
+                        let Reply::Bulk(Some(value)) = values_reply.pop().unwrap() else {
+                            panic!("BLMPOP returned invalid member");
+                        };
+                        values.push(String::from_utf8(value.to_vec()).unwrap());
+                    }
+                    Reply::Array(None) => {}
+                    reply => panic!("BLMPOP returned unexpected reply: {reply:?}"),
+                }
+            }
+            values
+        });
+    }
+    eventually("all BLMPOP consumers blocked", || {
+        srv.shared.store.blocked_clients() == CLIENTS as u64
+    })
+    .await;
+    let mut list_producers = tokio::task::JoinSet::new();
+    for producer in 0..CLIENTS {
+        let addr = srv.addr;
+        list_producers.spawn(async move {
+            let mut client = Client::connect(addr).await;
+            for item in 0..ITEMS_PER_CLIENT {
+                let key = format!("list:{}", (producer + item) % 4);
+                let value = format!("list-{producer}-{item}");
+                assert!(matches!(
+                    client.cmd(&["RPUSH", &key, &value]).await,
+                    Reply::Int(_)
+                ));
+            }
+        });
+    }
+    while let Some(result) = list_producers.join_next().await {
+        result.unwrap();
+    }
+    let mut list_consumed = HashSet::with_capacity(CLIENTS * ITEMS_PER_CLIENT);
+    while let Some(result) = list_consumers.join_next().await {
+        for value in result.unwrap() {
+            assert!(
+                list_consumed.insert(value),
+                "list value consumed more than once"
+            );
+        }
+    }
+    let list_expected: HashSet<_> = (0..CLIENTS)
+        .flat_map(|producer| {
+            (0..ITEMS_PER_CLIENT).map(move |item| format!("list-{producer}-{item}"))
+        })
+        .collect();
+    assert_eq!(list_consumed, list_expected);
+
+    let mut zset_consumers = tokio::task::JoinSet::new();
+    for _ in 0..CLIENTS {
+        let addr = srv.addr;
+        zset_consumers.spawn(async move {
+            let mut client = Client::connect(addr).await;
+            let mut values = Vec::with_capacity(ITEMS_PER_CLIENT);
+            while values.len() < ITEMS_PER_CLIENT {
+                match client
+                    .cmd(&[
+                        "BZMPOP", "5", "4", "zset:0", "zset:1", "zset:2", "zset:3", "MIN", "COUNT",
+                        "1",
+                    ])
+                    .await
+                {
+                    Reply::Array(Some(mut result)) if result.len() == 2 => {
+                        let Reply::Array(Some(mut pairs)) = result.pop().unwrap() else {
+                            panic!("BZMPOP returned invalid pairs");
+                        };
+                        let Reply::Array(Some(mut pair)) = pairs.remove(0) else {
+                            panic!("BZMPOP returned invalid pair");
+                        };
+                        let Reply::Bulk(Some(value)) = pair.remove(0) else {
+                            panic!("BZMPOP returned invalid member");
+                        };
+                        values.push(String::from_utf8(value.to_vec()).unwrap());
+                    }
+                    Reply::Array(None) => {}
+                    reply => panic!("BZMPOP returned unexpected reply: {reply:?}"),
+                }
+            }
+            values
+        });
+    }
+    eventually("all BZMPOP consumers blocked", || {
+        srv.shared.store.blocked_clients() == CLIENTS as u64
+    })
+    .await;
+    let mut zset_producers = tokio::task::JoinSet::new();
+    for producer in 0..CLIENTS {
+        let addr = srv.addr;
+        zset_producers.spawn(async move {
+            let mut client = Client::connect(addr).await;
+            for item in 0..ITEMS_PER_CLIENT {
+                let key = format!("zset:{}", (producer + item) % 4);
+                let value = format!("zset-{producer}-{item}");
+                assert_eq!(
+                    client.cmd(&["ZADD", &key, &item.to_string(), &value]).await,
+                    Reply::Int(1)
+                );
+            }
+        });
+    }
+    while let Some(result) = zset_producers.join_next().await {
+        result.unwrap();
+    }
+    let mut zset_consumed = HashSet::with_capacity(CLIENTS * ITEMS_PER_CLIENT);
+    while let Some(result) = zset_consumers.join_next().await {
+        for value in result.unwrap() {
+            assert!(
+                zset_consumed.insert(value),
+                "zset value consumed more than once"
+            );
+        }
+    }
+    let zset_expected: HashSet<_> = (0..CLIENTS)
+        .flat_map(|producer| {
+            (0..ITEMS_PER_CLIENT).map(move |item| format!("zset-{producer}-{item}"))
+        })
+        .collect();
+    assert_eq!(zset_consumed, zset_expected);
+    assert_eq!(zset_consumed.len(), CLIENTS * ITEMS_PER_CLIENT);
+    assert_eq!(srv.shared.store.blocked_clients(), 0);
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn command_coverage_generic_list_hash_zset_and_sort() {
+    let srv = start(cfg()).await;
+    let mut client = Client::connect(srv.addr).await;
+    assert_eq!(
+        client.cmd(&["RENAME", "missing", "destination"]).await,
+        Reply::Error("ERR no such key".into())
+    );
+    assert_eq!(
+        client.cmd(&["SET", "rename:src", "value"]).await,
+        Reply::ok()
+    );
+    assert_eq!(
+        client.cmd(&["RENAME", "rename:src", "rename:dst"]).await,
+        Reply::ok()
+    );
+    assert_eq!(
+        client.cmd(&["RENAMENX", "rename:dst", "rename:dst"]).await,
+        Reply::Int(0)
+    );
+    assert_eq!(
+        client.cmd(&["TOUCH", "rename:dst", "missing"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&["OBJECT", "ENCODING", "rename:dst"]).await,
+        Reply::bulk("embstr")
+    );
+    assert_eq!(
+        client.cmd(&["OBJECT", "FREQ", "rename:dst"]).await,
+        Reply::Error("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.".into())
+    );
+    assert_eq!(
+        client.cmd(&["EXPIRETIME", "rename:dst"]).await,
+        Reply::Int(-1)
+    );
+    assert_eq!(
+        client.cmd(&["PEXPIRETIME", "rename:dst"]).await,
+        Reply::Int(-1)
+    );
+
+    assert_eq!(
+        client.cmd(&["RPUSH", "list", "a", "c"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["LINSERT", "list", "BEFORE", "c", "b"]).await,
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client
+            .cmd(&["LINSERT", "list", "AFTER", "missing-pivot", "x"])
+            .await,
+        Reply::Int(-1)
+    );
+    assert_eq!(
+        client
+            .cmd(&["LINSERT", "missing", "AFTER", "pivot", "x"])
+            .await,
+        Reply::Int(0)
+    );
+    assert_eq!(
+        client.cmd(&["LPOS", "list", "b", "COUNT", "2"]).await,
+        Reply::Array(Some(vec![Reply::Int(1)]))
+    );
+    assert_eq!(
+        client
+            .cmd(&["LMPOP", "1", "list", "LEFT", "COUNT", "2"])
+            .await,
+        Reply::Array(Some(vec![
+            Reply::bulk("list"),
+            Reply::Array(Some(vec![Reply::bulk("a"), Reply::bulk("b")]))
+        ]))
+    );
+
+    assert_eq!(
+        client.cmd(&["ZADD", "za", "1", "a", "2", "b"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["ZADD", "zb", "2", "a", "3", "c"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["ZUNION", "2", "za", "zb", "WITHSCORES"]).await,
+        Reply::Array(Some(vec![
+            Reply::bulk("b"),
+            Reply::bulk("2"),
+            Reply::bulk("a"),
+            Reply::bulk("3"),
+            Reply::bulk("c"),
+            Reply::bulk("3"),
+        ]))
+    );
+    assert_eq!(
+        client.cmd(&["ZINTERCARD", "2", "za", "zb"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client
+            .cmd(&["ZUNIONSTORE", "zstore", "2", "za", "zb"])
+            .await,
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client
+            .cmd(&["ZRANGESTORE", "zrange", "zstore", "0", "1"])
+            .await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client
+            .cmd(&["ZMPOP", "1", "zstore", "MIN", "COUNT", "2"])
+            .await,
+        Reply::Array(Some(vec![
+            Reply::bulk("zstore"),
+            Reply::Array(Some(vec![
+                Reply::Array(Some(vec![Reply::bulk("b"), Reply::bulk("2")])),
+                Reply::Array(Some(vec![Reply::bulk("a"), Reply::bulk("3")])),
+            ]))
+        ]))
+    );
+
+    assert_eq!(
+        client
+            .cmd(&["HSET", "hash", "a", "value-a", "b", "value-b"])
+            .await,
+        Reply::Int(2)
+    );
+    let random_field = client.cmd(&["HRANDFIELD", "hash"]).await;
+    assert!(matches!(random_field, Reply::Bulk(Some(field)) if field == "a" || field == "b"));
+
+    assert_eq!(
+        client.cmd(&["RPUSH", "sort:list", "3", "1", "2"]).await,
+        Reply::Int(3)
+    );
+    assert_eq!(
+        client.cmd(&["SORT", "sort:list"]).await,
+        Reply::Array(Some(vec![
+            Reply::bulk("1"),
+            Reply::bulk("2"),
+            Reply::bulk("3"),
+        ]))
+    );
+    assert_eq!(
+        client.cmd(&["SORT", "sort:list", "BY", "nosort"]).await,
+        Reply::Array(Some(vec![
+            Reply::bulk("3"),
+            Reply::bulk("1"),
+            Reply::bulk("2"),
+        ]))
+    );
+    assert_eq!(
+        client.cmd(&["HSET", "hash:1", "name", "first",]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&["HSET", "hash:2", "name", "second",]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client
+            .cmd(&["SORT", "sort:list", "BY", "nosort", "GET", "hash:*->name",])
+            .await,
+        Reply::Array(Some(vec![
+            Reply::Bulk(None),
+            Reply::bulk("first"),
+            Reply::bulk("second"),
+        ]))
+    );
+
+    assert_eq!(
+        client.cmd(&["RPUSH", "multi:list", "a", "c"]).await,
+        Reply::Int(2)
+    );
+    assert_eq!(
+        client.cmd(&["ZADD", "multi:z1", "1", "a"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&["ZADD", "multi:z2", "2", "b"]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        client.cmd(&["SET", "multi:rename-src", "value"]).await,
+        Reply::ok()
+    );
+    assert_eq!(client.cmd(&["MULTI"]).await, Reply::ok());
+    assert_eq!(
+        client
+            .cmd(&["LINSERT", "multi:list", "BEFORE", "c", "b"])
+            .await,
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        client
+            .cmd(&["ZUNIONSTORE", "multi:dst", "2", "multi:z1", "multi:z2"])
+            .await,
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        client
+            .cmd(&["RENAME", "multi:rename-src", "multi:rename-dst"])
+            .await,
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        client.cmd(&["EXEC"]).await,
+        Reply::Array(Some(vec![Reply::Int(3), Reply::Int(2), Reply::ok(),]))
+    );
     srv.stop().await;
 }
 

@@ -1,6 +1,7 @@
 //! Command dispatch: one function from parsed arguments to a reply.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
@@ -1013,7 +1014,7 @@ fn acl_command(
             arity(args, args.len() == 2 || args.len() == 3)?;
             let category = args
                 .get(2)
-                .map(|value| String::from_utf8_lossy(value).to_ascii_lowercase());
+                .map(|value| String::from_utf8_lossy(value).into_owned());
             let items = acl.categories(category.as_deref())?;
             resp::array_len(out, items.len());
             for item in items {
@@ -1076,8 +1077,16 @@ fn acl_command(
                     )
                 })
                 .collect::<Vec<_>>();
-            acl.check_user(username, &command_name, &accesses)?;
-            resp::simple(out, "OK");
+            match acl.check_user(username, &command_name, &accesses) {
+                Ok(()) => resp::simple(out, "OK"),
+                Err(error) => {
+                    if let Some(message) = error.strip_prefix("NOPERM ") {
+                        resp::bulk(out, message.as_bytes());
+                    } else {
+                        return Err(error);
+                    }
+                }
+            }
         }
         b"SAVE" => {
             arity(args, args.len() == 2)?;
@@ -1166,6 +1175,9 @@ fn cluster_command_slot(
     queueing: bool,
     read_only: bool,
 ) -> Result<Option<u16>, String> {
+    if cx.cluster.is_some() && matches!(name, b"SORT" | b"SORT_RO") {
+        validate_sort_cluster_patterns(args)?;
+    }
     if let Some(key) = single_command_key(name, args) {
         let slot = crate::cluster::key_slot(key);
         if !queueing {
@@ -1197,6 +1209,50 @@ fn cluster_command_slot(
         cluster_route_keys(cx, state, &keys, slot, asking, name, read_only)?;
     }
     Ok(Some(slot))
+}
+
+fn sort_pattern_slot(pattern: &[u8], source_slot: u16) -> bool {
+    let key_pattern = pattern
+        .windows(2)
+        .position(|window| window == b"->")
+        .map_or(pattern, |arrow| &pattern[..arrow]);
+    if !key_pattern.contains(&b'*') {
+        return crate::cluster::key_slot(key_pattern) == source_slot;
+    }
+    let Some(open) = key_pattern.iter().position(|byte| *byte == b'{') else {
+        return false;
+    };
+    let Some(relative_close) = key_pattern[open + 1..]
+        .iter()
+        .position(|byte| *byte == b'}')
+    else {
+        return false;
+    };
+    let close = open + 1 + relative_close;
+    if close == open + 1 || key_pattern[open + 1..close].contains(&b'*') {
+        return false;
+    }
+    crate::cluster::key_slot(key_pattern) == source_slot
+}
+
+fn validate_sort_cluster_patterns(args: &[Bytes]) -> Result<(), String> {
+    let Ok(options) = parse_sort_args(&args[0].to_ascii_uppercase(), args) else {
+        return Ok(());
+    };
+    let source_slot = args.get(1).map_or(0, |key| crate::cluster::key_slot(key));
+    if options.by.as_ref().is_some_and(|pattern| {
+        !pattern.eq_ignore_ascii_case(b"nosort") && !sort_pattern_slot(pattern, source_slot)
+    }) {
+        return Err("ERR BY option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.".into());
+    }
+    if options
+        .gets
+        .iter()
+        .any(|pattern| pattern.as_ref() != b"#" && !sort_pattern_slot(pattern, source_slot))
+    {
+        return Err("ERR GET option of SORT denied in Cluster mode when keys formed by the pattern may be in different slots.".into());
+    }
+    Ok(())
 }
 
 fn single_command_key<'a>(name: &[u8], args: &'a [Bytes]) -> Option<&'a Bytes> {
@@ -1349,6 +1405,10 @@ fn is_readonly_command(command: &[u8]) -> bool {
             | b"TTL"
             | b"PTTL"
             | b"TYPE"
+            | b"EXPIRETIME"
+            | b"PEXPIRETIME"
+            | b"TOUCH"
+            | b"OBJECT"
             | b"HGET"
             | b"HMGET"
             | b"HLEN"
@@ -1371,6 +1431,7 @@ fn is_readonly_command(command: &[u8]) -> bool {
             | b"LLEN"
             | b"LRANGE"
             | b"LINDEX"
+            | b"LPOS"
             | b"ZCARD"
             | b"ZSCORE"
             | b"ZMSCORE"
@@ -1384,6 +1445,13 @@ fn is_readonly_command(command: &[u8]) -> bool {
             | b"ZRANGEBYLEX"
             | b"ZREVRANGEBYLEX"
             | b"ZREVRANGE"
+            | b"ZUNION"
+            | b"ZINTER"
+            | b"ZDIFF"
+            | b"ZINTERCARD"
+            | b"ZRANDMEMBER"
+            | b"HRANDFIELD"
+            | b"SORT_RO"
             | b"XLEN"
             | b"XRANGE"
             | b"XREVRANGE"
@@ -1523,6 +1591,8 @@ pub fn is_blocking_command(args: &[Bytes]) -> bool {
         || name.eq_ignore_ascii_case(b"BLMOVE")
         || name.eq_ignore_ascii_case(b"BZPOPMIN")
         || name.eq_ignore_ascii_case(b"BZPOPMAX")
+        || name.eq_ignore_ascii_case(b"BLMPOP")
+        || name.eq_ignore_ascii_case(b"BZMPOP")
         || name.eq_ignore_ascii_case(b"MIGRATE")
     {
         return true;
@@ -1614,6 +1684,1333 @@ fn create_blocking_stream_group_consumers(
     Ok(created)
 }
 
+fn parse_multipop_args(
+    args: &[Bytes],
+    blocking: bool,
+    sorted_set: bool,
+) -> Result<(Option<Duration>, Vec<Bytes>, ListSide, usize), String> {
+    let numkeys_at = if blocking { 2 } else { 1 };
+    arity(args, args.len() >= numkeys_at + 3)?;
+    let timeout = if blocking {
+        blocking_timeout(&args[1])?
+    } else {
+        None
+    };
+    let numkeys = int_arg(&args[numkeys_at]).map_err(|_| "ERR numkeys should be greater than 0")?;
+    if numkeys <= 0 {
+        return Err("ERR numkeys should be greater than 0".into());
+    }
+    let numkeys = usize::try_from(numkeys).map_err(|_| "ERR value is out of range")?;
+    let keys_at = numkeys_at + 1;
+    let direction_at = keys_at
+        .checked_add(numkeys)
+        .filter(|end| *end < args.len())
+        .ok_or("ERR syntax error")?;
+    let direction = &args[direction_at];
+    let side = if sorted_set {
+        if direction.eq_ignore_ascii_case(b"MIN") {
+            ListSide::Left
+        } else if direction.eq_ignore_ascii_case(b"MAX") {
+            ListSide::Right
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    } else {
+        list_side(direction)?
+    };
+    let count = if direction_at + 1 == args.len() {
+        1
+    } else if direction_at + 3 == args.len()
+        && args[direction_at + 1].eq_ignore_ascii_case(b"COUNT")
+    {
+        let count = int_arg(&args[direction_at + 2])?;
+        if count <= 0 {
+            return Err("ERR COUNT argument must be greater than 0".into());
+        }
+        usize::try_from(count).map_err(|_| "ERR value is out of range")?
+    } else {
+        return Err("ERR syntax error".into());
+    };
+    Ok((timeout, args[keys_at..direction_at].to_vec(), side, count))
+}
+
+struct ListPosArgs {
+    rank: i64,
+    count: Option<usize>,
+    maxlen: Option<usize>,
+}
+
+fn parse_lpos_args(args: &[Bytes]) -> Result<ListPosArgs, String> {
+    arity(args, args.len() >= 3)?;
+    let mut parsed = ListPosArgs {
+        rank: 1,
+        count: None,
+        maxlen: None,
+    };
+    let mut seen_rank = false;
+    let mut seen_count = false;
+    let mut seen_maxlen = false;
+    let mut index = 3;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"RANK") && !seen_rank {
+            parsed.rank = int_arg(args.get(index + 1).ok_or("ERR syntax error")?)?;
+            if parsed.rank == 0 {
+                return Err("ERR RANK can't be zero".into());
+            }
+            seen_rank = true;
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"COUNT") && !seen_count {
+            let count = int_arg(args.get(index + 1).ok_or("ERR syntax error")?)?;
+            if count < 0 {
+                return Err("ERR COUNT can't be negative".into());
+            }
+            parsed.count = Some(usize::try_from(count).map_err(|_| "ERR value is out of range")?);
+            seen_count = true;
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"MAXLEN") && !seen_maxlen {
+            let maxlen = int_arg(args.get(index + 1).ok_or("ERR syntax error")?)?;
+            if maxlen < 0 {
+                return Err("ERR MAXLEN can't be negative".into());
+            }
+            parsed.maxlen = Some(usize::try_from(maxlen).map_err(|_| "ERR value is out of range")?);
+            seen_maxlen = true;
+            index += 2;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    Ok(parsed)
+}
+
+#[derive(Clone, Copy)]
+enum ZAggregate {
+    Sum,
+    Min,
+    Max,
+}
+
+struct ZMultiArgs {
+    destination: Option<Bytes>,
+    keys: Vec<Bytes>,
+    weights: Vec<f64>,
+    aggregate: ZAggregate,
+    with_scores: bool,
+}
+
+fn parse_zmulti_args(name: &[u8], args: &[Bytes]) -> Result<ZMultiArgs, String> {
+    let is_store = matches!(name, b"ZUNIONSTORE" | b"ZINTERSTORE" | b"ZDIFFSTORE");
+    arity(args, args.len() >= if is_store { 4 } else { 3 })?;
+    let numkeys_at = if is_store { 2 } else { 1 };
+    let numkeys = int_arg(&args[numkeys_at])?;
+    if numkeys <= 0 {
+        return Err("ERR numkeys should be greater than 0".into());
+    }
+    let numkeys = usize::try_from(numkeys).map_err(|_| "ERR value is out of range")?;
+    let keys_at = numkeys_at + 1;
+    let options_at = keys_at
+        .checked_add(numkeys)
+        .filter(|end| *end <= args.len())
+        .ok_or("ERR syntax error")?;
+    let is_diff = matches!(name, b"ZDIFF" | b"ZDIFFSTORE");
+    let mut parsed = ZMultiArgs {
+        destination: is_store.then(|| args[1].clone()),
+        keys: args[keys_at..options_at].to_vec(),
+        weights: vec![1.0; numkeys],
+        aggregate: ZAggregate::Sum,
+        with_scores: false,
+    };
+    let mut seen_weights = false;
+    let mut seen_aggregate = false;
+    let mut seen_scores = false;
+    let mut index = options_at;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"WEIGHTS") && !seen_weights && !is_diff {
+            if args.len() < index + 1 + numkeys {
+                return Err("ERR syntax error".into());
+            }
+            parsed.weights.clear();
+            for value in &args[index + 1..index + 1 + numkeys] {
+                let weight = std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|value| value.parse::<f64>().ok())
+                    .filter(|value| !value.is_nan())
+                    .ok_or("ERR weight value is not a float")?;
+                parsed.weights.push(weight);
+            }
+            seen_weights = true;
+            index += 1 + numkeys;
+        } else if args[index].eq_ignore_ascii_case(b"AGGREGATE") && !seen_aggregate && !is_diff {
+            parsed.aggregate = match args.get(index + 1).map(Bytes::as_ref) {
+                Some(value) if value.eq_ignore_ascii_case(b"SUM") => ZAggregate::Sum,
+                Some(value) if value.eq_ignore_ascii_case(b"MIN") => ZAggregate::Min,
+                Some(value) if value.eq_ignore_ascii_case(b"MAX") => ZAggregate::Max,
+                _ => return Err("ERR syntax error".into()),
+            };
+            seen_aggregate = true;
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"WITHSCORES") && !seen_scores && !is_store {
+            parsed.with_scores = true;
+            seen_scores = true;
+            index += 1;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    Ok(parsed)
+}
+
+struct ZInterCardArgs {
+    keys: Vec<Bytes>,
+    limit: Option<usize>,
+}
+
+fn parse_zintercard_args(args: &[Bytes]) -> Result<ZInterCardArgs, String> {
+    arity(args, args.len() >= 3)?;
+    let numkeys = int_arg(&args[1])?;
+    if numkeys <= 0 {
+        return Err("ERR numkeys should be greater than 0".into());
+    }
+    let numkeys = usize::try_from(numkeys).map_err(|_| "ERR value is out of range")?;
+    let options_at = 2usize
+        .checked_add(numkeys)
+        .filter(|end| *end <= args.len())
+        .ok_or("ERR syntax error")?;
+    let mut limit = None;
+    let mut index = options_at;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"LIMIT") && limit.is_none() && index + 2 == args.len()
+        {
+            let value = int_arg(&args[index + 1])?;
+            if value < 0 {
+                return Err("ERR LIMIT can't be negative".into());
+            }
+            limit = Some(usize::try_from(value).map_err(|_| "ERR value is out of range")?);
+            index += 2;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    Ok(ZInterCardArgs {
+        keys: args[2..options_at].to_vec(),
+        limit,
+    })
+}
+
+struct RandomArgs {
+    count: Option<i64>,
+    with_values: bool,
+}
+
+fn parse_random_args(name: &[u8], args: &[Bytes]) -> Result<RandomArgs, String> {
+    arity(args, args.len() == 2 || args.len() == 3 || args.len() == 4)?;
+    let with_keyword = if name == b"HRANDFIELD" {
+        b"WITHVALUES".as_slice()
+    } else {
+        b"WITHSCORES".as_slice()
+    };
+    let mut parsed = RandomArgs {
+        count: None,
+        with_values: false,
+    };
+    if args.len() >= 3 {
+        let count = int_arg(&args[2])?;
+        if count == i64::MIN {
+            return Err("ERR value is out of range, value must between -9223372036854775807 and 9223372036854775807".into());
+        }
+        parsed.count = Some(count);
+    }
+    if args.len() == 4 {
+        if parsed.count.is_none() || !args[3].eq_ignore_ascii_case(with_keyword) {
+            return Err("ERR syntax error".into());
+        }
+        parsed.with_values = true;
+    }
+    Ok(parsed)
+}
+
+#[derive(Default)]
+struct SortArgs {
+    by: Option<Bytes>,
+    limit: Option<(i64, i64)>,
+    gets: Vec<Bytes>,
+    descending: bool,
+    alpha: bool,
+    store: Option<Bytes>,
+}
+
+enum ZStoreRange {
+    Rank {
+        start: i64,
+        stop: i64,
+    },
+    Score {
+        min: (f64, bool),
+        max: (f64, bool),
+    },
+    Lex {
+        min: Option<(Bytes, bool)>,
+        max: Option<(Bytes, bool)>,
+    },
+}
+
+struct ZRangeStoreArgs {
+    destination: Bytes,
+    source: Bytes,
+    range: ZStoreRange,
+    reverse: bool,
+    offset: usize,
+    limit: Option<usize>,
+}
+
+fn parse_zrangestore_args(args: &[Bytes]) -> Result<ZRangeStoreArgs, String> {
+    arity(args, args.len() >= 5)?;
+    let mut mode = 0;
+    let mut reverse = false;
+    let mut limit = None;
+    let mut offset = 0;
+    let mut index = 5;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"BYSCORE") && mode == 0 {
+            mode = 1;
+        } else if args[index].eq_ignore_ascii_case(b"BYLEX") && mode == 0 {
+            mode = 2;
+        } else if args[index].eq_ignore_ascii_case(b"REV") && !reverse {
+            reverse = true;
+        } else if args[index].eq_ignore_ascii_case(b"LIMIT") && limit.is_none() {
+            let (parsed_offset, parsed_limit) = zset_limit(
+                args.get(index + 1).ok_or("ERR syntax error")?,
+                args.get(index + 2).ok_or("ERR syntax error")?,
+            )?;
+            offset = parsed_offset;
+            limit = parsed_limit;
+            index += 2;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+        index += 1;
+    }
+    let range = match mode {
+        0 => {
+            if limit.is_some() {
+                return Err("ERR syntax error".into());
+            }
+            ZStoreRange::Rank {
+                start: int_arg(&args[3])?,
+                stop: int_arg(&args[4])?,
+            }
+        }
+        1 => {
+            let (min, max) = if reverse {
+                (&args[4], &args[3])
+            } else {
+                (&args[3], &args[4])
+            };
+            ZStoreRange::Score {
+                min: zset_score_bound(min)?,
+                max: zset_score_bound(max)?,
+            }
+        }
+        _ => {
+            let (min, max) = if reverse {
+                (&args[4], &args[3])
+            } else {
+                (&args[3], &args[4])
+            };
+            ZStoreRange::Lex {
+                min: zset_lex_bound(min)?,
+                max: zset_lex_bound(max)?,
+            }
+        }
+    };
+    Ok(ZRangeStoreArgs {
+        destination: args[1].clone(),
+        source: args[2].clone(),
+        range,
+        reverse,
+        offset,
+        limit,
+    })
+}
+
+fn parse_sort_args(name: &[u8], args: &[Bytes]) -> Result<SortArgs, String> {
+    arity(args, args.len() >= 2)?;
+    let mut parsed = SortArgs::default();
+    let mut seen_by = false;
+    let mut seen_limit = false;
+    let mut seen_order = false;
+    let mut seen_alpha = false;
+    let mut index = 2;
+    while index < args.len() {
+        if args[index].eq_ignore_ascii_case(b"BY") && !seen_by {
+            parsed.by = Some(args.get(index + 1).ok_or("ERR syntax error")?.clone());
+            seen_by = true;
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"LIMIT") && !seen_limit {
+            let offset = int_arg(args.get(index + 1).ok_or("ERR syntax error")?)?;
+            let count = int_arg(args.get(index + 2).ok_or("ERR syntax error")?)?;
+            parsed.limit = Some((offset, count));
+            seen_limit = true;
+            index += 3;
+        } else if args[index].eq_ignore_ascii_case(b"GET") {
+            parsed
+                .gets
+                .push(args.get(index + 1).ok_or("ERR syntax error")?.clone());
+            index += 2;
+        } else if args[index].eq_ignore_ascii_case(b"ASC") && !seen_order {
+            parsed.descending = false;
+            seen_order = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"DESC") && !seen_order {
+            parsed.descending = true;
+            seen_order = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"ALPHA") && !seen_alpha {
+            parsed.alpha = true;
+            seen_alpha = true;
+            index += 1;
+        } else if args[index].eq_ignore_ascii_case(b"STORE")
+            && name == b"SORT"
+            && parsed.store.is_none()
+        {
+            parsed.store = Some(args.get(index + 1).ok_or("ERR syntax error")?.clone());
+            index += 2;
+        } else {
+            return Err("ERR syntax error".into());
+        }
+    }
+    Ok(parsed)
+}
+
+fn validate_coverage_command(name: &[u8], args: &[Bytes]) -> R {
+    match name {
+        b"RENAME" | b"RENAMENX" => arity(args, args.len() == 3),
+        b"TOUCH" => arity(args, args.len() >= 2),
+        b"OBJECT" => {
+            if args.len() == 1 {
+                return Err("ERR wrong number of arguments for 'object' command".into());
+            }
+            let subcommand = args[1].to_ascii_lowercase();
+            let expected_arity = match subcommand.as_slice() {
+                b"help" => 2,
+                b"encoding" | b"refcount" | b"idletime" | b"freq" => 3,
+                _ => {
+                    return Err(format!(
+                        "ERR unknown subcommand '{}'. Try OBJECT HELP.",
+                        String::from_utf8_lossy(&args[1])
+                    ));
+                }
+            };
+            if args.len() == expected_arity {
+                Ok(())
+            } else {
+                let name = String::from_utf8_lossy(&subcommand).to_ascii_lowercase();
+                Err(format!(
+                    "ERR wrong number of arguments for 'object|{name}' command"
+                ))
+            }
+        }
+        b"EXPIRETIME" | b"PEXPIRETIME" => arity(args, args.len() == 2),
+        b"LINSERT" => {
+            arity(args, args.len() == 5)?;
+            if args[2].eq_ignore_ascii_case(b"BEFORE") || args[2].eq_ignore_ascii_case(b"AFTER") {
+                Ok(())
+            } else {
+                Err("ERR syntax error".into())
+            }
+        }
+        b"LPOS" => parse_lpos_args(args).map(|_| ()),
+        b"LMPOP" | b"BLMPOP" => parse_multipop_args(args, name == b"BLMPOP", false).map(|_| ()),
+        b"ZMPOP" | b"BZMPOP" => parse_multipop_args(args, name == b"BZMPOP", true).map(|_| ()),
+        b"ZUNION" | b"ZINTER" | b"ZDIFF" | b"ZUNIONSTORE" | b"ZINTERSTORE" | b"ZDIFFSTORE" => {
+            parse_zmulti_args(name, args).map(|_| ())
+        }
+        b"ZINTERCARD" => parse_zintercard_args(args).map(|_| ()),
+        b"ZRANDMEMBER" | b"HRANDFIELD" => parse_random_args(name, args).map(|_| ()),
+        b"ZRANGESTORE" => parse_zrangestore_args(args).map(|_| ()),
+        b"SORT" | b"SORT_RO" => parse_sort_args(name, args).map(|_| ()),
+        _ => Err("ERR syntax error".into()),
+    }
+}
+
+fn execute_coverage_command(
+    name: &[u8],
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    validate_coverage_command(name, args)?;
+    match name {
+        b"RENAME" | b"RENAMENX" => execute_rename(name, args, cx, txn, out),
+        b"TOUCH" => {
+            let count = txn.touch(&args[1..], cx.now);
+            resp::int(out, count as i64);
+            Ok(())
+        }
+        b"OBJECT" => execute_object(args, cx.now, txn, out),
+        b"EXPIRETIME" | b"PEXPIRETIME" => {
+            match txn.expiration_ms(&args[1], cx.now) {
+                None => resp::int(out, -2),
+                Some(None) => resp::int(out, -1),
+                Some(Some(expires_at)) if name == b"EXPIRETIME" => {
+                    let expires_at = expires_at / 1000 + u64::from(expires_at % 1000 >= 500);
+                    resp::int(out, expires_at as i64)
+                }
+                Some(Some(expires_at)) => resp::int(out, expires_at as i64),
+            }
+            Ok(())
+        }
+        b"LINSERT" => execute_linsert(args, cx, txn, out),
+        b"LPOS" => execute_lpos(args, cx.now, txn, out),
+        b"LMPOP" | b"BLMPOP" => execute_lmpop(name, args, cx, txn, out),
+        b"ZUNION" | b"ZINTER" | b"ZDIFF" | b"ZUNIONSTORE" | b"ZINTERSTORE" | b"ZDIFFSTORE" => {
+            execute_zmulti(name, args, cx, txn, out)
+        }
+        b"ZINTERCARD" => execute_zintercard(args, cx.now, txn, out),
+        b"ZRANGESTORE" => execute_zrangestore(args, cx, txn, out),
+        b"ZRANDMEMBER" => execute_zrandmember(args, cx.now, txn, out),
+        b"ZMPOP" | b"BZMPOP" => execute_zmpop(name, args, cx, txn, out),
+        b"HRANDFIELD" => execute_hrandfield(args, cx.now, txn, out),
+        b"SORT" | b"SORT_RO" => execute_sort(name, args, cx, txn, out),
+        _ => Err("ERR syntax error".into()),
+    }
+}
+
+fn execute_rename(
+    name: &[u8],
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let src = &args[1];
+    let dst = &args[2];
+    let Some((value, expires_at, _)) = txn.object_info(src, cx.now) else {
+        return Err("ERR no such key".into());
+    };
+    if src == dst {
+        if name == b"RENAMENX" {
+            resp::int(out, 0);
+        } else {
+            resp::simple(out, "OK");
+        }
+        return Ok(());
+    }
+    if name == b"RENAMENX" && txn.exists(std::slice::from_ref(dst), cx.now) != 0 {
+        resp::int(out, 0);
+        return Ok(());
+    }
+    let destination_created = txn.exists(std::slice::from_ref(dst), cx.now) == 0;
+    txn.del(std::slice::from_ref(src), cx.now);
+    txn.replace_value(dst.clone(), value, expires_at, cx.now)
+        .map_err(store_err)?;
+    if destination_created {
+        notify_new_key(cx.store, dst);
+    }
+    cx.store
+        .notify_keyspace_event(crate::notify::CLASS_GENERIC, b"rename_from", src);
+    cx.store
+        .notify_keyspace_event(crate::notify::CLASS_GENERIC, b"rename_to", dst);
+    if name == b"RENAMENX" {
+        resp::int(out, 1);
+    } else {
+        resp::simple(out, "OK");
+    }
+    Ok(())
+}
+
+fn object_encoding(value: &Value) -> &'static [u8] {
+    const DEFAULT_LISTPACK_MAX_BYTES: usize = 8192;
+    const LISTPACK_FIXED_BYTES: usize = 7;
+
+    match value {
+        Value::Str(value) => {
+            if canonical_integer(value) {
+                b"int"
+            } else if value.len() <= 44 {
+                b"embstr"
+            } else {
+                b"raw"
+            }
+        }
+        Value::Hash(fields) => {
+            if fields.len() <= 512
+                && fields
+                    .iter()
+                    .all(|(field, value)| field.len() <= 64 && value.len() <= 64)
+            {
+                b"listpack"
+            } else {
+                b"hashtable"
+            }
+        }
+        Value::Set(members) => {
+            if members.len() <= 512 && members.iter().all(|member| canonical_integer(member)) {
+                b"intset"
+            } else if members.len() <= 128 && members.iter().all(|member| member.len() <= 64) {
+                b"listpack"
+            } else {
+                b"hashtable"
+            }
+        }
+        Value::List(elements) => {
+            if elements
+                .iter()
+                .try_fold(LISTPACK_FIXED_BYTES, |size, value| {
+                    size.checked_add(value.len())
+                })
+                .is_some_and(|size| size <= DEFAULT_LISTPACK_MAX_BYTES)
+            {
+                b"listpack"
+            } else {
+                b"quicklist"
+            }
+        }
+        Value::ZSet(set) => {
+            let members = set.ordered();
+            if members.len() <= 128 && members.iter().all(|(member, _)| member.len() <= 64) {
+                b"listpack"
+            } else {
+                b"skiplist"
+            }
+        }
+        Value::Stream(_) => b"stream",
+    }
+}
+
+fn canonical_integer(value: &[u8]) -> bool {
+    std::str::from_utf8(value)
+        .ok()
+        .and_then(|value| value.parse::<i64>().ok())
+        .is_some_and(|number| number.to_string().as_bytes() == value)
+}
+
+fn execute_object(
+    args: &[Bytes],
+    now: Instant,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    if args[1].eq_ignore_ascii_case(b"HELP") {
+        const HELP: [&str; 15] = [
+            "OBJECT <subcommand> [<arg> [value] [opt] ...]. Subcommands are:",
+            "ENCODING <key>",
+            "    Return the kind of internal representation used in order to store the value",
+            "    associated with a <key>.",
+            "FREQ <key>",
+            "    Return the access frequency index of the <key>. The returned integer is",
+            "    proportional to the logarithm of the recent access frequency of the key.",
+            "IDLETIME <key>",
+            "    Return the idle time of the <key>, that is the approximated number of",
+            "    seconds elapsed since the last access to the key.",
+            "REFCOUNT <key>",
+            "    Return the number of references of the value associated with the specified",
+            "    <key>.",
+            "HELP",
+            "    Print this help.",
+        ];
+        resp::array_len(out, HELP.len());
+        for line in HELP {
+            resp::simple(out, line);
+        }
+        return Ok(());
+    }
+    let Some((value, _, idle)) = txn.object_info(&args[2], now) else {
+        resp::null(out);
+        return Ok(());
+    };
+    match args[1].as_ref().to_ascii_uppercase().as_slice() {
+        b"ENCODING" => resp::bulk(out, object_encoding(&value)),
+        b"REFCOUNT" => {
+            let refcount = match &value {
+                Value::Str(value)
+                    if std::str::from_utf8(value)
+                        .ok()
+                        .and_then(|number| number.parse::<i64>().ok())
+                        .is_some_and(|number| (0..=9999).contains(&number)) =>
+                {
+                    i64::from(i32::MAX)
+                }
+                _ => 1,
+            };
+            resp::int(out, refcount);
+        }
+        b"IDLETIME" => resp::int(out, idle.as_secs().min(i64::MAX as u64) as i64),
+        b"FREQ" => {
+            return Err("ERR An LFU maxmemory policy is not selected, access frequency not tracked. Please note that when switching between policies at runtime LRU and LFU data will take some time to adjust.".into());
+        }
+        _ => return Err("ERR syntax error".into()),
+    }
+    Ok(())
+}
+
+fn execute_linsert(
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let before = args[2].eq_ignore_ascii_case(b"BEFORE");
+    let created = txn.exists(std::slice::from_ref(&args[1]), cx.now) == 0;
+    let result = txn
+        .list_insert(args[1].clone(), before, &args[3], args[4].clone(), cx.now)
+        .map_err(store_err)?;
+    match result {
+        None => resp::int(out, if created { 0 } else { -1 }),
+        Some(0) => resp::int(out, -1),
+        Some(length) => {
+            resp::int(out, length as i64);
+            if length > 0 {
+                cx.store
+                    .notify_keyspace_event(crate::notify::CLASS_LIST, b"linsert", &args[1]);
+                if created {
+                    notify_new_key(cx.store, &args[1]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn execute_lpos(
+    args: &[Bytes],
+    now: Instant,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let options = parse_lpos_args(args)?;
+    let values = txn.list_range(&args[1], 0, -1, now).map_err(store_err)?;
+    let scan_order = if options.rank < 0 {
+        values.iter().enumerate().rev().collect::<Vec<_>>()
+    } else {
+        values.iter().enumerate().collect::<Vec<_>>()
+    };
+    let maxlen = options.maxlen.unwrap_or(usize::MAX);
+    let mut matches = Vec::new();
+    for (index, value) in scan_order.into_iter().take(maxlen) {
+        if value.as_ref() == args[2].as_ref() {
+            matches.push(index as i64);
+        }
+    }
+    let rank = options.rank.unsigned_abs() as usize;
+    if matches.len() < rank {
+        matches.clear();
+    } else if rank > 1 {
+        matches.drain(..rank - 1);
+    }
+    if let Some(count) = options.count {
+        if count != 0 {
+            matches.truncate(count);
+        }
+        resp::array_len(out, matches.len());
+        for index in matches {
+            resp::int(out, index);
+        }
+    } else if let Some(index) = matches.first() {
+        resp::int(out, *index);
+    } else {
+        resp::null(out);
+    }
+    Ok(())
+}
+
+fn execute_lmpop(
+    name: &[u8],
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let (_, keys, side, count) = parse_multipop_args(args, name == b"BLMPOP", false)?;
+    for key in keys {
+        let values = txn.list_pop(&key, count, side, cx.now).map_err(store_err)?;
+        let Some(values) = values.filter(|values| !values.is_empty()) else {
+            continue;
+        };
+        let deleted = txn.list_len(&key, cx.now).map_err(store_err)? == 0;
+        let event = if side == ListSide::Left {
+            b"lpop".as_slice()
+        } else {
+            b"rpop".as_slice()
+        };
+        cx.store
+            .notify_keyspace_event(crate::notify::CLASS_LIST, event, &key);
+        if deleted {
+            notify_deleted_key(cx.store, &key);
+        }
+        resp::array_len(out, 2);
+        resp::bulk(out, &key);
+        resp::array_len(out, values.len());
+        for value in values {
+            resp::bulk(out, &value);
+        }
+        return Ok(());
+    }
+    resp::null_array(out);
+    Ok(())
+}
+
+fn zmulti_values(
+    name: &[u8],
+    options: &ZMultiArgs,
+    now: Instant,
+    txn: &mut Txn<'_>,
+) -> Result<Vec<(Bytes, f64)>, String> {
+    let is_diff = matches!(name, b"ZDIFF" | b"ZDIFFSTORE");
+    let is_inter = matches!(name, b"ZINTER" | b"ZINTERSTORE");
+    let mut inputs = Vec::with_capacity(options.keys.len());
+    for key in &options.keys {
+        let values = txn
+            .zrange_rank(key, 0, u32::MAX, false, 0, None, now)
+            .map_err(store_err)?;
+        inputs.push(values.into_iter().collect::<HashMap<_, _>>());
+    }
+    let Some(first) = inputs.first() else {
+        return Ok(Vec::new());
+    };
+    let mut result = HashMap::<Bytes, f64>::new();
+    for (member, score) in first {
+        let weighted = if is_diff {
+            *score
+        } else {
+            *score * options.weights[0]
+        };
+        result.insert(member.clone(), weighted);
+    }
+    if is_diff {
+        for input in inputs.iter().skip(1) {
+            result.retain(|member, _| !input.contains_key(member));
+        }
+    } else {
+        for (index, input) in inputs.iter().enumerate().skip(1) {
+            if is_inter {
+                result.retain(|member, _| input.contains_key(member));
+            }
+            for (member, score) in input {
+                let weighted = score * options.weights[index];
+                if let Some(existing) = result.get_mut(member) {
+                    *existing = match options.aggregate {
+                        ZAggregate::Sum => *existing + weighted,
+                        ZAggregate::Min => (*existing).min(weighted),
+                        ZAggregate::Max => (*existing).max(weighted),
+                    };
+                } else if !is_inter {
+                    result.insert(member.clone(), weighted);
+                }
+            }
+        }
+    }
+    let mut values = result.into_iter().collect::<Vec<_>>();
+    values.sort_by(|(left_member, left_score), (right_member, right_score)| {
+        left_score
+            .total_cmp(right_score)
+            .then_with(|| left_member.cmp(right_member))
+    });
+    Ok(values)
+}
+
+fn execute_zmulti(
+    name: &[u8],
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let options = parse_zmulti_args(name, args)?;
+    let missing_sources = if options.destination.is_some() {
+        txn_key_misses(cx.store, txn, &options.keys, cx.now)
+    } else {
+        Vec::new()
+    };
+    let values = zmulti_values(name, &options, cx.now, txn)?;
+    if let Some(destination) = options.destination {
+        let created = txn.exists(std::slice::from_ref(&destination), cx.now) == 0;
+        let pairs = values
+            .iter()
+            .map(|(member, score)| (*score, member.clone()))
+            .collect::<Vec<_>>();
+        txn.replace_zset(destination.clone(), &pairs, cx.now)
+            .map_err(store_err)?;
+        notify_key_misses(cx.store, &missing_sources);
+        if values.is_empty() {
+            if !created {
+                notify_deleted_key(cx.store, &destination);
+            }
+        } else {
+            let event: &[u8] = match name {
+                b"ZUNIONSTORE" => b"zunionstore",
+                b"ZINTERSTORE" => b"zinterstore",
+                _ => b"zdiffstore",
+            };
+            notify_change(
+                cx.store,
+                crate::notify::CLASS_ZSET,
+                event,
+                &destination,
+                created,
+            );
+        }
+        resp::int(out, values.len() as i64);
+    } else {
+        emit_zset_values(out, values, options.with_scores);
+    }
+    Ok(())
+}
+
+fn execute_zintercard(
+    args: &[Bytes],
+    now: Instant,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let options = parse_zintercard_args(args)?;
+    let limit = options.limit;
+    let zoptions = ZMultiArgs {
+        destination: None,
+        weights: vec![1.0; options.keys.len()],
+        keys: options.keys,
+        aggregate: ZAggregate::Sum,
+        with_scores: false,
+    };
+    let length = zmulti_values(b"ZINTER", &zoptions, now, txn)?.len();
+    let length = limit
+        .filter(|limit| *limit > 0)
+        .map_or(length, |limit| limit.min(length));
+    resp::int(out, length as i64);
+    Ok(())
+}
+
+fn execute_zrangestore(
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let options = parse_zrangestore_args(args)?;
+    let missing_source =
+        txn_key_misses(cx.store, txn, std::slice::from_ref(&options.source), cx.now);
+    let values = match options.range {
+        ZStoreRange::Rank { start, stop } => {
+            let length = txn.zcard(&options.source, cx.now).map_err(store_err)?;
+            normalize_rank_range(start, stop, length, options.reverse)
+                .map(|(start, stop)| {
+                    txn.zrange_rank(
+                        &options.source,
+                        start,
+                        stop,
+                        options.reverse,
+                        0,
+                        None,
+                        cx.now,
+                    )
+                })
+                .transpose()
+                .map_err(store_err)?
+                .unwrap_or_default()
+        }
+        ZStoreRange::Score { min, max } => txn
+            .zrange_score(
+                &options.source,
+                min.0,
+                min.1,
+                max.0,
+                max.1,
+                options.reverse,
+                options.offset,
+                options.limit,
+                cx.now,
+            )
+            .map_err(store_err)?,
+        ZStoreRange::Lex { min, max } => txn
+            .zrange_lex(
+                &options.source,
+                min,
+                max,
+                options.reverse,
+                options.offset,
+                options.limit,
+                cx.now,
+            )
+            .map_err(store_err)?,
+    };
+    let stored_values = values
+        .iter()
+        .map(|(member, score)| (*score, member.clone()))
+        .collect::<Vec<_>>();
+    let created = txn.exists(std::slice::from_ref(&options.destination), cx.now) == 0;
+    txn.replace_zset(options.destination.clone(), &stored_values, cx.now)
+        .map_err(store_err)?;
+    notify_key_misses(cx.store, &missing_source);
+    if values.is_empty() {
+        if !created {
+            notify_deleted_key(cx.store, &options.destination);
+        }
+    } else {
+        notify_change(
+            cx.store,
+            crate::notify::CLASS_ZSET,
+            b"zrangestore",
+            &options.destination,
+            created,
+        );
+    }
+    resp::int(out, values.len() as i64);
+    Ok(())
+}
+
+struct SortRow {
+    value: Bytes,
+    alpha_key: Bytes,
+    numeric_key: f64,
+}
+
+fn sort_substitute(pattern: &[u8], value: &[u8]) -> Bytes {
+    let mut result = BytesMut::with_capacity(pattern.len().saturating_add(value.len()));
+    for byte in pattern {
+        if *byte == b'*' {
+            result.extend_from_slice(value);
+        } else {
+            result.extend_from_slice(&[*byte]);
+        }
+    }
+    result.freeze()
+}
+
+fn sort_get(
+    txn: &mut Txn<'_>,
+    pattern: &[u8],
+    value: &[u8],
+    now: Instant,
+    store: &Store,
+    notify_misses: bool,
+) -> Result<Option<Bytes>, String> {
+    if pattern == b"#" {
+        return Ok(Some(Bytes::copy_from_slice(value)));
+    }
+    if let Some(arrow) = pattern.windows(2).position(|window| window == b"->") {
+        let key = sort_substitute(&pattern[..arrow], value);
+        let field = &pattern[arrow + 2..];
+        if notify_misses && txn.exists(std::slice::from_ref(&key), now) == 0 {
+            store.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &key);
+        }
+        return txn.hget(&key, field, now).map_err(store_err);
+    }
+    let key = sort_substitute(pattern, value);
+    if notify_misses && txn.exists(std::slice::from_ref(&key), now) == 0 {
+        store.notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &key);
+    }
+    txn.get_checked(&key, now).map_err(store_err)
+}
+
+fn sort_source_values(txn: &mut Txn<'_>, key: &[u8], now: Instant) -> Result<Vec<Bytes>, String> {
+    match txn.key_type(key, now) {
+        None => Ok(Vec::new()),
+        Some(ValueType::List) => txn.list_range(key, 0, -1, now).map_err(store_err),
+        Some(ValueType::Set) => txn.smembers(key, now).map_err(store_err),
+        Some(ValueType::ZSet) => Ok(txn
+            .zrange_rank(key, 0, u32::MAX, false, 0, None, now)
+            .map_err(store_err)?
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect()),
+        _ => Err(store_err(StoreError::WrongType)),
+    }
+}
+
+fn sort_accessed_keys(
+    txn: &mut Txn<'_>,
+    args: &[Bytes],
+    now: Instant,
+) -> Result<Vec<Bytes>, String> {
+    let options = parse_sort_args(&args[0].to_ascii_uppercase(), args)?;
+    let values = sort_source_values(txn, &args[1], now)?;
+    let mut patterns = Vec::new();
+    if let Some(pattern) = options.by {
+        if !pattern.eq_ignore_ascii_case(b"nosort") {
+            patterns.push(pattern);
+        }
+    }
+    patterns.extend(
+        options
+            .gets
+            .into_iter()
+            .filter(|pattern| pattern.as_ref() != b"#"),
+    );
+    let mut keys = Vec::new();
+    for value in values {
+        for pattern in &patterns {
+            let key_pattern = pattern
+                .windows(2)
+                .position(|window| window == b"->")
+                .map_or(&pattern[..], |arrow| &pattern[..arrow]);
+            keys.push(sort_substitute(key_pattern, &value));
+        }
+    }
+    Ok(keys)
+}
+
+fn execute_sort(
+    name: &[u8],
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let options = parse_sort_args(name, args)?;
+    let notify_misses = keymiss_delivery_enabled(cx.store);
+    if notify_misses && txn.exists(std::slice::from_ref(&args[1]), cx.now) == 0 {
+        cx.store
+            .notify_keyspace_event(crate::notify::CLASS_KEYMISS, b"keymiss", &args[1]);
+    }
+    let mut values = sort_source_values(txn, &args[1], cx.now)?;
+    let no_sort = options
+        .by
+        .as_ref()
+        .is_some_and(|pattern| pattern.eq_ignore_ascii_case(b"nosort"));
+    let mut rows = Vec::with_capacity(values.len());
+    for value in values.drain(..) {
+        let sort_value = if no_sort {
+            Bytes::new()
+        } else if let Some(pattern) = options.by.as_deref() {
+            sort_get(txn, pattern, &value, cx.now, cx.store, notify_misses)?.unwrap_or_default()
+        } else {
+            value.clone()
+        };
+        let numeric_key = if options.alpha || no_sort || sort_value.is_empty() {
+            0.0
+        } else {
+            std::str::from_utf8(&sort_value)
+                .ok()
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| !value.is_nan())
+                .ok_or("ERR One or more scores can't be converted into double")?
+        };
+        rows.push(SortRow {
+            value,
+            alpha_key: sort_value,
+            numeric_key,
+        });
+    }
+    if !no_sort {
+        rows.sort_by(|left, right| {
+            let ordering = if options.alpha {
+                left.alpha_key.cmp(&right.alpha_key)
+            } else {
+                left.numeric_key.total_cmp(&right.numeric_key)
+            };
+            let ordering = if options.descending {
+                ordering.reverse()
+            } else {
+                ordering
+            };
+            ordering.then_with(|| {
+                if options.descending {
+                    right.value.cmp(&left.value)
+                } else {
+                    left.value.cmp(&right.value)
+                }
+            })
+        });
+    }
+    let offset = options.limit.map_or(0, |(offset, _)| {
+        usize::try_from(offset.max(0)).unwrap_or(usize::MAX)
+    });
+    let count = options.limit.map(|(_, count)| count);
+    let start = offset.min(rows.len());
+    let end = count.map_or(rows.len(), |count| {
+        if count < 0 {
+            rows.len()
+        } else {
+            start.saturating_add(count as usize).min(rows.len())
+        }
+    });
+    let rows = rows[start..end].iter().collect::<Vec<_>>();
+    if let Some(destination) = options.store {
+        let values = rows.iter().map(|row| row.value.clone()).collect::<Vec<_>>();
+        let created = txn.exists(std::slice::from_ref(&destination), cx.now) == 0;
+        txn.replace_list(destination.clone(), &values, cx.now)
+            .map_err(store_err)?;
+        if values.is_empty() {
+            if !created {
+                notify_deleted_key(cx.store, &destination);
+            }
+        } else {
+            notify_change(
+                cx.store,
+                crate::notify::CLASS_LIST,
+                b"sortstore",
+                &destination,
+                created,
+            );
+        }
+        resp::int(out, values.len() as i64);
+        return Ok(());
+    }
+    let output_count = if options.gets.is_empty() {
+        rows.len()
+    } else {
+        rows.len().saturating_mul(options.gets.len())
+    };
+    resp::array_len(out, output_count);
+    for row in rows {
+        if options.gets.is_empty() {
+            resp::bulk(out, &row.value);
+        } else {
+            for pattern in &options.gets {
+                match sort_get(txn, pattern, &row.value, cx.now, cx.store, notify_misses)? {
+                    Some(value) => resp::bulk(out, &value),
+                    None => resp::null(out),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn random_indices(length: usize, count: i64) -> Result<Vec<usize>, String> {
+    if length == 0 || count == 0 {
+        return Ok(Vec::new());
+    }
+    let mut state = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64
+        ^ u64::from(std::process::id());
+    let mut next = || {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        state
+    };
+    if count > 0 {
+        let count = usize::try_from(count).unwrap_or(usize::MAX).min(length);
+        let mut indices = (0..length).collect::<Vec<_>>();
+        for index in 0..count {
+            let selected = index + (next() as usize % (length - index));
+            indices.swap(index, selected);
+        }
+        indices.truncate(count);
+        Ok(indices)
+    } else {
+        let count =
+            usize::try_from(count.unsigned_abs()).map_err(|_| "ERR value is out of range")?;
+        let mut indices = Vec::new();
+        indices
+            .try_reserve_exact(count)
+            .map_err(|_| "ERR value is out of range")?;
+        for _ in 0..count {
+            indices.push(next() as usize % length);
+        }
+        Ok(indices)
+    }
+}
+
+fn execute_zrandmember(
+    args: &[Bytes],
+    now: Instant,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let options = parse_random_args(b"ZRANDMEMBER", args)?;
+    let values = txn
+        .zrange_rank(&args[1], 0, u32::MAX, false, 0, None, now)
+        .map_err(store_err)?;
+    if options.count.is_none() {
+        if values.is_empty() {
+            resp::null(out);
+        } else {
+            let index = random_indices(values.len(), 1)?[0];
+            resp::bulk(out, &values[index].0);
+        }
+        return Ok(());
+    }
+    let indices = random_indices(values.len(), options.count.unwrap_or_default())?;
+    let selected = indices
+        .into_iter()
+        .map(|index| values[index].clone())
+        .collect::<Vec<_>>();
+    emit_zset_values(out, selected, options.with_values);
+    Ok(())
+}
+
+fn execute_hrandfield(
+    args: &[Bytes],
+    now: Instant,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let options = parse_random_args(b"HRANDFIELD", args)?;
+    let fields = txn.hgetall(&args[1], now).map_err(store_err)?;
+    if options.count.is_none() {
+        if fields.is_empty() {
+            resp::null(out);
+        } else {
+            let index = random_indices(fields.len(), 1)?[0];
+            resp::bulk(out, &fields[index].0);
+        }
+        return Ok(());
+    }
+    let indices = random_indices(fields.len(), options.count.unwrap_or_default())?;
+    let selected = indices
+        .into_iter()
+        .map(|index| fields[index].clone())
+        .collect::<Vec<_>>();
+    let resp3_pairs = options.with_values && out.protocol() == resp::Protocol::Resp3;
+    resp::array_len(
+        out,
+        if options.with_values && !resp3_pairs {
+            selected.len() * 2
+        } else {
+            selected.len()
+        },
+    );
+    for (field, value) in selected {
+        if resp3_pairs {
+            resp::array_len(out, 2);
+        }
+        resp::bulk(out, &field);
+        if options.with_values {
+            resp::bulk(out, &value);
+        }
+    }
+    Ok(())
+}
+
+fn execute_zmpop(
+    name: &[u8],
+    args: &[Bytes],
+    cx: &Ctx<'_>,
+    txn: &mut Txn<'_>,
+    out: &mut dyn resp::ReplyOutput,
+) -> R {
+    let (_, keys, side, count) = parse_multipop_args(args, name == b"BZMPOP", true)?;
+    for key in keys {
+        let values = txn
+            .zpop(&key, count, side == ListSide::Left, cx.now)
+            .map_err(store_err)?;
+        if values.is_empty() {
+            continue;
+        }
+        let deleted = txn.zcard(&key, cx.now).map_err(store_err)? == 0;
+        let event = if side == ListSide::Left {
+            b"zpopmin".as_slice()
+        } else {
+            b"zpopmax".as_slice()
+        };
+        cx.store
+            .notify_keyspace_event(crate::notify::CLASS_ZSET, event, &key);
+        if deleted {
+            notify_deleted_key(cx.store, &key);
+        }
+        resp::array_len(out, 2);
+        resp::bulk(out, &key);
+        emit_zmpop_values(out, values);
+        return Ok(());
+    }
+    resp::null_array(out);
+    Ok(())
+}
+
 pub async fn execute_blocking(
     args: &[Bytes],
     cx: &Ctx<'_>,
@@ -1642,6 +3039,55 @@ pub async fn execute_blocking(
         if name.eq_ignore_ascii_case(b"MIGRATE") {
             execute_migrate(args, cx).await?;
             resp::simple(out, "OK");
+        } else if name.eq_ignore_ascii_case(b"BLMPOP") {
+            let (timeout, keys, side, count) = parse_multipop_args(args, true, false)?;
+            let future = cx
+                .store
+                .blocking_lmpop_with_deleted(keys, side, count, timeout);
+            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+                Some((key, values, deleted)) => {
+                    let event = if side == ListSide::Left {
+                        b"lpop".as_slice()
+                    } else {
+                        b"rpop".as_slice()
+                    };
+                    cx.store
+                        .notify_keyspace_event(crate::notify::CLASS_LIST, event, &key);
+                    if deleted {
+                        notify_deleted_key(cx.store, &key);
+                    }
+                    resp::array_len(out, 2);
+                    resp::bulk(out, &key);
+                    resp::array_len(out, values.len());
+                    for value in values {
+                        resp::bulk(out, &value);
+                    }
+                }
+                None => resp::null_array(out),
+            }
+        } else if name.eq_ignore_ascii_case(b"BZMPOP") {
+            let (timeout, keys, side, count) = parse_multipop_args(args, true, true)?;
+            let future =
+                cx.store
+                    .blocking_zmpop_with_deleted(keys, side == ListSide::Left, count, timeout);
+            match await_blocking(cx, &normalized, args, &mut state.cluster_view, future).await? {
+                Some((key, values, deleted)) => {
+                    let event = if side == ListSide::Left {
+                        b"zpopmin".as_slice()
+                    } else {
+                        b"zpopmax".as_slice()
+                    };
+                    cx.store
+                        .notify_keyspace_event(crate::notify::CLASS_ZSET, event, &key);
+                    if deleted {
+                        notify_deleted_key(cx.store, &key);
+                    }
+                    resp::array_len(out, 2);
+                    resp::bulk(out, &key);
+                    emit_zmpop_values(out, values);
+                }
+                None => resp::null_array(out),
+            }
         } else if name.eq_ignore_ascii_case(b"BZPOPMIN") || name.eq_ignore_ascii_case(b"BZPOPMAX") {
             arity(args, args.len() >= 3)?;
             let timeout = blocking_timeout(&args[args.len() - 1])?;
@@ -2793,6 +4239,36 @@ fn is_zset_command(name: &[u8]) -> bool {
     )
 }
 
+fn is_coverage_command(name: &[u8]) -> bool {
+    matches!(
+        name,
+        b"RENAME"
+            | b"RENAMENX"
+            | b"TOUCH"
+            | b"OBJECT"
+            | b"EXPIRETIME"
+            | b"PEXPIRETIME"
+            | b"LINSERT"
+            | b"LPOS"
+            | b"LMPOP"
+            | b"BLMPOP"
+            | b"ZUNION"
+            | b"ZINTER"
+            | b"ZDIFF"
+            | b"ZUNIONSTORE"
+            | b"ZINTERSTORE"
+            | b"ZDIFFSTORE"
+            | b"ZINTERCARD"
+            | b"ZRANGESTORE"
+            | b"ZRANDMEMBER"
+            | b"ZMPOP"
+            | b"BZMPOP"
+            | b"HRANDFIELD"
+            | b"SORT"
+            | b"SORT_RO"
+    )
+}
+
 fn is_stream_command(name: &[u8]) -> bool {
     matches!(
         name,
@@ -3603,7 +5079,7 @@ fn notify_read_misses(name: &[u8], args: &[Bytes], store: &Store, now: Instant) 
         return;
     }
     let name = name.to_ascii_uppercase();
-    if !is_readonly_command(&name) {
+    if matches!(name.as_slice(), b"SORT" | b"SORT_RO") || !is_readonly_command(&name) {
         return;
     }
     for key in command_keys(&name, args).0 {
@@ -3624,7 +5100,7 @@ fn notify_txn_read_misses(
         return;
     }
     let name = name.to_ascii_uppercase();
-    if !is_readonly_command(&name) {
+    if matches!(name.as_slice(), b"SORT" | b"SORT_RO") || !is_readonly_command(&name) {
         return;
     }
     for key in command_keys(&name, args).0 {
@@ -4704,6 +6180,18 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
                 | b"SINTERSTORE"
                 | b"SUNIONSTORE"
                 | b"SDIFFSTORE"
+                | b"RENAME"
+                | b"RENAMENX"
+                | b"LINSERT"
+                | b"LMPOP"
+                | b"BLMPOP"
+                | b"ZUNIONSTORE"
+                | b"ZINTERSTORE"
+                | b"ZDIFFSTORE"
+                | b"ZRANGESTORE"
+                | b"ZMPOP"
+                | b"BZMPOP"
+                | b"SORT"
                 | b"FLUSHALL"
                 | b"FLUSHDB"
         )
@@ -4735,6 +6223,9 @@ fn validate_queued(name: &[u8], a: &[Bytes], cx: &Ctx<'_>) -> R {
         b"PUBLISH" => return arity(a, a.len() == 3),
         b"PUBSUB" => return arity(a, a.len() >= 2),
         _ => {}
+    }
+    if is_coverage_command(name) {
+        return validate_coverage_command(name, a);
     }
     if is_zset_command(name) {
         return validate_zset_command(name, a);
@@ -5043,6 +6534,109 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
                 .collect(),
             false,
         ),
+        b"RENAME" | b"RENAMENX" => (
+            a.get(1..3).map_or_else(Vec::new, |keys| keys.to_vec()),
+            false,
+        ),
+        b"TOUCH" => (a.get(1..).unwrap_or_default().to_vec(), false),
+        b"OBJECT" => (
+            if a.get(1)
+                .is_some_and(|subcommand| !subcommand.eq_ignore_ascii_case(b"HELP"))
+            {
+                a.get(2).cloned().into_iter().collect()
+            } else {
+                Vec::new()
+            },
+            false,
+        ),
+        b"EXPIRETIME" | b"PEXPIRETIME" | b"LINSERT" | b"LPOS" | b"HRANDFIELD" | b"ZRANDMEMBER" => {
+            (a.get(1).cloned().into_iter().collect(), false)
+        }
+        b"LMPOP" | b"ZMPOP" => {
+            let numkeys_at = 1;
+            let keys_at = numkeys_at + 1;
+            let count = a
+                .get(numkeys_at)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if count > 0 && a.len() >= keys_at + count {
+                (a[keys_at..keys_at + count].to_vec(), false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
+        b"BLMPOP" | b"BZMPOP" => {
+            let numkeys_at = 2;
+            let keys_at = numkeys_at + 1;
+            let count = a
+                .get(numkeys_at)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if count > 0 && a.len() >= keys_at + count {
+                (a[keys_at..keys_at + count].to_vec(), false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
+        b"ZUNION" | b"ZINTER" | b"ZDIFF" | b"ZINTERCARD" => {
+            let count = a
+                .get(1)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if count > 0 && a.len() >= count + 2 {
+                (a[2..2 + count].to_vec(), false)
+            } else {
+                (Vec::new(), false)
+            }
+        }
+        b"ZUNIONSTORE" | b"ZINTERSTORE" | b"ZDIFFSTORE" => {
+            let count = a
+                .get(2)
+                .and_then(|value| std::str::from_utf8(value).ok())
+                .and_then(|value| value.parse::<usize>().ok())
+                .unwrap_or(0);
+            if count > 0 && a.len() >= count + 3 {
+                let mut keys = Vec::with_capacity(count + 1);
+                keys.push(a[1].clone());
+                keys.extend_from_slice(&a[3..3 + count]);
+                (keys, false)
+            } else {
+                (a.get(1).cloned().into_iter().collect(), false)
+            }
+        }
+        b"ZRANGESTORE" => (
+            a.get(1..3).map_or_else(Vec::new, |keys| keys.to_vec()),
+            false,
+        ),
+        b"SORT" | b"SORT_RO" => {
+            let mut keys = a.get(1).cloned().into_iter().collect::<Vec<_>>();
+            let mut external = false;
+            let mut index = 2;
+            while index < a.len() {
+                if a[index].eq_ignore_ascii_case(b"BY") {
+                    if let Some(pattern) = a.get(index + 1) {
+                        external |= !pattern.eq_ignore_ascii_case(b"nosort");
+                    }
+                    index += 2;
+                } else if a[index].eq_ignore_ascii_case(b"GET") {
+                    if let Some(pattern) = a.get(index + 1) {
+                        external |= pattern.as_ref() != b"#";
+                    }
+                    index += 2;
+                } else if a[index].eq_ignore_ascii_case(b"STORE") {
+                    if let Some(destination) = a.get(index + 1) {
+                        keys.push(destination.clone());
+                    }
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            }
+            (keys, external)
+        }
         b"LCS" => (
             a.get(1..3).map_or_else(Vec::new, |keys| keys.to_vec()),
             false,
@@ -5129,6 +6723,26 @@ fn command_keys(name: &[u8], a: &[Bytes]) -> (Vec<Bytes>, bool) {
         },
         b"DBSIZE" | b"INFO" | b"DEBUG" | b"FLUSHALL" | b"FLUSHDB" | b"SCAN" => (Vec::new(), true),
         _ => (Vec::new(), false),
+    }
+}
+
+fn coverage_write_keys(name: &[u8], args: &[Bytes]) -> Vec<Bytes> {
+    match name {
+        b"RENAME" | b"RENAMENX" => args.get(1..3).map_or_else(Vec::new, |keys| keys.to_vec()),
+        b"LINSERT" => args.get(1).cloned().into_iter().collect(),
+        b"LMPOP" | b"BLMPOP" | b"ZMPOP" | b"BZMPOP" => command_keys(name, args).0,
+        b"ZUNIONSTORE" | b"ZINTERSTORE" | b"ZDIFFSTORE" | b"ZRANGESTORE" => {
+            args.get(1).cloned().into_iter().collect()
+        }
+        b"SORT" => args
+            .iter()
+            .enumerate()
+            .find(|(_, arg)| arg.eq_ignore_ascii_case(b"STORE"))
+            .and_then(|(index, _)| args.get(index + 1))
+            .cloned()
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -5381,6 +6995,7 @@ fn exec_transaction(
             b"LMOVE" | b"BLMOVE" => ready.push(args[2].clone()),
             _ => {}
         }
+        ready.extend(coverage_write_keys(&name, args));
         let mut reply = BytesMut::new();
         {
             let mut writer = resp::ProtocolWriter::new(&mut reply, out.protocol());
@@ -5398,6 +7013,21 @@ fn exec_transaction(
         cx.store.serve_blocked(&key);
     }
     Ok(())
+}
+
+fn emit_zmpop_values(out: &mut dyn resp::ReplyOutput, values: Vec<(Bytes, f64)>) {
+    let resp3 = out.protocol() == resp::Protocol::Resp3;
+    resp::array_len(out, values.len());
+    let mut formatter = ScoreFormatter::new();
+    for (member, score) in values {
+        resp::array_len(out, 2);
+        resp::bulk(out, &member);
+        if resp3 {
+            resp::double(out, score);
+        } else {
+            resp::bulk(out, formatter.format(score));
+        }
+    }
 }
 
 fn emit_zset_values(out: &mut dyn resp::ReplyOutput, values: Vec<(Bytes, f64)>, with_scores: bool) {
@@ -7682,6 +9312,9 @@ fn execute_txn_command_inner(
     {
         return Err("LOADING kvd is loading the dataset from its leader".into());
     }
+    if is_coverage_command(name) {
+        return execute_coverage_command(name, a, cx, txn, out);
+    }
     if is_stream_command(name) {
         return execute_stream_command(name, a, cx, txn, out);
     }
@@ -8366,15 +9999,27 @@ fn eval_command(
                     }
                 })?;
                 let (command_keys, global) = command_keys(name, &call_args);
-                if global {
+                let is_sort = matches!(name, b"SORT" | b"SORT_RO");
+                if global && !is_sort {
                     return Err("ERR command is not supported in scripts".into());
                 }
+                let mut access_keys = command_keys.clone();
+                if is_sort {
+                    access_keys.extend(sort_accessed_keys(&mut txn, &call_args, cx.now)?);
+                }
                 if track_script_reads && is_readonly_command(name) {
-                    for key in &command_keys {
+                    for key in &access_keys {
                         cx.store.track_read(tracking_client, key);
                     }
                 }
-                for key in &command_keys {
+                for key in &access_keys {
+                    if is_sort && !keys.iter().any(|declared| declared == key) {
+                        return Err(if cx.cluster.is_some() {
+                            "ERR Script attempted to access a non local key".into()
+                        } else {
+                            "ERR Script attempted to access key not declared in KEYS".into()
+                        });
+                    }
                     if cx.cluster.is_some() {
                         if !keys.iter().any(|declared| declared == key) {
                             return Err("ERR Script attempted to access a non local key".into());
@@ -8611,6 +10256,18 @@ fn dispatch_inner(
         drop(txn);
         if result.is_ok() && matches!(name, b"ZADD" | b"ZINCRBY") && a.len() > 1 {
             st.serve_blocked(&a[1]);
+        }
+        return result;
+    }
+    if is_coverage_command(name) {
+        let (keys, global) = command_keys(name, a);
+        let mut txn = st.txn(&keys, global);
+        let result = execute_coverage_command(name, a, cx, &mut txn, out);
+        drop(txn);
+        if result.is_ok() {
+            for key in coverage_write_keys(name, a) {
+                st.serve_blocked(&key);
+            }
         }
         return result;
     }
