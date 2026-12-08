@@ -145,6 +145,10 @@ impl KeyspaceEvents {
     pub fn total(&self) -> u64 {
         self.total.load(Relaxed)
     }
+
+    pub fn reset_total(&self) {
+        self.total.store(0, Relaxed);
+    }
 }
 
 fn publish(pubsub: &PubSub, prefix: &[u8], channel_suffix: &[u8], message: &[u8]) {

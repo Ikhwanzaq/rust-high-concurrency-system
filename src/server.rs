@@ -20,14 +20,14 @@
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tracing::{debug, info, warn};
@@ -38,6 +38,7 @@ use crate::cmd::{
     execute, execute_blocking, execute_script_offloaded, is_blocking_command, ConnectionState, Ctx,
     Outcome, Tally,
 };
+use crate::introspection::{Introspection, PauseMode};
 use crate::journal::{self, Journal};
 use crate::metrics::Metrics;
 use crate::persist::{PersistConfig, Persistence};
@@ -187,6 +188,13 @@ impl Server {
             store.enable_cluster_index();
         }
         let metrics = Metrics::default();
+        metrics.introspection.configure(
+            bound_addr.port(),
+            cfg.addr.ip().to_string(),
+            cluster.is_some(),
+            cfg.max_clients,
+            cfg.idle_timeout,
+        );
         // Recovery finishes before the first connection is accepted; clients
         // that connect meanwhile wait in the listen backlog.
         let (store, persist) = match cfg.persist.clone() {
@@ -262,7 +270,6 @@ impl Server {
             cfg,
         } = self;
         let (stop_tx, stop_rx) = watch::channel(false);
-        let permits = Arc::new(Semaphore::new(cfg.max_clients));
         let mut conns = JoinSet::new();
         let mut background = JoinSet::new();
         background.spawn(sweeper(shared.clone(), cfg.clone(), stop_rx.clone()));
@@ -285,20 +292,36 @@ impl Server {
                 _ = &mut shutdown => break,
                 Some(_) = conns.join_next(), if !conns.is_empty() => {}
                 accepted = listener.accept() => match accepted {
-                    Ok((sock, peer)) => match permits.clone().try_acquire_owned() {
-                        Ok(permit) => {
+                    Ok((sock, peer)) => {
+                        let max_clients = shared.metrics.introspection.max_clients.load(Relaxed) as u64;
+                        let mut active = shared.metrics.connections_active.load(Relaxed);
+                        let reserved = loop {
+                            if active >= max_clients {
+                                break false;
+                            }
+                            match shared.metrics.connections_active.compare_exchange_weak(
+                                active,
+                                active + 1,
+                                Relaxed,
+                                Relaxed,
+                            ) {
+                                Ok(_) => break true,
+                                Err(observed) => active = observed,
+                            }
+                        };
+                        if reserved {
+                            shared.metrics.connections_total.fetch_add(1, Relaxed);
                             let (sh, cfg, stop) = (shared.clone(), cfg.clone(), stop_rx.clone());
+                            let active = Gauge(sh.clone());
                             conns.spawn(async move {
-                                Box::pin(connection(sock, sh, &cfg, stop)).await;
-                                drop(permit);
+                                connection(sock, sh, &cfg, stop, active).await;
                             });
-                        }
-                        Err(_) => {
+                        } else {
                             shared.metrics.connections_rejected.fetch_add(1, Relaxed);
                             debug!(%peer, "max clients reached");
                             tokio::spawn(reject(sock));
                         }
-                    },
+                    }
                     Err(e) => {
                         // EMFILE and friends: back off instead of spinning.
                         warn!(error = %e, "accept failed");
@@ -345,12 +368,34 @@ async fn reject(mut sock: TcpStream) {
     .await;
 }
 
-struct Gauge<'a>(&'a AtomicU64);
+struct Gauge(Arc<Shared>);
 
-impl Drop for Gauge<'_> {
+impl Drop for Gauge {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Relaxed);
+        self.0.metrics.connections_active.fetch_sub(1, Relaxed);
     }
+}
+
+struct ClientRegistration {
+    introspection: Arc<Introspection>,
+    id: u64,
+}
+
+impl Drop for ClientRegistration {
+    fn drop(&mut self) {
+        self.introspection.unregister_client(self.id);
+    }
+}
+
+#[cfg(unix)]
+fn socket_fd(sock: &TcpStream) -> i64 {
+    use std::os::fd::AsRawFd;
+    sock.as_raw_fd() as i64
+}
+
+#[cfg(not(unix))]
+fn socket_fd(_: &TcpStream) -> i64 {
+    -1
 }
 
 const SCRIPT_BUSY_RESPONSE: &str =
@@ -361,24 +406,41 @@ async fn connection(
     sh: Arc<Shared>,
     cfg: &Config,
     mut stop: watch::Receiver<bool>,
+    _active: Gauge,
 ) {
     let shared = sh.clone();
     let sh = &*sh;
     let _ = sock.set_nodelay(true);
     let m = &sh.metrics;
-    m.connections_total.fetch_add(1, Relaxed);
-    m.connections_active.fetch_add(1, Relaxed);
-    let _active = Gauge(&m.connections_active);
     let mut rbuf = BytesMut::with_capacity(16 << 10);
     let mut wbuf = BytesMut::with_capacity(16 << 10);
     let mut commit = sh.persist.as_ref().map(|p| p.commit());
     let mut client = ConnectionState::new(&sh.store, &sh.acl);
+    let peer = sock
+        .peer_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "unknown:0".to_owned());
+    let local = sock
+        .local_addr()
+        .map(|addr| addr.to_string())
+        .unwrap_or_else(|_| "unknown:0".to_owned());
+    let entry =
+        m.introspection
+            .register_client(client.client_id(), peer.clone(), local, socket_fd(&sock));
+    client.attach_client_entry(entry);
+    let _registration = ClientRegistration {
+        introspection: m.introspection.clone(),
+        id: client.client_id(),
+    };
+    let mut kill = client
+        .kill_receiver()
+        .expect("registered client has kill handle");
+    if *kill.borrow() {
+        return;
+    }
     let mut pubsub_session = sh.pubsub.session_with_id(client.client_id());
     let (mut tracking_pushes, mut tracking_disconnect) = client.take_tracking_receivers();
-    let client_info = sock
-        .peer_addr()
-        .map(|addr| format!("addr={addr}"))
-        .unwrap_or_else(|_| "addr=unknown".into());
+    let client_info = format!("addr={peer}");
     client.set_acl_client_info(client_info);
     let mut acl_changes = sh.acl.subscribe();
 
@@ -402,9 +464,25 @@ async fn connection(
         let mut tally = Tally::default();
         let (mut close, mut more, mut enter_pubsub) = (false, false, false);
         loop {
+            if *kill.borrow() {
+                close = true;
+                break;
+            }
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
                 Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") && !client.in_multi() => {
+                    if !command_gate(
+                        &sh.metrics.introspection,
+                        &args,
+                        &client,
+                        &mut stop,
+                        &mut kill,
+                    )
+                    .await
+                    {
+                        close = true;
+                        break;
+                    }
                     tally.commands += 1;
                     if let Err(error) = crate::cmd::authorize_acl(&args, &mut client, "toplevel") {
                         tally.errors += 1;
@@ -431,23 +509,41 @@ async fn connection(
                         resp::error(&mut wbuf, &error);
                         continue;
                     }
+                    client.set_client_role_flag(Some('S'));
                     psync = Some(args);
                     break;
                 }
                 Ok(Some(args)) if is_blocking_command(&args) && !client.in_multi() => {
+                    if !command_gate(
+                        &sh.metrics.introspection,
+                        &args,
+                        &client,
+                        &mut stop,
+                        &mut kill,
+                    )
+                    .await
+                    {
+                        close = true;
+                        break;
+                    }
                     let plan = crate::cmd::script_wait_plan(&args, &client);
                     if sh.store.script_plan_is_busy(&plan) {
-                        match sh
-                            .store
-                            .wait_for_script_plan(plan, || {
+                        let result = tokio::select! {
+                            _ = stop.changed() => None,
+                            _ = kill.changed() => None,
+                            result = sh.store.wait_for_script_plan(plan, || {
                                 crate::cmd::authorize_before_script_wait(
                                     &args,
                                     &mut client,
                                     "toplevel",
                                 )
-                            })
-                            .await
-                        {
+                            }) => Some(result),
+                        };
+                        let Some(result) = result else {
+                            close = true;
+                            break;
+                        };
+                        match result {
                             Err(crate::store::ScriptWaitError::Busy) => {
                                 tally.commands += 1;
                                 tally.errors += 1;
@@ -465,11 +561,13 @@ async fn connection(
                             if args[0].eq_ignore_ascii_case(b"MIGRATE") {
                                 tokio::select! {
                                     _ = stop.changed() => 0,
+                                    _ = kill.changed() => 0,
                                     _ = execute_blocking(&args, &cx, &mut writer, &mut tally, &mut client) => 2,
                                 }
                             } else {
                                 tokio::select! {
                                     _ = stop.changed() => 0,
+                                    _ = kill.changed() => 0,
                                     _ = acl_changes.changed() => 1,
                                     _ = execute_blocking(&args, &cx, &mut writer, &mut tally, &mut client) => 2,
                                 }
@@ -500,6 +598,25 @@ async fn connection(
                     break;
                 }
                 Ok(Some(args)) => {
+                    if !command_gate(
+                        &sh.metrics.introspection,
+                        &args,
+                        &client,
+                        &mut stop,
+                        &mut kill,
+                    )
+                    .await
+                    {
+                        close = true;
+                        break;
+                    }
+                    let reply_start = wbuf.len();
+                    let reply_was_enabled = client.reply_enabled();
+                    let skip_reply = client.consume_reply_skip();
+                    let reply_on = args.len() == 3
+                        && args[0].eq_ignore_ascii_case(b"CLIENT")
+                        && args[1].eq_ignore_ascii_case(b"REPLY")
+                        && args[2].eq_ignore_ascii_case(b"ON");
                     cx.session.set_protocol(client.protocol());
                     let plan = crate::cmd::script_wait_plan(&args, &client);
                     if sh.store.script_plan_is_busy(&plan) {
@@ -508,17 +625,22 @@ async fn connection(
                         } else {
                             "toplevel"
                         };
-                        match sh
-                            .store
-                            .wait_for_script_plan(plan, || {
+                        let result = tokio::select! {
+                            _ = stop.changed() => None,
+                            _ = kill.changed() => None,
+                            result = sh.store.wait_for_script_plan(plan, || {
                                 crate::cmd::authorize_before_script_wait(
                                     &args,
                                     &mut client,
                                     context,
                                 )
-                            })
-                            .await
-                        {
+                            }) => Some(result),
+                        };
+                        let Some(result) = result else {
+                            close = true;
+                            break;
+                        };
+                        match result {
                             Err(crate::store::ScriptWaitError::Busy) => {
                                 tally.commands += 1;
                                 tally.errors += 1;
@@ -530,16 +652,18 @@ async fn connection(
                     }
                     let outcome = if !client.in_multi() && is_eval_command(&args) {
                         let mut writer = resp::ProtocolWriter::new(&mut wbuf, client.protocol());
-                        execute_script_offloaded(
-                            args,
-                            shared.clone(),
-                            cfg.lua_time_limit,
-                            cfg.lua_maxmemory,
-                            &mut writer,
-                            &mut tally,
-                            &mut client,
-                        )
-                        .await
+                        tokio::select! {
+                            _ = kill.changed() => Outcome::Close,
+                            outcome = execute_script_offloaded(
+                                args,
+                                shared.clone(),
+                                cfg.lua_time_limit,
+                                cfg.lua_maxmemory,
+                                &mut writer,
+                                &mut tally,
+                                &mut client,
+                            ) => outcome,
+                        }
                     } else {
                         let mut writer = resp::ProtocolWriter::new(&mut wbuf, client.protocol());
                         cx.session.set_protocol(client.protocol());
@@ -555,6 +679,12 @@ async fn connection(
                             break;
                         }
                         Outcome::EnterPubSub | Outcome::Continue => {}
+                    }
+                    if skip_reply
+                        || (!reply_was_enabled && !reply_on)
+                        || (reply_was_enabled && !client.reply_enabled())
+                    {
+                        wbuf.truncate(reply_start);
                     }
                     if wbuf.len() >= cfg.output_flush {
                         more = true;
@@ -592,6 +722,7 @@ async fn connection(
             let n = tokio::select! {
                 n = sh.repl.wait_acks(target, want, limit) => n,
                 _ = stop.changed() => break,
+                _ = kill.changed() => break,
             };
             resp::int(&mut wbuf, n as i64);
         }
@@ -599,7 +730,11 @@ async fn connection(
         if !wbuf.is_empty() {
             m.batches_total.fetch_add(1, Relaxed);
             m.bytes_written_total.fetch_add(wbuf.len() as u64, Relaxed);
-            match timeout(cfg.write_timeout, sock.write_all(&wbuf)).await {
+            let result = tokio::select! {
+                _ = kill.changed() => return,
+                result = timeout(cfg.write_timeout, sock.write_all(&wbuf)) => result,
+            };
+            match result {
                 Ok(Ok(())) => {}
                 _ => return,
             }
@@ -609,23 +744,29 @@ async fn connection(
             }
         }
         if let Some(args) = psync {
-            if let Err(e) = replication::serve_replica(sock, rbuf, sh, &args, stop).await {
+            if let Err(e) = replication::serve_replica(sock, rbuf, sh, &args, stop, kill).await {
                 debug!(error = %e, "replica link closed");
             }
             return;
         }
         if enter_pubsub {
-            match subscribed_connection(
-                sock,
-                rbuf,
-                sh,
-                cfg,
-                &mut stop,
-                &mut pubsub_session,
-                &mut client,
-            )
-            .await
-            {
+            let end = {
+                let mut signals = ConnectionSignals {
+                    stop: &mut stop,
+                    kill: &mut kill,
+                };
+                subscribed_connection(
+                    sock,
+                    rbuf,
+                    sh,
+                    cfg,
+                    &mut signals,
+                    &mut pubsub_session,
+                    &mut client,
+                )
+                .await
+            };
+            match end {
                 PubSubEnd::Resume(s, b) => {
                     sock = s;
                     rbuf = b;
@@ -650,6 +791,7 @@ async fn connection(
         let read = tokio::select! {
             biased;
             _ = stop.changed() => break,
+            _ = kill.changed() => break,
             changed = tracking_disconnect.changed() => {
                 if changed.is_ok() && *tracking_disconnect.borrow() {
                     break;
@@ -690,7 +832,13 @@ async fn connection(
                 wbuf.clear();
                 continue;
             }
-            r = with_timeout(cfg.idle_timeout, sock.read_buf(&mut rbuf)) => r,
+            r = with_timeout(
+                sh.metrics
+                    .introspection
+                    .timeout_millis()
+                    .map(Duration::from_millis),
+                sock.read_buf(&mut rbuf),
+            ) => r,
         };
         match read {
             Some(Ok(0)) | Some(Err(_)) | None => break,
@@ -699,7 +847,33 @@ async fn connection(
             }
         }
     }
-    Box::pin(lingering_close(sock)).await;
+    if !*kill.borrow() {
+        Box::pin(lingering_close(sock)).await;
+    }
+}
+
+async fn command_gate(
+    introspection: &Introspection,
+    args: &[Bytes],
+    client: &ConnectionState<'_>,
+    stop: &mut watch::Receiver<bool>,
+    kill: &mut watch::Receiver<bool>,
+) -> bool {
+    if introspection.active_pause() == crate::introspection::PauseMode::None {
+        return true;
+    }
+    let mut pause = introspection.pause_receiver();
+    loop {
+        let state = *pause.borrow_and_update();
+        if !introspection.paused_for_transaction(args, client.queued_commands(), state) {
+            return true;
+        }
+        tokio::select! {
+            _ = stop.changed() => return false,
+            _ = kill.changed() => return false,
+            _ = introspection.wait_unpaused(args, client.queued_commands(), &mut pause) => {}
+        }
+    }
 }
 
 enum PubSubEnd {
@@ -707,15 +881,22 @@ enum PubSubEnd {
     Closed,
 }
 
+struct ConnectionSignals<'a> {
+    stop: &'a mut watch::Receiver<bool>,
+    kill: &'a mut watch::Receiver<bool>,
+}
+
 async fn subscribed_connection(
     mut sock: TcpStream,
     mut rbuf: BytesMut,
     sh: &Shared,
     cfg: &Config,
-    stop: &mut watch::Receiver<bool>,
+    signals: &mut ConnectionSignals<'_>,
     session: &mut Session,
     client: &mut ConnectionState<'_>,
 ) -> PubSubEnd {
+    let stop = &mut *signals.stop;
+    let kill = &mut *signals.kill;
     let m = &sh.metrics;
     let mut wbuf = BytesMut::with_capacity(16 << 10);
     let mut commit = sh.persist.as_ref().map(|p| p.commit());
@@ -737,9 +918,22 @@ async fn subscribed_connection(
         let mut close = false;
         let mut resume = false;
         loop {
+            if *kill.borrow() {
+                return PubSubEnd::Closed;
+            }
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
                 Ok(Some(args)) => {
+                    if !command_gate(&sh.metrics.introspection, &args, client, stop, kill).await {
+                        return PubSubEnd::Closed;
+                    }
+                    let reply_start = wbuf.len();
+                    let reply_was_enabled = client.reply_enabled();
+                    let skip_reply = client.consume_reply_skip();
+                    let reply_on = args.len() == 3
+                        && args[0].eq_ignore_ascii_case(b"CLIENT")
+                        && args[1].eq_ignore_ascii_case(b"REPLY")
+                        && args[2].eq_ignore_ascii_case(b"ON");
                     if client.protocol() == resp::Protocol::Resp2 && !allowed_in_pubsub(&args[0]) {
                         tally.commands += 1;
                         tally.errors += 1;
@@ -758,6 +952,12 @@ async fn subscribed_connection(
                             }
                             Outcome::Continue | Outcome::EnterPubSub => {}
                         }
+                    }
+                    if skip_reply
+                        || (!reply_was_enabled && !reply_on)
+                        || (reply_was_enabled && !client.reply_enabled())
+                    {
+                        wbuf.truncate(reply_start);
                     }
                     if !cx.session.is_subscribed() {
                         resume = true;
@@ -815,12 +1015,19 @@ async fn subscribed_connection(
             tokio::select! {
                 biased;
                 _ = stop.changed() => Input::Close,
+                _ = kill.changed() => Input::Close,
                 _ = disconnected.changed() => Input::Close,
                 message = messages.recv() => match message {
                     Some(message) => Input::Message(message),
                     None => Input::Close,
                 },
-                read = with_timeout(cfg.idle_timeout, sock.read_buf(&mut rbuf)) => Input::Read(read),
+                read = with_timeout(
+                    sh.metrics
+                        .introspection
+                        .timeout_millis()
+                        .map(Duration::from_millis),
+                    sock.read_buf(&mut rbuf),
+                ) => Input::Read(read),
             }
         };
         match input {
@@ -920,6 +1127,9 @@ async fn sweeper(sh: Arc<Shared>, cfg: Arc<Config>, mut stop: watch::Receiver<bo
         tokio::select! {
             _ = stop.changed() => return,
             _ = tick.tick() => {
+                if sh.metrics.introspection.active_pause() != PauseMode::None {
+                    continue;
+                }
                 let n = sh.store.sweep(Instant::now(), cfg.sweep_budget);
                 if journal::take_mark().is_some() {
                     sh.journal.kick();

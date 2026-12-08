@@ -75,9 +75,32 @@ pub const COMMANDS: &[&str] = &[
     "bzpopmax",
     "bzpopmin",
     "client",
+    "client|caching",
+    "client|getname",
+    "client|getredir",
+    "client|help",
+    "client|id",
+    "client|info",
+    "client|kill",
+    "client|list",
+    "client|no-evict",
+    "client|no-touch",
+    "client|pause",
+    "client|reply",
+    "client|setinfo",
+    "client|setname",
+    "client|tracking",
+    "client|trackinginfo",
+    "client|unblock",
+    "client|unpause",
     "cluster",
     "command",
     "config",
+    "config|get",
+    "config|help",
+    "config|resetstat",
+    "config|rewrite",
+    "config|set",
     "dbsize",
     "decr",
     "debug",
@@ -191,6 +214,11 @@ pub const COMMANDS: &[&str] = &[
     "sismember",
     "smembers",
     "smismember",
+    "slowlog",
+    "slowlog|get",
+    "slowlog|help",
+    "slowlog|len",
+    "slowlog|reset",
     "smove",
     "spop",
     "srandmember",
@@ -1447,123 +1475,154 @@ fn command_categories(command: &str) -> u32 {
     if matches!(command, "eval" | "eval_ro" | "evalsha" | "evalsha_ro") {
         categories |= SCRIPTING;
     }
-    if matches!(
-        command,
-        "acl"
-            | "bgrewriteaof"
-            | "bgsave"
-            | "blmove"
-            | "blpop"
-            | "brpop"
-            | "client"
-            | "cluster"
-            | "command"
-            | "config"
-            | "del"
-            | "debug"
-            | "eval"
-            | "eval_ro"
-            | "evalsha"
-            | "evalsha_ro"
-            | "dump"
-            | "exec"
-            | "flushall"
-            | "flushdb"
-            | "hgetall"
-            | "hkeys"
-            | "hvals"
-            | "info"
-            | "psetex"
-            | "setex"
-            | "lindex"
-            | "linsert"
-            | "lmpop"
-            | "lpos"
-            | "lrange"
-            | "lmove"
-            | "lrem"
-            | "lset"
-            | "ltrim"
-            | "migrate"
-            | "mset"
-            | "msetnx"
-            | "lcs"
-            | "getrange"
-            | "substr"
-            | "setrange"
-            | "bitcount"
-            | "bitfield"
-            | "bitop"
-            | "bitpos"
-            | "setbit"
-            | "pfcount"
-            | "pfdebug"
-            | "pfmerge"
-            | "psubscribe"
-            | "psync"
-            | "pubsub"
-            | "punsubscribe"
-            | "replconf"
-            | "replicaof"
-            | "restore"
-            | "scan"
-            | "save"
-            | "set"
-            | "script"
-            | "slaveof"
-            | "subscribe"
-            | "sscan"
-            | "sinter"
-            | "sintercard"
-            | "sinterstore"
-            | "smembers"
-            | "srandmember"
-            | "sdiff"
-            | "sdiffstore"
-            | "sunion"
-            | "sunionstore"
-            | "unsubscribe"
-            | "wait"
-            | "xgroup"
-            | "xinfo"
-            | "xpending"
-            | "xrange"
-            | "xread"
-            | "xreadgroup"
-            | "xrevrange"
-            | "xtrim"
-            | "hscan"
-            | "zscan"
-            | "zrange"
-            | "zrangebylex"
-            | "zrangebyscore"
-            | "zrevrange"
-            | "zrevrangebylex"
-            | "zrevrangebyscore"
-            | "zremrangebylex"
-            | "zremrangebyrank"
-            | "zremrangebyscore"
-            | "zunion"
-            | "zinter"
-            | "zdiff"
-            | "zunionstore"
-            | "zinterstore"
-            | "zdiffstore"
-            | "zintercard"
-            | "zrangestore"
-            | "zrandmember"
-            | "zmpop"
-            | "bzmpop"
-            | "blmpop"
-            | "hrandfield"
-            | "sort"
-            | "sort_ro"
-            | "rename"
-            | "object"
-    ) {
+    if command.starts_with("client|")
+        || command.starts_with("config|")
+        || command.starts_with("slowlog|")
+        || matches!(
+            command,
+            "acl"
+                | "bgrewriteaof"
+                | "bgsave"
+                | "blmove"
+                | "blpop"
+                | "brpop"
+                | "cluster"
+                | "command"
+                | "config"
+                | "client"
+                | "del"
+                | "debug"
+                | "eval"
+                | "eval_ro"
+                | "evalsha"
+                | "evalsha_ro"
+                | "dump"
+                | "exec"
+                | "flushall"
+                | "flushdb"
+                | "hgetall"
+                | "hkeys"
+                | "hvals"
+                | "info"
+                | "psetex"
+                | "setex"
+                | "lindex"
+                | "linsert"
+                | "lmpop"
+                | "lpos"
+                | "lrange"
+                | "lmove"
+                | "lrem"
+                | "lset"
+                | "ltrim"
+                | "migrate"
+                | "mset"
+                | "msetnx"
+                | "lcs"
+                | "getrange"
+                | "substr"
+                | "setrange"
+                | "bitcount"
+                | "bitfield"
+                | "bitop"
+                | "bitpos"
+                | "setbit"
+                | "pfcount"
+                | "pfdebug"
+                | "pfmerge"
+                | "psubscribe"
+                | "psync"
+                | "pubsub"
+                | "punsubscribe"
+                | "replconf"
+                | "replicaof"
+                | "restore"
+                | "scan"
+                | "save"
+                | "set"
+                | "script"
+                | "slaveof"
+                | "subscribe"
+                | "sscan"
+                | "sinter"
+                | "sintercard"
+                | "sinterstore"
+                | "smembers"
+                | "srandmember"
+                | "sdiff"
+                | "sdiffstore"
+                | "sunion"
+                | "sunionstore"
+                | "unsubscribe"
+                | "wait"
+                | "xgroup"
+                | "xinfo"
+                | "xpending"
+                | "xrange"
+                | "xread"
+                | "xreadgroup"
+                | "xrevrange"
+                | "xtrim"
+                | "hscan"
+                | "zscan"
+                | "zrange"
+                | "zrangebylex"
+                | "zrangebyscore"
+                | "zrevrange"
+                | "zrevrangebylex"
+                | "zrevrangebyscore"
+                | "zremrangebylex"
+                | "zremrangebyrank"
+                | "zremrangebyscore"
+                | "zunion"
+                | "zinter"
+                | "zdiff"
+                | "zunionstore"
+                | "zinterstore"
+                | "zdiffstore"
+                | "zintercard"
+                | "zrangestore"
+                | "zrandmember"
+                | "zmpop"
+                | "bzmpop"
+                | "blmpop"
+                | "hrandfield"
+                | "slowlog"
+                | "sort"
+                | "sort_ro"
+                | "rename"
+                | "object"
+        )
+    {
         categories |= SLOW;
     } else {
         categories |= FAST;
+    }
+    if command.starts_with("client|") {
+        categories |= CONNECTION | SLOW;
+    }
+    if matches!(
+        command,
+        "client|kill"
+            | "client|list"
+            | "client|no-evict"
+            | "client|pause"
+            | "client|unblock"
+            | "client|unpause"
+    ) {
+        categories |= ADMIN | DANGEROUS;
+    }
+    if matches!(
+        command,
+        "config|get" | "config|set" | "config|rewrite" | "config|resetstat"
+    ) {
+        categories |= ADMIN | DANGEROUS | SLOW;
+    }
+    if matches!(command, "config|help" | "slowlog|help") {
+        categories |= SLOW;
+    }
+    if matches!(command, "slowlog|get" | "slowlog|len" | "slowlog|reset") {
+        categories |= ADMIN | DANGEROUS | SLOW;
     }
     categories
 }

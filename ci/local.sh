@@ -4,6 +4,7 @@
 #   ./ci/local.sh --bench  also run scripts/bench.sh (kvd vs redis)
 set -euo pipefail
 cd "$(dirname "$0")/.."
+ZSET_DIFF_PORT=${ZSET_DIFF_PORT:-16380}
 step() { printf '\n== %s\n' "$*"; }
 wait_for_kvd() {
   local port=$1
@@ -22,13 +23,13 @@ step "cargo deny";   cargo deny check
 step "cargo audit";  cargo audit
 step "cargo test";   cargo test -q --locked
 step "cluster checker RESP encoding regression"; python3 -m unittest discover -s scripts -p 'test_check_cluster_placement.py'
-step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test persistence --test replication --test transactions --test pubsub
+step "release tests (optimised timings)"; cargo test -q --release --locked --test server --test introspection --test persistence --test replication --test transactions --test pubsub
 step "docker compose cluster and sentinel profile config"; docker compose --profile cluster --profile sentinel config -q
 step "docker build"; docker build -q -t rust-high-concurrency-system:ci . >/dev/null
 step "release build"; cargo build -q --release --bins --locked
 step "docker smoke: serve load, SIGTERM must drain cleanly, restart must recover the volume"
 docker_clean() {
-  docker rm -f rhcs-ci rhcs-sets-diff-redis rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-notify-diff-redis rhcs-command-coverage-diff-redis rhcs-acl-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-strings-diff-redis rhcs-strings-peer rhcs-strings-diff-kvd rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
+  docker rm -f rhcs-ci rhcs-sets-diff-redis rhcs-zset-diff-redis rhcs-stream-diff-redis rhcs-notify-diff-redis rhcs-command-coverage-diff-redis rhcs-acl-diff-redis rhcs-introspection-diff-redis rhcs-lua-diff-redis rhcs-resp3-diff-redis rhcs-strings-diff-redis rhcs-strings-peer rhcs-strings-diff-kvd rhcs-cluster-a rhcs-cluster-b rhcs-cluster-c >/dev/null 2>&1
   docker volume rm -f rhcs-ci-data rhcs-strings-peer-data rhcs-cluster-a-data rhcs-cluster-b-data rhcs-cluster-c-data >/dev/null 2>&1
   true
 }
@@ -110,9 +111,9 @@ done
 [[ $(docker exec rhcs-strings-diff-redis redis-cli -p 16387 ping 2>/dev/null) == PONG ]]
 python3 scripts/strings_bits_hll_diff.py --kvd 127.0.0.1:16388 --redis 127.0.0.1:16387 --kvd-peer 16386
 step "Redis 7.4 sorted-set TCP differential"
-docker run -d --name rhcs-zset-diff-redis -p 127.0.0.1:16380:6379 redis:7.4 >/dev/null
+docker run -d --name rhcs-zset-diff-redis -p "127.0.0.1:${ZSET_DIFF_PORT}:6379" redis:7.4 >/dev/null
 wait_for_redis rhcs-zset-diff-redis
-python3 scripts/zset_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16380
+python3 scripts/zset_diff.py --kvd 127.0.0.1:16379 --redis "127.0.0.1:${ZSET_DIFF_PORT}"
 step "Redis 7.4 streams TCP differential"
 docker run -d --name rhcs-stream-diff-redis -p 127.0.0.1:16381:6379 redis:7.4 >/dev/null
 wait_for_redis rhcs-stream-diff-redis
@@ -135,6 +136,10 @@ step "Redis 7.4 ACL category and authorization differential"
 docker run -d --name rhcs-acl-diff-redis -p 127.0.0.1:16382:6379 redis:7.4 >/dev/null
 wait_for_redis rhcs-acl-diff-redis
 python3 scripts/acl_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16382
+step "Redis 7.4 server introspection differential (RESP2 and RESP3)"
+docker run -d --name rhcs-introspection-diff-redis -p 127.0.0.1:16391:6379 mirror.gcr.io/library/redis:7.4-alpine >/dev/null
+wait_for_redis rhcs-introspection-diff-redis
+python3 scripts/introspection_diff.py --kvd 127.0.0.1:16379 --redis 127.0.0.1:16391
 step "Redis 7.4 RESP3 and client-tracking differential"
 docker run -d --name rhcs-resp3-diff-redis -p 127.0.0.1:16384:6379 redis:7.4 >/dev/null
 wait_for_redis rhcs-resp3-diff-redis

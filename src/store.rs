@@ -19,7 +19,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, BuildHasherDefault, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering::Relaxed};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -78,6 +78,26 @@ pub enum Eviction {
     VolatileLru,
     #[value(name = "allkeys-random")]
     AllKeysRandom,
+}
+
+impl Eviction {
+    fn code(self) -> u8 {
+        match self {
+            Eviction::NoEviction => 0,
+            Eviction::AllKeysLru => 1,
+            Eviction::VolatileLru => 2,
+            Eviction::AllKeysRandom => 3,
+        }
+    }
+
+    fn from_code(code: u8) -> Eviction {
+        match code {
+            1 => Eviction::AllKeysLru,
+            2 => Eviction::VolatileLru,
+            3 => Eviction::AllKeysRandom,
+            _ => Eviction::NoEviction,
+        }
+    }
 }
 
 impl Eviction {
@@ -800,13 +820,13 @@ impl Shard {
         growth: usize,
         sink: &mut EffectSink<'_>,
     ) -> Result<(), StoreError> {
-        let Some(budget) = st.budget else {
+        let Some(budget) = st.memory_budget() else {
             return Ok(());
         };
         let target = self.used.checked_add(growth).ok_or(StoreError::Oom)?;
         let protected = [Bytes::copy_from_slice(key)];
         let victims = self
-            .eviction_plan(target, &protected, budget, st.eviction)
+            .eviction_plan(target, &protected, budget, st.eviction_policy())
             .ok_or(StoreError::Oom)?;
         for victim in &victims {
             self.remove(victim);
@@ -1026,9 +1046,8 @@ pub struct Store {
     expired: AtomicU64,
     evicted: AtomicU64,
     keyspace_events: Arc<crate::notify::KeyspaceEvents>,
-    maxmemory: usize,
-    budget: Option<usize>,
-    eviction: Eviction,
+    maxmemory: AtomicUsize,
+    eviction: AtomicU8,
     journal: Option<Arc<Journal>>,
     /// A replica never expires keys itself; see [`Store::set_replica`].
     replica: AtomicBool,
@@ -1656,7 +1675,7 @@ impl Shard {
                 true => old_exp,
                 false => opts.expires_at,
             };
-            if let Some(budget) = st.budget {
+            if let Some(budget) = st.memory_budget() {
                 let old_size = self
                     .map
                     .get(&key)
@@ -1670,7 +1689,7 @@ impl Shard {
                     .ok_or(StoreError::Oom)?;
                 let protected = [key.clone()];
                 let victims = self
-                    .eviction_plan(target_used, &protected, budget, st.eviction)
+                    .eviction_plan(target_used, &protected, budget, st.eviction_policy())
                     .ok_or(StoreError::Oom)?;
                 for victim in &victims {
                     self.remove(victim);
@@ -1736,13 +1755,13 @@ impl Shard {
             .checked_sub(old_size)
             .and_then(|used| used.checked_add(new_size))
             .ok_or(StoreError::Oom)?;
-        let victims = match st.budget {
+        let victims = match st.memory_budget() {
             Some(budget) => self
                 .eviction_plan(
                     target_used,
                     &[Bytes::copy_from_slice(key)],
                     budget,
-                    st.eviction,
+                    st.eviction_policy(),
                 )
                 .ok_or(StoreError::Oom)?,
             None => Vec::new(),
@@ -1823,13 +1842,13 @@ impl Shard {
             .checked_sub(old_size)
             .and_then(|used| used.checked_add(new_size))
             .ok_or(StoreError::Oom)?;
-        let victims = match st.budget {
+        let victims = match st.memory_budget() {
             Some(budget) => self
                 .eviction_plan(
                     target_used,
                     &[Bytes::copy_from_slice(key)],
                     budget,
-                    st.eviction,
+                    st.eviction_policy(),
                 )
                 .ok_or(StoreError::Oom)?,
             None => Vec::new(),
@@ -1941,13 +1960,13 @@ impl Shard {
             .checked_sub(old_size)
             .and_then(|used| used.checked_add(new_size))
             .ok_or(StoreError::Oom)?;
-        let victims = match st.budget {
+        let victims = match st.memory_budget() {
             Some(budget) => self
                 .eviction_plan(
                     target_used,
                     &[Bytes::copy_from_slice(key)],
                     budget,
-                    st.eviction,
+                    st.eviction_policy(),
                 )
                 .ok_or(StoreError::Oom)?,
             None => Vec::new(),
@@ -2080,7 +2099,7 @@ impl Shard {
         };
         let next = cur.checked_add(delta).ok_or(StoreError::Overflow)?;
         let val = Bytes::copy_from_slice(itoa::Buffer::new().format(next).as_bytes());
-        if let Some(budget) = st.budget {
+        if let Some(budget) = st.memory_budget() {
             let old_size = self
                 .map
                 .get(key)
@@ -2094,7 +2113,7 @@ impl Shard {
                 .ok_or(StoreError::Oom)?;
             let protected = [Bytes::copy_from_slice(key)];
             let victims = self
-                .eviction_plan(target_used, &protected, budget, st.eviction)
+                .eviction_plan(target_used, &protected, budget, st.eviction_policy())
                 .ok_or(StoreError::Oom)?;
             for victim in &victims {
                 self.remove(victim);
@@ -2308,9 +2327,14 @@ impl Shard {
             .checked_sub(subtract)
             .and_then(|used| used.checked_add(add))
             .ok_or(StoreError::Oom)?;
-        let victims = if let Some(budget) = st.budget {
-            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
-                .ok_or(StoreError::Oom)?
+        let victims = if let Some(budget) = st.memory_budget() {
+            self.eviction_plan(
+                target_used,
+                std::slice::from_ref(&key),
+                budget,
+                st.eviction_policy(),
+            )
+            .ok_or(StoreError::Oom)?
         } else {
             Vec::new()
         };
@@ -2458,9 +2482,14 @@ impl Shard {
                 .ok_or(StoreError::Oom)?
         };
         let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
-        let victims = if let Some(budget) = st.budget {
-            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
-                .ok_or(StoreError::Oom)?
+        let victims = if let Some(budget) = st.memory_budget() {
+            self.eviction_plan(
+                target_used,
+                std::slice::from_ref(&key),
+                budget,
+                st.eviction_policy(),
+            )
+            .ok_or(StoreError::Oom)?
         } else {
             Vec::new()
         };
@@ -2731,9 +2760,14 @@ impl Shard {
                 .ok_or(StoreError::Oom)?;
         }
         let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
-        let victims = if let Some(budget) = st.budget {
-            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
-                .ok_or(StoreError::Oom)?
+        let victims = if let Some(budget) = st.memory_budget() {
+            self.eviction_plan(
+                target_used,
+                std::slice::from_ref(&key),
+                budget,
+                st.eviction_policy(),
+            )
+            .ok_or(StoreError::Oom)?
         } else {
             Vec::new()
         };
@@ -2790,9 +2824,14 @@ impl Shard {
                 .ok_or(StoreError::Oom)?;
         }
         let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
-        let victims = if let Some(budget) = st.budget {
-            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
-                .ok_or(StoreError::Oom)?
+        let victims = if let Some(budget) = st.memory_budget() {
+            self.eviction_plan(
+                target_used,
+                std::slice::from_ref(&key),
+                budget,
+                st.eviction_policy(),
+            )
+            .ok_or(StoreError::Oom)?
         } else {
             Vec::new()
         };
@@ -2941,9 +2980,14 @@ impl Shard {
                 .ok_or(StoreError::Oom)?
         };
         let target_used = self.used.checked_add(add).ok_or(StoreError::Oom)?;
-        let victims = if let Some(budget) = st.budget {
-            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
-                .ok_or(StoreError::Oom)?
+        let victims = if let Some(budget) = st.memory_budget() {
+            self.eviction_plan(
+                target_used,
+                std::slice::from_ref(&key),
+                budget,
+                st.eviction_policy(),
+            )
+            .ok_or(StoreError::Oom)?
         } else {
             Vec::new()
         };
@@ -3076,9 +3120,14 @@ impl Shard {
             .checked_add(LIST_ELEMENT_OVERHEAD)
             .ok_or(StoreError::Oom)?;
         let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
-        let victims = if let Some(budget) = st.budget {
-            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
-                .ok_or(StoreError::Oom)?
+        let victims = if let Some(budget) = st.memory_budget() {
+            self.eviction_plan(
+                target_used,
+                std::slice::from_ref(&key),
+                budget,
+                st.eviction_policy(),
+            )
+            .ok_or(StoreError::Oom)?
         } else {
             Vec::new()
         };
@@ -3270,12 +3319,12 @@ impl Shard {
             .and_then(|used| used.checked_add(new_size))
             .ok_or(StoreError::Oom)?;
         let victims = if new_size > old_size {
-            if let Some(budget) = st.budget {
+            if let Some(budget) = st.memory_budget() {
                 self.eviction_plan(
                     target_used,
                     &[Bytes::copy_from_slice(key)],
                     budget,
-                    st.eviction,
+                    st.eviction_policy(),
                 )
                 .ok_or(StoreError::Oom)?
             } else {
@@ -4393,7 +4442,6 @@ impl Store {
     ) -> Store {
         let n = shards.max(1).next_power_of_two();
         let hasher = RandomState::new();
-        let budget = (maxmemory > 0).then_some(maxmemory / n);
         let tracking = TrackingHub::new(n, tracking_table_max_keys);
         let tracking_active = tracking.active_counter();
         Store {
@@ -4414,9 +4462,8 @@ impl Store {
             expired: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
             keyspace_events: Arc::new(crate::notify::KeyspaceEvents::default()),
-            maxmemory,
-            budget,
-            eviction,
+            maxmemory: AtomicUsize::new(maxmemory),
+            eviction: AtomicU8::new(eviction.code()),
             journal,
             replica: AtomicBool::new(false),
             blocked_clients: AtomicU64::new(0),
@@ -4607,6 +4654,22 @@ impl Store {
             })
     }
 
+    pub fn keyspace_counts(&self, now: Instant) -> (usize, usize) {
+        self.shards
+            .iter()
+            .filter_map(|shard| shard.0.try_lock())
+            .fold((0, 0), |(keys, expiring), shard| {
+                shard
+                    .map
+                    .iter()
+                    .map(|(_, entry)| entry)
+                    .filter(|entry| entry.exp.map_or(true, |expires| expires > now))
+                    .fold((keys, expiring), |(keys, expiring), entry| {
+                        (keys + 1, expiring + if entry.exp.is_some() { 1 } else { 0 })
+                    })
+            })
+    }
+
     pub fn enable_cluster_index(&mut self) {
         if self.cluster_index_enabled {
             return;
@@ -4673,15 +4736,31 @@ impl Store {
     }
 
     pub fn maxmemory(&self) -> usize {
-        self.maxmemory
+        self.maxmemory.load(Relaxed)
     }
 
     pub fn eviction_policy(&self) -> Eviction {
-        self.eviction
+        Eviction::from_code(self.eviction.load(Relaxed))
+    }
+
+    fn memory_budget(&self) -> Option<usize> {
+        let maxmemory = self.maxmemory();
+        (maxmemory > 0).then(|| maxmemory / self.shards.len())
+    }
+
+    pub fn set_memory_config(&self, maxmemory: usize, eviction: Eviction) {
+        self.maxmemory.store(maxmemory, Relaxed);
+        self.eviction.store(eviction.code(), Relaxed);
     }
 
     pub fn evicted_total(&self) -> u64 {
         self.evicted.load(Relaxed)
+    }
+
+    pub fn reset_stats(&self) {
+        self.expired.store(0, Relaxed);
+        self.evicted.store(0, Relaxed);
+        self.keyspace_events.reset_total();
     }
 
     pub fn keyspace_events(&self) -> &crate::notify::KeyspaceEvents {
@@ -6302,7 +6381,7 @@ impl Store {
                 return Err(StoreError::WrongType);
             }
         }
-        let Some(budget) = self.budget else {
+        let Some(budget) = self.memory_budget() else {
             for (key, _) in &pairs {
                 m.shard_id(self.shard_of(key)).live(key, now, self, sink);
             }
@@ -6344,7 +6423,7 @@ impl Store {
                     .ok_or(StoreError::Oom)?;
             }
             let victims = shard
-                .eviction_plan(target_used, &protected, budget, self.eviction)
+                .eviction_plan(target_used, &protected, budget, self.eviction_policy())
                 .ok_or(StoreError::Oom)?;
             plans.insert(*shard_id, victims);
         }
@@ -6777,7 +6856,7 @@ impl Store {
 
         let victims = {
             let shard = txn.locked.shard_id(self.shard_of(&key));
-            if let Some(budget) = self.budget {
+            if let Some(budget) = self.memory_budget() {
                 let old_size = shard
                     .map
                     .get(&key)
@@ -6789,7 +6868,7 @@ impl Store {
                     .ok_or(StoreError::Oom)?;
                 let protected = [key.clone()];
                 let victims = shard
-                    .eviction_plan(target_used, &protected, budget, self.eviction)
+                    .eviction_plan(target_used, &protected, budget, self.eviction_policy())
                     .ok_or(StoreError::Oom)?;
                 for victim in &victims {
                     shard.remove(victim);
@@ -6960,7 +7039,7 @@ impl Store {
 
     #[cfg(test)]
     fn check_budget(&self) {
-        if let Some(budget) = self.budget {
+        if let Some(budget) = self.memory_budget() {
             for shard in &self.shards {
                 let shard = shard.0.lock();
                 assert!(
@@ -8941,9 +9020,9 @@ impl Txn<'_> {
         let protected = [Bytes::copy_from_slice(src), Bytes::copy_from_slice(dst)];
         let victims = {
             let shard = self.locked.shard_id(dst_id);
-            if let Some(budget) = store.budget {
+            if let Some(budget) = store.memory_budget() {
                 shard
-                    .eviction_plan(target_used, &protected, budget, store.eviction)
+                    .eviction_plan(target_used, &protected, budget, store.eviction_policy())
                     .ok_or(StoreError::Oom)?
             } else {
                 Vec::new()

@@ -183,6 +183,13 @@ impl PubSub {
         self.inner.pattern_count.load(Relaxed)
     }
 
+    pub fn counts(&self) -> (usize, usize) {
+        (
+            self.inner.channel_count.load(Relaxed),
+            self.inner.pattern_count.load(Relaxed),
+        )
+    }
+
     pub fn render_metrics(&self) -> String {
         let mut out = String::new();
         let _ = writeln!(
@@ -264,6 +271,10 @@ impl Session {
 
     pub fn is_subscribed(&self) -> bool {
         !self.channels.is_empty() || !self.patterns.is_empty()
+    }
+
+    pub fn subscription_counts(&self) -> (usize, usize) {
+        (self.channels.len(), self.patterns.len())
     }
 
     pub fn subscribe_channels(&mut self, values: &[Bytes], out: &mut dyn resp::ReplyOutput) {

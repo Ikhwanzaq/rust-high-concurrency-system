@@ -79,6 +79,28 @@ known replicas/sentinels after state changes.
 
 ## Operations
 
+### Client introspection and pause
+
+Use `INFO server,clients,memory,stats,replication,keyspace` to inspect the server and live
+workload. `CLIENT LIST [TYPE ...] [ID ...]` shows connection roles and activity; `CLIENT INFO`
+reports the current connection. `CLIENT KILL` can target an ID, address, local address, user,
+type, or age. `CLIENT UNBLOCK <id> [TIMEOUT|ERROR]` wakes a blocked command with a nil result or
+an explicit unblock error. `SLOWLOG GET` and `INFO commandstats` help distinguish expensive
+commands from connection or network pressure.
+
+For planned failover, stop or fence application writers first. `CLIENT PAUSE <milliseconds> WRITE`
+then holds new writes, `EVAL`/`EVALSHA` that can write, and `PUBLISH` while read commands continue.
+Use `CLIENT PAUSE <milliseconds> ALL` only when all client commands must drain; it can also delay
+the health checks used by clients. Replication I/O continues independently, as with Redis client
+pausing. The active-expiry sweeper is suspended during a pause, so expiry cleanup may be delayed
+until commands are unpaused. Confirm the promoted leader and routing before issuing
+`CLIENT UNPAUSE`. A pause is temporary coordination, not a replacement for fencing the old leader
+or verifying replica acknowledgements.
+
+`CONFIG GET` accepts multiple glob patterns. `CONFIG SET` applies only runtime options supported by
+KVD and validates the complete update before changing any setting. `CONFIG REWRITE` returns the
+Redis-compatible no-config-file error. `CLIENT NO-TOUCH` remains unsupported.
+
 - **ACLs**: use `--requirepass` for a single default-user password or `--aclfile /etc/kvd/users.acl`
   for Redis ACL `user` lines. `ACL SAVE` persists a complete file via temp-file/fsync/rename;
   `ACL LOAD` replaces users only after the whole file parses. Treat the file and command channel as

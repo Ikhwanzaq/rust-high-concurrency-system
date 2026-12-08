@@ -120,6 +120,7 @@ The single `DEL` is emitted whether the destination exists or not.
 | Store accounting and key slots stay exact across random mutations; sampled LRU protects hot keys | [`store.rs`](src/store.rs) |
 | `maxmemory` evicts under pipelined writes and noeviction OOM keeps TCP open | [`maxmemory_allkeys_lru_evicts_during_pipelined_sets`](tests/server.rs), [`noeviction_oom_keeps_tcp_connection_open`](tests/server.rs) |
 | 32 clients × 1000 `INCR` return exactly `1..=32000`, no duplicates | [`concurrent_incr_is_linearizable`](tests/server.rs) |
+| Redis 7.4 client registry, kill/unblock, pause, INFO, SLOWLOG, CONFIG and concurrent lifecycle behavior | [`introspection.rs`](tests/introspection.rs), [`introspection_diff.py`](scripts/introspection_diff.py) |
 | `MGET` never observes a half-applied `MSET` across shards | [`mset_mget_are_atomic_over_tcp`](tests/server.rs) |
 | Hash commands, type errors, overflow and float formatting follow the Redis contract | [`hash_commands_and_wrongtype_semantics`](tests/server.rs) |
 | Sorted-set commands, score ordering, flags, WRONGTYPE, and blocking FIFO behavior | [`sorted_set_commands_match_redis_order_and_errors`](tests/server.rs), [`blocking_zset_pops_are_fifo_and_multi_is_nonblocking`](tests/server.rs) |
@@ -230,9 +231,44 @@ RENAME RENAMENX TOUCH OBJECT EXPIRETIME PEXPIRETIME XADD XLEN XRANGE XREVRANGE X
 XGROUP XREADGROUP XACK XPENDING XCLAIM XAUTOCLAIM XINFO TYPE DUMP RESTORE MIGRATE
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
 REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH SUBSCRIBE UNSUBSCRIBE PSUBSCRIBE PUNSUBSCRIBE
-PUBLISH PUBSUB QUIT RESET`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
+PUBLISH PUBSUB SLOWLOG QUIT RESET`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
 cluster-only `CLUSTER` subcommands `KEYSLOT`, `MYID`, `SLOTS`, `NODES`, `INFO`,
 `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `SETCONFIG`, and `SETSLOT` (including KVD's `BATCH` admin form).
+
+## Server introspection and client controls
+
+`INFO [section ...]` supports Redis 7.4 section names and the `default`, `all`, and `everything`
+selectors. It includes server, client, memory, persistence, stats, replication, CPU, cluster,
+keyspace, command, and error statistics, as well as KVD-specific fields. `CLIENT LIST` and
+`CLIENT INFO` expose the live connection registry; `CLIENT KILL` supports Redis address and
+filter forms. `CLIENT SETINFO LIB-NAME|LIB-VER`, `NO-EVICT`, `REPLY`, and `UNBLOCK` are available.
+`CLIENT NO-TOUCH` is not implemented and returns Redis's unknown-subcommand error.
+
+`CLIENT PAUSE <milliseconds> WRITE` asynchronously gates writes while reads continue.
+`CLIENT PAUSE <milliseconds> ALL` gates all client commands; `CLIENT UNPAUSE` releases a pause
+early. Replication links continue independently. Before a manual failover, fence application
+writers, pause new writes, confirm the replacement leader is ready, then unpause after routing has
+been updated. See the [operations runbook](docs/runbook.md#client-introspection-and-pause) for
+the full sequence.
+
+`SLOWLOG GET|LEN|RESET` reports commands over the configured threshold. `CONFIG GET` accepts
+multiple glob patterns; runtime `CONFIG SET` changes are limited to settings KVD can apply safely.
+`CONFIG REWRITE` returns the Redis-compatible no-config-file error. Redis exporter and CLI
+compatibility are checked by [`scripts/introspection_diff.py`](scripts/introspection_diff.py) and
+the local CI gate.
+
+The command-timing overhead check used five interleaved release-build runs against the base and
+this revision, with AOF disabled and 128 shards:
+`redis-benchmark -n 10000000 -c 50 -P 16 -d 32 -r 100000 -t set,get`.
+Each cell shows median ops/s (median p50/p99 latency in ms).
+
+| Command | Base | Introspection revision | Throughput delta |
+|---|---:|---:|---:|
+| `GET` | 845,094 (0.447 / 3.159) | 871,764 (0.447 / 1.959) | +3.16% |
+| `SET` | 742,832 (0.487 / 5.127) | 842,815 (0.487 / 2.687) | +13.46% |
+
+Neither command regressed in this sample, so command timing was not coarsened or sampled. Raw
+per-run logs were retained with the verification evidence.
 
 Set and scan workloads can be measured against Redis 7.4 with
 [`scripts/sets_bench.py`](scripts/sets_bench.py); it covers SADD across many keys and a hot key,
@@ -314,6 +350,7 @@ are no subscribers, and `PUBLISH` takes an atomic fast path in that case.
 - [ADR-0020](docs/adr/0020-strings-bitmaps-hll.md) — String mutations, bit operations, and Redis-compatible HyperLogLogs
 - [ADR-0021](docs/adr/0021-keyspace-notifications.md) — Redis-compatible keyspace notifications
 - [ADR-0022](docs/adr/0022-command-coverage.md) — Redis 7.4 command coverage, atomicity, replay, and notifications
+- [ADR-0023](docs/adr/0023-server-introspection.md) — Redis-compatible server introspection and client controls
 - [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure, lingering close, effect journal, replication, transactions, hashes, lists, sorted sets, streams, cluster, Pub/Sub, ACLs, Lua, RESP3/client tracking, Sentinel, Sets/SCAN, strings/bitmaps/HLL, and lint/supply-chain policy
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 

@@ -148,6 +148,32 @@ def main():
             )
         category_count += 1
 
+    introspection_commands = {
+        "client|help",
+        "client|info",
+        "client|kill",
+        "client|list",
+        "client|no-evict",
+        "client|no-touch",
+        "client|pause",
+        "client|reply",
+        "client|setinfo",
+        "client|unblock",
+        "client|unpause",
+        "config|get",
+        "config|help",
+        "config|resetstat",
+        "config|rewrite",
+        "config|set",
+        "slowlog|get",
+        "slowlog|help",
+        "slowlog|len",
+        "slowlog|reset",
+    }
+    missing = introspection_commands - commands
+    if missing:
+        raise RuntimeError(f"introspection subcommands missing from ACL categories: {sorted(missing)}")
+
     user_rules = ("reset", "on", ">acl-diff-secret", "~allowed:*", "+get", "+set", "+multi", "+exec")
     for client in (kvd, redis):
         require_equal("ACL SETUSER", client.call("ACL", "SETUSER", "acl-diff", *user_rules), "OK")
