@@ -3953,10 +3953,9 @@ fn execute_zset_command(
             let values = txn
                 .zpop(&args[1], count, name == b"ZPOPMIN", now)
                 .map_err(store_err)?;
-            resp::array_len(out, values.len());
+            resp::array_len(out, values.len() * 2);
             let mut formatter = ScoreFormatter::new();
             for (member, score) in values {
-                resp::array_len(out, 2);
                 resp::bulk(out, &member);
                 resp::bulk(out, formatter.format(score));
             }
