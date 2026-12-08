@@ -130,13 +130,13 @@ class Differential:
 
     def compare(self, label, *args):
         try:
-            kvd_reply, _ = self.kvd.call(*args)
+            kvd_reply, kvd_raw = self.kvd.call(*args)
         except Exception as error:
             raise RuntimeError(
                 f"{self.config}: {label} failed on KVD for {args!r}: {error}"
             ) from error
         try:
-            redis_reply, _ = self.redis.call(*args)
+            redis_reply, redis_raw = self.redis.call(*args)
         except Exception as error:
             raise RuntimeError(
                 f"{self.config}: {label} failed on Redis for {args!r}: {error}"
@@ -145,6 +145,11 @@ class Differential:
             raise AssertionError(
                 f"{self.config}: {label} error status differs: "
                 f"KVD={kvd_reply!r} Redis={redis_reply!r}"
+            )
+        if not isinstance(kvd_reply, RedisError) and kvd_raw != redis_raw:
+            raise AssertionError(
+                f"{self.config}: {label} successful replies differ: "
+                f"KVD={kvd_raw!r} Redis={redis_raw!r}"
             )
         self.commands += 1
         left_events = self.kvd_subscriber.drain()
