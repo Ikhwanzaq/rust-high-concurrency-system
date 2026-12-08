@@ -1755,7 +1755,10 @@ fn parse_lpos_args(args: &[Bytes]) -> Result<ListPosArgs, String> {
         if args[index].eq_ignore_ascii_case(b"RANK") && !seen_rank {
             parsed.rank = int_arg(args.get(index + 1).ok_or("ERR syntax error")?)?;
             if parsed.rank == 0 {
-                return Err("ERR RANK can't be zero".into());
+                return Err(
+                    "ERR RANK can't be zero: use 1 to start from the first match, 2 from the second ... or use negative to start from the end of the list"
+                        .into(),
+                );
             }
             seen_rank = true;
             index += 2;
@@ -2379,25 +2382,16 @@ fn execute_lpos(
     out: &mut dyn resp::ReplyOutput,
 ) -> R {
     let options = parse_lpos_args(args)?;
-    let values = txn.list_range(&args[1], 0, -1, now).map_err(store_err)?;
-    let scan_order = if options.rank < 0 {
-        values.iter().enumerate().rev().collect::<Vec<_>>()
-    } else {
-        values.iter().enumerate().collect::<Vec<_>>()
-    };
-    let maxlen = options.maxlen.unwrap_or(usize::MAX);
-    let mut matches = Vec::new();
-    for (index, value) in scan_order.into_iter().take(maxlen) {
-        if value.as_ref() == args[2].as_ref() {
-            matches.push(index as i64);
-        }
-    }
-    let rank = options.rank.unsigned_abs() as usize;
-    if matches.len() < rank {
-        matches.clear();
-    } else if rank > 1 {
-        matches.drain(..rank - 1);
-    }
+    let mut matches = txn
+        .list_positions(
+            &args[1],
+            &args[2],
+            options.rank,
+            options.count,
+            options.maxlen,
+            now,
+        )
+        .map_err(store_err)?;
     if let Some(count) = options.count {
         if count != 0 {
             matches.truncate(count);
@@ -2458,55 +2452,100 @@ fn zmulti_values(
 ) -> Result<Vec<(Bytes, f64)>, String> {
     let is_diff = matches!(name, b"ZDIFF" | b"ZDIFFSTORE");
     let is_inter = matches!(name, b"ZINTER" | b"ZINTERSTORE");
-    let mut inputs = Vec::with_capacity(options.keys.len());
-    for key in &options.keys {
-        let values = txn
-            .zrange_rank(key, 0, u32::MAX, false, 0, None, now)
-            .map_err(store_err)?;
-        inputs.push(values.into_iter().collect::<HashMap<_, _>>());
-    }
-    let Some(first) = inputs.first() else {
+    let inputs = txn.zsets(&options.keys, now).map_err(store_err)?;
+    if inputs.is_empty() {
         return Ok(Vec::new());
-    };
-    let mut result = HashMap::<Bytes, f64>::new();
-    for (member, score) in first {
-        let weighted = if is_diff {
-            *score
-        } else {
-            *score * options.weights[0]
-        };
-        result.insert(member.clone(), weighted);
     }
     if is_diff {
-        for input in inputs.iter().skip(1) {
-            result.retain(|member, _| !input.contains_key(member));
-        }
-    } else {
-        for (index, input) in inputs.iter().enumerate().skip(1) {
-            if is_inter {
-                result.retain(|member, _| input.contains_key(member));
+        let Some(Some(first)) = inputs.first() else {
+            return Ok(Vec::new());
+        };
+        let mut values = Vec::with_capacity(first.len());
+        for (member, score) in first.iter() {
+            if !inputs.iter().skip(1).any(|input| {
+                input
+                    .as_ref()
+                    .is_some_and(|input| input.score(member).is_some())
+            }) {
+                values.push((member, score));
             }
-            for (member, score) in input {
+        }
+        return Ok(sorted_zmulti_values(values));
+    }
+
+    if is_inter {
+        let Some((_, smallest)) = inputs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| input.as_ref().map(|set| (index, set)))
+            .min_by_key(|(_, set)| set.len())
+        else {
+            return Ok(Vec::new());
+        };
+        let mut values = Vec::with_capacity(smallest.len());
+        for (member, _) in smallest.iter() {
+            let mut aggregate = None;
+            for (index, input) in inputs.iter().enumerate() {
+                let Some(score) = input.as_ref().and_then(|input| input.score(member)) else {
+                    aggregate = None;
+                    break;
+                };
                 let weighted = score * options.weights[index];
-                if let Some(existing) = result.get_mut(member) {
-                    *existing = match options.aggregate {
-                        ZAggregate::Sum => *existing + weighted,
-                        ZAggregate::Min => (*existing).min(weighted),
-                        ZAggregate::Max => (*existing).max(weighted),
-                    };
-                } else if !is_inter {
-                    result.insert(member.clone(), weighted);
-                }
+                aggregate = Some(match aggregate {
+                    Some(existing) => aggregate_score(existing, weighted, options.aggregate),
+                    None => weighted,
+                });
+            }
+            if let Some(score) = aggregate {
+                values.push((member, score));
+            }
+        }
+        return Ok(sorted_zmulti_values(values));
+    }
+
+    let capacity = inputs
+        .iter()
+        .filter_map(Option::as_ref)
+        .map(|input| input.len())
+        .sum();
+    let mut result = HashMap::<&Bytes, f64>::with_capacity(capacity);
+    for (index, input) in inputs.iter().enumerate() {
+        let Some(input) = input else {
+            continue;
+        };
+        for (member, score) in input.iter() {
+            let weighted = score * options.weights[index];
+            if let Some(existing) = result.get_mut(&member) {
+                *existing = aggregate_score(*existing, weighted, options.aggregate);
+            } else {
+                result.insert(member, weighted);
             }
         }
     }
-    let mut values = result.into_iter().collect::<Vec<_>>();
-    values.sort_by(|(left_member, left_score), (right_member, right_score)| {
+    Ok(sorted_zmulti_values(result.into_iter().collect()))
+}
+
+fn aggregate_score(existing: f64, weighted: f64, aggregate: ZAggregate) -> f64 {
+    match aggregate {
+        ZAggregate::Sum => existing + weighted,
+        ZAggregate::Min => existing.min(weighted),
+        ZAggregate::Max => existing.max(weighted),
+    }
+}
+
+fn sorted_zmulti_values(mut values: Vec<(&Bytes, f64)>) -> Vec<(Bytes, f64)> {
+    for (_, score) in &mut values {
+        *score = crate::zset::normalize_score(*score);
+    }
+    values.sort_unstable_by(|(left_member, left_score), (right_member, right_score)| {
         left_score
             .total_cmp(right_score)
             .then_with(|| left_member.cmp(right_member))
     });
-    Ok(values)
+    values
+        .into_iter()
+        .map(|(member, score)| (member.clone(), score))
+        .collect()
 }
 
 fn execute_zmulti(
@@ -2523,16 +2562,13 @@ fn execute_zmulti(
         Vec::new()
     };
     let values = zmulti_values(name, &options, cx.now, txn)?;
+    let result_len = values.len();
     if let Some(destination) = options.destination {
         let created = txn.exists(std::slice::from_ref(&destination), cx.now) == 0;
-        let pairs = values
-            .iter()
-            .map(|(member, score)| (*score, member.clone()))
-            .collect::<Vec<_>>();
-        txn.replace_zset(destination.clone(), &pairs, cx.now)
+        txn.replace_zset(destination.clone(), values, cx.now)
             .map_err(store_err)?;
         notify_key_misses(cx.store, &missing_sources);
-        if values.is_empty() {
+        if result_len == 0 {
             if !created {
                 notify_deleted_key(cx.store, &destination);
             }
@@ -2550,7 +2586,7 @@ fn execute_zmulti(
                 created,
             );
         }
-        resp::int(out, values.len() as i64);
+        resp::int(out, result_len as i64);
     } else {
         emit_zset_values(out, values, options.with_scores);
     }
@@ -2565,18 +2601,27 @@ fn execute_zintercard(
 ) -> R {
     let options = parse_zintercard_args(args)?;
     let limit = options.limit;
-    let zoptions = ZMultiArgs {
-        destination: None,
-        weights: vec![1.0; options.keys.len()],
-        keys: options.keys,
-        aggregate: ZAggregate::Sum,
-        with_scores: false,
-    };
-    let length = zmulti_values(b"ZINTER", &zoptions, now, txn)?.len();
-    let length = limit
-        .filter(|limit| *limit > 0)
-        .map_or(length, |limit| limit.min(length));
-    resp::int(out, length as i64);
+    let inputs = txn.zsets(&options.keys, now).map_err(store_err)?;
+    let cardinality = inputs
+        .iter()
+        .filter_map(Option::as_ref)
+        .min_by_key(|set| set.len())
+        .map_or(0, |smallest| {
+            let mut cardinality = 0;
+            for (member, _) in smallest.iter() {
+                if inputs
+                    .iter()
+                    .all(|set| set.as_ref().is_some_and(|set| set.score(member).is_some()))
+                {
+                    cardinality += 1;
+                    if limit.is_some_and(|limit| limit > 0 && cardinality >= limit) {
+                        break;
+                    }
+                }
+            }
+            cardinality
+        });
+    resp::int(out, cardinality as i64);
     Ok(())
 }
 
@@ -2633,15 +2678,18 @@ fn execute_zrangestore(
             )
             .map_err(store_err)?,
     };
-    let stored_values = values
-        .iter()
-        .map(|(member, score)| (*score, member.clone()))
-        .collect::<Vec<_>>();
+    let result_len = values.len();
+    let mut stored_values = values;
+    stored_values.sort_unstable_by(|(left_member, left_score), (right_member, right_score)| {
+        left_score
+            .total_cmp(right_score)
+            .then_with(|| left_member.cmp(right_member))
+    });
     let created = txn.exists(std::slice::from_ref(&options.destination), cx.now) == 0;
-    txn.replace_zset(options.destination.clone(), &stored_values, cx.now)
+    txn.replace_zset(options.destination.clone(), stored_values, cx.now)
         .map_err(store_err)?;
     notify_key_misses(cx.store, &missing_source);
-    if values.is_empty() {
+    if result_len == 0 {
         if !created {
             notify_deleted_key(cx.store, &options.destination);
         }
@@ -2654,7 +2702,7 @@ fn execute_zrangestore(
             created,
         );
     }
-    resp::int(out, values.len() as i64);
+    resp::int(out, result_len as i64);
     Ok(())
 }
 

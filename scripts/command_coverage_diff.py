@@ -350,6 +350,24 @@ def run_corpus(diff, prefix):
     diff.compare("LINSERT missing pivot", "LINSERT", key("list"), "AFTER", "absent", "x")
     diff.compare("LPOS", "LPOS", key("list"), "1.5")
     diff.compare("LPOS COUNT", "LPOS", key("list"), "1", "COUNT", "2")
+    diff.compare("LPOS count-zero setup", "RPUSH", key("list-pos"), "1", "2", "1", "2", "1")
+    diff.compare("LPOS COUNT 0", "LPOS", key("list-pos"), "1", "COUNT", "0")
+    diff.compare("LPOS negative rank", "LPOS", key("list-pos"), "1", "RANK", "-2")
+    diff.compare(
+        "LPOS negative rank COUNT 0 MAXLEN",
+        "LPOS",
+        key("list-pos"),
+        "1",
+        "RANK",
+        "-1",
+        "COUNT",
+        "0",
+        "MAXLEN",
+        "3",
+    )
+    diff.compare("LPOS COUNT 0 missing", "LPOS", key("missing-list"), "1", "COUNT", "0")
+    diff.compare("LPOS zero rank", "LPOS", key("list-pos"), "1", "RANK", "0")
+    diff.compare("LPOS negative count", "LPOS", key("list-pos"), "1", "COUNT", "-1")
     diff.compare("list wrong type setup", "SET", key("wrong-list"), "value")
     diff.compare("LINSERT wrong type", "LINSERT", key("wrong-list"), "BEFORE", "value", "x")
     diff.compare("LPOS wrong type", "LPOS", key("wrong-list"), "value")
