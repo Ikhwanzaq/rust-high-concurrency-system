@@ -6640,9 +6640,19 @@ fn execute_zset_command(
             let values = txn
                 .zpop(&args[1], count, name == b"ZPOPMIN", now)
                 .map_err(store_err)?;
-            resp::array_len(out, values.len());
+            let resp3_pairs = args.len() == 3 && out.protocol() == resp::Protocol::Resp3;
+            resp::array_len(
+                out,
+                if resp3_pairs {
+                    values.len()
+                } else {
+                    values.len() * 2
+                },
+            );
             for (member, score) in values {
-                resp::array_len(out, 2);
+                if resp3_pairs {
+                    resp::array_len(out, 2);
+                }
                 resp::bulk(out, &member);
                 resp::double(out, score);
             }
