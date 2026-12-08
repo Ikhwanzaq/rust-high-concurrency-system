@@ -77,6 +77,10 @@ pub const COMMANDS: &[&str] = &[
     "discard",
     "dump",
     "echo",
+    "eval",
+    "eval_ro",
+    "evalsha",
+    "evalsha_ro",
     "exec",
     "exists",
     "expire",
@@ -134,6 +138,7 @@ pub const COMMANDS: &[&str] = &[
     "rpush",
     "rpushx",
     "save",
+    "script",
     "select",
     "set",
     "subscribe",
@@ -310,7 +315,7 @@ pub struct AclConfig {
     pub aclfile: Option<PathBuf>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Connection {
     username: String,
     authenticated: bool,
@@ -1181,6 +1186,9 @@ fn command_categories(command: &str) -> u32 {
     ) {
         categories |= PUBSUB;
     }
+    if matches!(command, "eval" | "eval_ro" | "evalsha" | "evalsha_ro") {
+        categories |= SCRIPTING;
+    }
     if matches!(
         command,
         "acl"
@@ -1195,6 +1203,10 @@ fn command_categories(command: &str) -> u32 {
             | "config"
             | "del"
             | "debug"
+            | "eval"
+            | "eval_ro"
+            | "evalsha"
+            | "evalsha_ro"
             | "dump"
             | "exec"
             | "flushall"
@@ -1220,6 +1232,7 @@ fn command_categories(command: &str) -> u32 {
             | "restore"
             | "save"
             | "set"
+            | "script"
             | "slaveof"
             | "subscribe"
             | "unsubscribe"
@@ -1250,6 +1263,12 @@ fn command_categories(command: &str) -> u32 {
 }
 
 pub fn command_key_access(name: &[u8]) -> u8 {
+    if matches!(name, b"EVAL_RO" | b"EVALSHA_RO") {
+        return KEY_READ;
+    }
+    if matches!(name, b"EVAL" | b"EVALSHA") {
+        return KEY_READ | KEY_WRITE;
+    }
     if matches!(name, b"LMOVE" | b"BLMOVE") {
         return KEY_READ | KEY_WRITE;
     }

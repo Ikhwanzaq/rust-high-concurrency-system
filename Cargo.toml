@@ -17,9 +17,11 @@ clap = { version = "4", features = ["derive"] }
 crc32fast = "1"
 hdrhistogram = { version = "7", default-features = false }
 itoa = "1"
+mlua = { version = "0.10", features = ["lua51", "vendored"] }
 parking_lot = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha1 = "0.10"
 tokio = { version = "1", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

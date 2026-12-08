@@ -172,6 +172,7 @@ EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGR
 REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG`, `CLIENT`, and
 cluster-only `CLUSTER` subcommands `KEYSLOT`, `MYID`, `SLOTS`, `NODES`, `INFO`,
 `COUNTKEYSINSLOT`, `GETKEYSINSLOT`, `SETCONFIG`, and `SETSLOT` (including KVD's `BATCH` admin form).
+Scripting commands include `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, and `SCRIPT LOAD|EXISTS|FLUSH|KILL`.
 String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
 commands remain available after OOM. Each collection is one eviction victim, and wrong-type
 accesses return Redis' `WRONGTYPE` error. Blocking list, zset, and stream reads use FIFO waiters
@@ -197,7 +198,18 @@ Automatic failover and cluster gossip are not implemented.
 `MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
 per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
 commands. A nonempty transaction is one internal journal record, so AOF recovery and replication
-apply its effects atomically.
+apply its effects atomically. Lua scripts use the same transaction lock ordering: they hold the
+shards containing declared `KEYS` for the whole script, and their buffered effects are journaled as
+one `__TXN` record rather than replaying the script. In non-cluster mode, scripts may also access
+undeclared keys on already-locked shards; cluster mode requires every accessed key to be declared
+and routed to the local node.
+
+Lua uses one lazily-created VM per blocking-pool worker thread with a 64 MiB default per-VM limit
+and a 5000 ms time limit (`--lua-maxmemory` and `--lua-time-limit`). EVAL runs in a bounded blocking
+pool and awaits its result asynchronously. Only the base, table, string, and math libraries are
+exposed; `cjson`, `cmsgpack`, and `bit` are not supported. `SCRIPT KILL` can stop a long-running
+script only before it has issued a write; after a write it returns `UNKILLABLE`. Scripts block only
+the shards they lock.
 
 ## Security and ACLs
 
@@ -217,6 +229,7 @@ until Pub/Sub command support is integrated.
 - [ADR-0012](docs/adr/0012-cluster-mode.md) — static cluster metadata, routing, resharding, and limits
 - [ADR-0013](docs/adr/0013-streams.md) — stream entries, consumer groups, blocking reads, and durability
 - [ADR-0014](docs/adr/0014-acl.md) — node-local users, authorization caching, persistence, and replication authentication
+- [ADR-0015](docs/adr/0015-lua-scripting.md) — Lua VM isolation, atomic key locking, and effect replication
 - [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 

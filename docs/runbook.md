@@ -13,6 +13,8 @@
 | `--max-clients` | 10000 | Also check `ulimit -n` is higher |
 | `--max-bulk` | 16 MiB | Largest value/argument |
 | `--idle-timeout` | 0 (off) | Seconds |
+| `--lua-time-limit` | 5000 | Milliseconds before `SCRIPT KILL` is available for a running script |
+| `--lua-maxmemory` | 64 MiB | Per-worker Lua VM memory limit |
 | `--shutdown-grace` | 5 | Seconds to drain on SIGTERM |
 | `--dir` | unset (memory only) | Data directory; enables persistence and recovery at startup |
 | `--appendonly` | `yes` | `no`: snapshots only (`--snapshot-interval`, `BGSAVE`, shutdown) |
@@ -83,6 +85,19 @@ Logging: `RUST_LOG=debug` (default `info`).
   effects as one AOF/replication record. Queue-time errors dirty the transaction; runtime errors
   are returned per command and do not roll back successful effects. `WATCH` aborts `EXEC` with a
   null array when a watched key changes; retry the whole optimistic operation.
+- **Lua scripts**: `EVAL`/`EVALSHA` hold the shards containing declared `KEYS` for the entire
+  script, using the same lock ordering as `EXEC`; effects are replicated and persisted as one
+  `__TXN` record. In cluster mode, every accessed key must be declared and owned by the receiving
+  node. In non-cluster mode, undeclared keys are permitted only when they hash to a shard already
+  locked by a declared key. `EVAL_RO` and `EVALSHA_RO` reject writes. The sandbox exposes base,
+  table, string, and math only; `cjson`, `cmsgpack`, and `bit` are unsupported. A script exceeding
+  `--lua-time-limit` continues to hold its key shards. Commands touching those shards wait
+  asynchronously and return Redis's `BUSY` error once the script exceeds the limit; commands on
+  unrelated shards continue. The sweeper and metrics renderer skip contended shards. `SCRIPT KILL`
+  can stop a script only before a write, otherwise it returns `UNKILLABLE`. EVAL commands run in a
+  dedicated Lua worker pool and await their result asynchronously. Each worker keeps a warm VM and
+  acquires and releases the script's shard locks. `--lua-threads` sets the pool size and defaults to
+  twice the runtime worker count. Scripts without declared keys do not lock shards.
 - **Deploy / restart**: send SIGTERM and wait up to `--shutdown-grace` + 1 s, plus the final
   fsync or snapshot. Without `--dir` data is in memory only and a restart empties the store.
 - **Persistence**: `kvd --dir /var/lib/kvd`. In Docker mount a volume and pass the flag:

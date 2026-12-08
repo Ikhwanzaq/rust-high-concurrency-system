@@ -50,6 +50,18 @@ pub enum StoreError {
     Migrating,
 }
 
+pub(crate) enum ScriptWaitError {
+    Busy,
+    PreflightFailed,
+}
+
+pub(crate) enum ScriptWaitPlan<'a> {
+    None,
+    Key(&'a Bytes),
+    Keys(Vec<Bytes>),
+    Global,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
 pub enum Eviction {
     #[default]
@@ -602,7 +614,28 @@ impl Shard {
 /// Pads each shard to its own cache lines so neighbouring locks do not
 /// false-share.
 #[repr(align(128))]
-struct Padded(Mutex<Shard>);
+struct Padded(Mutex<Shard>, AtomicU64, Notify);
+
+pub(crate) struct ScriptShardMarker<'a> {
+    store: &'a Store,
+    shards: Vec<usize>,
+    owner: u64,
+}
+
+impl Drop for ScriptShardMarker<'_> {
+    fn drop(&mut self) {
+        for &index in &self.shards {
+            let shard = &self.store.shards[index];
+            let _ = shard.1.compare_exchange(
+                self.owner,
+                0,
+                std::sync::atomic::Ordering::Release,
+                Relaxed,
+            );
+            shard.2.notify_waiters();
+        }
+    }
+}
 
 pub struct Store {
     shards: Box<[Padded]>,
@@ -2999,7 +3032,13 @@ impl Store {
         let budget = (maxmemory > 0).then_some(maxmemory / n);
         Store {
             shards: (0..n)
-                .map(|i| Padded(Mutex::new(Shard::new(hasher.hash_one(i)))))
+                .map(|i| {
+                    Padded(
+                        Mutex::new(Shard::new(hasher.hash_one(i))),
+                        AtomicU64::new(0),
+                        Notify::new(),
+                    )
+                })
                 .collect(),
             mask: n - 1,
             expired: AtomicU64::new(0),
@@ -3028,6 +3067,123 @@ impl Store {
 
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    pub fn script_owner_for_key(&self, key: &[u8]) -> u64 {
+        self.shards[self.shard_of(key)].1.load(Relaxed)
+    }
+
+    pub(crate) fn script_plan_is_busy(&self, plan: &ScriptWaitPlan<'_>) -> bool {
+        match plan {
+            ScriptWaitPlan::None => false,
+            ScriptWaitPlan::Key(key) => self.script_owner_for_key(key) != 0,
+            ScriptWaitPlan::Keys(keys) => {
+                keys.iter().any(|key| self.script_owner_for_key(key) != 0)
+            }
+            ScriptWaitPlan::Global => self.shards.iter().any(|shard| shard.1.load(Relaxed) != 0),
+        }
+    }
+
+    pub(crate) fn mark_script_shards(&self, keys: &[Bytes], owner: u64) -> ScriptShardMarker<'_> {
+        let mut shards = keys
+            .iter()
+            .map(|key| self.shard_of(key))
+            .collect::<Vec<_>>();
+        shards.sort_unstable();
+        shards.dedup();
+        for &index in &shards {
+            let previous = self.shards[index]
+                .1
+                .swap(owner, std::sync::atomic::Ordering::Release);
+            assert_eq!(previous, 0, "script shard marker already occupied");
+        }
+        ScriptShardMarker {
+            store: self,
+            shards,
+            owner,
+        }
+    }
+
+    pub(crate) async fn wait_for_script_plan<F>(
+        &self,
+        plan: ScriptWaitPlan<'_>,
+        mut preflight: F,
+    ) -> Result<(), ScriptWaitError>
+    where
+        F: FnMut() -> Result<(), String>,
+    {
+        let mut preflight_done = false;
+        loop {
+            let (busy, delay, expired) = {
+                let mut busy = None;
+                let mut delay = None;
+                let mut expired = false;
+                let mut inspect = |index: usize| {
+                    let owner = self.shards[index].1.load(Relaxed);
+                    if owner == 0 {
+                        return;
+                    }
+                    busy.get_or_insert((index, owner));
+                    let remaining =
+                        crate::scripting::script_busy_in(owner).unwrap_or(Duration::from_millis(1));
+                    if remaining.is_zero() {
+                        expired = true;
+                    } else {
+                        delay = Some(
+                            delay.map_or(remaining, |current: Duration| current.min(remaining)),
+                        );
+                    }
+                };
+                match &plan {
+                    ScriptWaitPlan::None => return Ok(()),
+                    ScriptWaitPlan::Key(key) => inspect(self.shard_of(key)),
+                    ScriptWaitPlan::Keys(keys) => {
+                        for key in keys {
+                            inspect(self.shard_of(key));
+                        }
+                    }
+                    ScriptWaitPlan::Global => {
+                        for index in 0..self.shards.len() {
+                            inspect(index);
+                        }
+                    }
+                }
+                drop(inspect);
+                (busy, delay, expired)
+            };
+            let Some((index, owner)) = busy else {
+                return Ok(());
+            };
+            if !preflight_done {
+                if preflight().is_err() {
+                    return Err(ScriptWaitError::PreflightFailed);
+                }
+                preflight_done = true;
+            }
+            if expired {
+                return Err(ScriptWaitError::Busy);
+            }
+            let shard = &self.shards[index];
+            let notified = shard.2.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if shard.1.load(std::sync::atomic::Ordering::Acquire) != owner {
+                continue;
+            }
+            tokio::select! {
+                _ = notified => {},
+                _ = tokio::time::sleep(delay.unwrap_or(Duration::from_millis(1))) => {},
+            }
+        }
+    }
+
+    pub fn try_keyspace_stats(&self) -> (usize, usize) {
+        self.shards
+            .iter()
+            .filter_map(|shard| shard.0.try_lock())
+            .fold((0, 0), |(keys, memory), shard| {
+                (keys + shard.len(), memory + shard.used)
+            })
     }
 
     pub fn enable_cluster_index(&mut self) {
@@ -4449,15 +4605,17 @@ impl Store {
         Ok(())
     }
 
-    /// Active expiry: removes up to `budget` due keys per shard. Each shard is
-    /// locked separately so a sweep never stalls the whole keyspace.
+    /// Active expiry: removes up to `budget` due keys per shard and skips
+    /// contended shards until the next tick.
     pub fn sweep(&self, now: Instant, budget: usize) -> usize {
         if self.replica.load(Relaxed) {
             return 0;
         }
         let mut removed = 0;
         for s in self.shards.iter() {
-            let mut s = s.0.lock();
+            let Some(mut s) = s.0.try_lock() else {
+                continue;
+            };
             for _ in 0..budget {
                 match s.deadlines.peek() {
                     Some(Reverse((at, _))) if *at <= now => {}
