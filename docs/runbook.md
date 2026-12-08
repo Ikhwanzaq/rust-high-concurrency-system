@@ -208,3 +208,11 @@ known replicas/sentinels after state changes.
   `MIGRATE` waits for target acknowledgements and rechecks source key versions before deletion.
 - **Pub/Sub**: subscriptions and published messages are not persisted or replicated. Slow
   subscribers are disconnected when their bounded queue fills; publishers never block on sockets.
+- **Keyspace notifications**: disabled by default. Set `--notify-keyspace-events KEA` at startup
+  or use `CONFIG SET notify-keyspace-events KEA`; inspect the canonical value with
+  `CONFIG GET notify-keyspace-events`. Subscribe to `__keyspace@0__:<key>` to receive event names
+  or `__keyevent@0__:<event>` to receive keys. KVD uses database 0; notifications are node-local
+  and are not persisted or replicated. Classes include `g` (generic), `$` (strings), `l` (lists),
+  `s` (sets), `h` (hashes), `z` (sorted sets), `t` (streams), `x` (expiry), `e` (eviction),
+  `m` (key misses), and `n` (new keys). `A` enables all data classes except key-miss and new-key
+  events.

@@ -102,6 +102,8 @@ struct Args {
     /// Maximum queued Pub/Sub messages per subscribed client.
     #[arg(long, default_value_t = 1024)]
     pubsub_buffer: usize,
+    #[arg(long, default_value = "")]
+    notify_keyspace_events: String,
     /// Number of recently acknowledged replicas required before writes.
     #[arg(long, default_value_t = 0)]
     min_replicas_to_write: usize,
@@ -164,6 +166,7 @@ fn main() -> std::io::Result<()> {
             idle_timeout: (a.idle_timeout > 0).then(|| Duration::from_secs(a.idle_timeout)),
             shutdown_grace: Duration::from_secs(a.shutdown_grace),
             pubsub_buffer: a.pubsub_buffer,
+            notify_keyspace_events: a.notify_keyspace_events,
             lua_time_limit: Duration::from_millis(a.lua_time_limit),
             lua_maxmemory: a.lua_maxmemory.max(1),
             lua_threads,

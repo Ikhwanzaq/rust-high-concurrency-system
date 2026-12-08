@@ -143,6 +143,10 @@ impl PubSub {
         accepted
     }
 
+    pub fn has_active_subscriptions(&self) -> bool {
+        self.inner.active_subscriptions.load(Relaxed) != 0
+    }
+
     pub fn channels(&self, pattern: Option<&Bytes>) -> Vec<Bytes> {
         if self.inner.active_subscriptions.load(Relaxed) == 0 {
             return Vec::new();

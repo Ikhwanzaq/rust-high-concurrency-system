@@ -15,6 +15,7 @@ pub(crate) mod hll;
 pub mod journal;
 pub(crate) mod lcs;
 pub mod metrics;
+pub mod notify;
 pub mod persist;
 pub mod pubsub;
 pub mod replication;

@@ -12,6 +12,7 @@ command it executed.
 | Data type | Representative commands |
 |---|---|
 | Strings, Bitmaps, and HyperLogLog | `APPEND`, `GETRANGE`, `SETRANGE`, `SETBIT`, `BITFIELD`, `PFADD`, `PFCOUNT`, `PFMERGE` |
+| Keyspace notifications | `--notify-keyspace-events`, `CONFIG GET/SET`, `__keyspace@0__:<key>`, `__keyevent@0__:<event>` |
 
 ```
 clients ─TCP─▶ accept loop ─(semaphore: max-clients)─▶ 1 task per connection
@@ -88,6 +89,7 @@ competes for the same 8 cores, which caps both servers.
 | Property | Test |
 |---|---|
 | String, bitmap, and HLL command semantics, Redis 7.4 byte compatibility, and idempotent AOF replay | [`strings_bits_hll_diff.py`](scripts/strings_bits_hll_diff.py), [`strings_bits_hll.rs`](tests/strings_bits_hll.rs) |
+| Keyspace notification flags, ordered Redis 7.4 event streams, expiry, eviction, transactions, Lua, RESP3, replication, and recovery | [`keyspace_notifications_diff.py`](scripts/keyspace_notifications_diff.py), [`keyspace_notifications.rs`](tests/keyspace_notifications.rs), [`notify.rs`](src/notify.rs) |
 | Every split of the input stream parses identically; garbage never panics | [`resp.rs`](src/resp.rs) (incl. proptest) |
 | Store accounting and key slots stay exact across random mutations; sampled LRU protects hot keys | [`store.rs`](src/store.rs) |
 | `maxmemory` evicts under pipelined writes and noeviction OOM keeps TCP open | [`maxmemory_allkeys_lru_evicts_during_pipelined_sets`](tests/server.rs), [`noeviction_oom_keeps_tcp_connection_open`](tests/server.rs) |
@@ -279,6 +281,7 @@ are no subscribers, and `PUBLISH` takes an atomic fast path in that case.
 - [ADR-0017](docs/adr/0017-sentinel.md) — Sentinel monitoring, quorum failover, discovery, and write safety
 - [ADR-0018](docs/adr/0018-sets-and-scan.md) — Sets, collection scans, and stable keyspace cursors
 - [ADR-0020](docs/adr/0020-strings-bitmaps-hll.md) — String mutations, bit operations, and Redis-compatible HyperLogLogs
+- [ADR-0021](docs/adr/0021-keyspace-notifications.md) — Redis-compatible keyspace notifications
 - [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure, lingering close, effect journal, replication, transactions, hashes, lists, sorted sets, streams, cluster, Pub/Sub, ACLs, Lua, RESP3/client tracking, Sentinel, Sets/SCAN, strings/bitmaps/HLL, and lint/supply-chain policy
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
