@@ -106,7 +106,8 @@ known replicas/sentinels after state changes.
   tolerate duplicates and restart iteration when a cursor becomes unknown.
 - **Lists**: `LPUSH`, `RPUSH`, `LPUSHX`, `RPUSHX`, `LPOP`, `RPOP`, `LLEN`, `LRANGE`, `LINDEX`,
   `LSET`, `LTRIM`, `LREM`, and `LMOVE` operate on one list key (two for `LMOVE`). Blocking
-  `BLPOP`, `BRPOP`, and `BLMOVE` timeouts are seconds; zero waits forever. Watch
+  `BLPOP`, `BRPOP`, `BLMOVE`, and `BZPOP*` timeouts are seconds; `XREAD` and `XREADGROUP`
+  `BLOCK` values are integer milliseconds. Zero waits forever. Watch
   `kv_blocked_clients` and `INFO blocked_clients` when diagnosing consumers that are waiting longer
   than expected.
 - **Snapshot compatibility**: `KVDSNAP3` includes the source shard count and per-shard AOF
