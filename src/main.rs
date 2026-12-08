@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use clap::Parser;
+use rhcs::acl::AclConfig;
 use rhcs::persist::{Fsync, PersistConfig};
 use rhcs::replication::ReplConfig;
 use rhcs::resp::Limits;
@@ -65,6 +66,17 @@ struct Args {
     /// runtime with REPLICAOF host port / REPLICAOF NO ONE.
     #[arg(long, value_parser = host_port)]
     replicaof: Option<(String, u16)>,
+    /// Authenticate the replica connection to its leader.
+    #[arg(long)]
+    masteruser: Option<String>,
+    #[arg(long)]
+    masterauth: Option<String>,
+    /// Password for the implicit default user.
+    #[arg(long)]
+    requirepass: Option<String>,
+    /// Redis-compatible ACL file.
+    #[arg(long)]
+    aclfile: Option<PathBuf>,
     /// Bytes of recent writes a leader keeps so that a replica that
     /// reconnects can continue instead of copying everything again.
     #[arg(long, default_value_t = 16 << 20)]
@@ -133,6 +145,12 @@ fn main() -> std::io::Result<()> {
             backlog: a.repl_backlog_size,
             replicaof: a.replicaof,
             timeout: Duration::from_secs(a.repl_timeout.max(1)),
+            masteruser: a.masteruser,
+            masterauth: a.masterauth,
+        };
+        cfg.acl = AclConfig {
+            requirepass: a.requirepass,
+            aclfile: a.aclfile,
         };
         cfg.cluster_enabled = a.cluster_enabled;
         if let Some(s) = a.shards {

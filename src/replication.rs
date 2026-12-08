@@ -48,6 +48,7 @@ use crate::server::Shared;
 use crate::store::{Store, Value};
 
 type MigrateConnection = Arc<AsyncMutex<TcpStream>>;
+type MigratePoolKey = (String, u16, Option<(Vec<u8>, Vec<u8>)>);
 
 #[derive(Debug, Clone)]
 pub struct ReplConfig {
@@ -58,6 +59,8 @@ pub struct ReplConfig {
     /// A follower reconnects after this long without a byte from its leader;
     /// also bounds connecting and every write to a peer.
     pub timeout: Duration,
+    pub masteruser: Option<String>,
+    pub masterauth: Option<String>,
 }
 
 impl Default for ReplConfig {
@@ -66,6 +69,8 @@ impl Default for ReplConfig {
             backlog: 16 << 20,
             replicaof: None,
             timeout: Duration::from_secs(5),
+            masteruser: None,
+            masterauth: None,
         }
     }
 }
@@ -104,7 +109,7 @@ pub struct Replication {
     next_replica: AtomicU64,
     acked: watch::Sender<()>,
     loading: AtomicBool,
-    migrate_pool: Mutex<HashMap<(String, u16), MigrateConnection>>,
+    migrate_pool: Mutex<HashMap<MigratePoolKey, MigrateConnection>>,
     pub stats: Arc<ReplStats>,
 }
 
@@ -139,22 +144,65 @@ impl Replication {
         host: &str,
         port: u16,
         timeout_after: Duration,
+        auth: Option<(&[u8], &[u8])>,
     ) -> Result<MigrateConnection, String> {
-        let key = (host.to_string(), port);
+        let key = (
+            host.to_string(),
+            port,
+            auth.map(|(username, password)| (username.to_vec(), password.to_vec())),
+        );
         if let Some(stream) = self.migrate_pool.lock().get(&key).cloned() {
             return Ok(stream);
         }
-        let stream = timeout(timeout_after, TcpStream::connect((host, port)))
+        let mut stream = timeout(timeout_after, TcpStream::connect((host, port)))
             .await
             .map_err(|_| "ERR MIGRATE connection timed out".to_string())?
             .map_err(|_| "ERR MIGRATE connection failed".to_string())?;
+        if let Some((username, password)) = auth {
+            let mut request = BytesMut::new();
+            resp::encode_command(&mut request, &[b"AUTH", username, password]);
+            timeout(timeout_after, stream.write_all(&request))
+                .await
+                .map_err(|_| "ERR MIGRATE authentication timed out".to_string())?
+                .map_err(|_| "ERR MIGRATE authentication failed".to_string())?;
+            let mut buffer = BytesMut::new();
+            let reply = loop {
+                if let Some(reply) = resp::parse_reply(&mut buffer)
+                    .map_err(|_| "ERR invalid MIGRATE authentication response".to_string())?
+                {
+                    break reply;
+                }
+                let count = timeout(timeout_after, stream.read_buf(&mut buffer))
+                    .await
+                    .map_err(|_| "ERR MIGRATE authentication timed out".to_string())?
+                    .map_err(|_| "ERR MIGRATE authentication failed".to_string())?;
+                if count == 0 {
+                    return Err("ERR MIGRATE target closed during authentication".into());
+                }
+            };
+            if !matches!(reply, resp::Reply::Simple(ref value) if value == "OK") {
+                return Err(format!(
+                    "ERR MIGRATE target authentication failed: {reply:?}"
+                ));
+            }
+        }
         let stream = Arc::new(AsyncMutex::new(stream));
         let mut pool = self.migrate_pool.lock();
         Ok(pool.entry(key).or_insert_with(|| stream.clone()).clone())
     }
 
-    pub fn discard_migrate_connection(&self, host: &str, port: u16, stream: &MigrateConnection) {
-        let key = (host.to_string(), port);
+    pub fn discard_migrate_connection(
+        &self,
+        host: &str,
+        port: u16,
+        auth: Option<(&[u8], &[u8])>,
+        stream: &MigrateConnection,
+    ) {
+        let key = (
+            host.to_string(),
+            port,
+            auth.map(|(username, password)| (username.to_vec(), password.to_vec())),
+        );
         let mut pool = self.migrate_pool.lock();
         if pool
             .get(&key)
@@ -656,13 +704,41 @@ async fn sync(
         .map_err(|_| silent())??;
     let _ = sock.set_nodelay(true);
     let mut out = BytesMut::new();
+    let mut rbuf = BytesMut::with_capacity(64 << 10);
+    if let Some(password) = &repl.cfg.masterauth {
+        match &repl.cfg.masteruser {
+            Some(username) => resp::encode_command(
+                &mut out,
+                &[b"AUTH", username.as_bytes(), password.as_bytes()],
+            ),
+            None => resp::encode_command(&mut out, &[b"AUTH", password.as_bytes()]),
+        }
+        send(&mut sock, d, &out).await?;
+        out.clear();
+        let reply = loop {
+            if let Some(reply) =
+                resp::parse_reply(&mut rbuf).map_err(|error| bad(error.to_string()))?
+            {
+                break reply;
+            }
+            if timeout(d, sock.read_buf(&mut rbuf))
+                .await
+                .map_err(|_| silent())??
+                == 0
+            {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        };
+        if !matches!(reply, resp::Reply::Simple(ref value) if value == "OK") {
+            return Err(bad(format!("leader rejected AUTH: {reply:?}")));
+        }
+    }
     match have {
         Some((id, off, _)) => resp::encode_command(&mut out, &["PSYNC", id, &off.to_string()]),
         None => resp::encode_command(&mut out, &["PSYNC", "?", "-1"]),
     }
     send(&mut sock, d, &out).await?;
 
-    let mut rbuf = BytesMut::with_capacity(64 << 10);
     let reply = loop {
         if let Some(r) = resp::parse_reply(&mut rbuf).map_err(|e| bad(e.to_string()))? {
             break r;

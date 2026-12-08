@@ -199,12 +199,24 @@ per-key concurrency control; runtime errors in an `EXEC` reply do not roll back 
 commands. A nonempty transaction is one internal journal record, so AOF recovery and replication
 apply its effects atomically.
 
+## Security and ACLs
+
+Without ACL configuration, the enabled `default` user remains passwordless with access to all
+commands and keys. Set `--requirepass` to require authentication, or use `--aclfile` with Redis
+`user` lines and `ACL SAVE`/`ACL LOAD` for persistent user management. ACLs support command
+categories, read/write key patterns, password hashes, and authorization logs; users are node-local
+and are not replicated. Provision matching users on every cluster node. Followers can authenticate
+to a leader with `--masteruser`/`--masterauth`; key migration supports `MIGRATE ... AUTH2 user pass`.
+`kvd-cluster` accepts `--user` and `--pass`. Pub/Sub channel patterns are stored but are not enforced
+until Pub/Sub command support is integrated.
+
 ## Docs
 
 - [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
 - [ADR-0011](docs/adr/0011-sorted-set-data-type.md) — sorted-set representation, memory, persistence, and replication
 - [ADR-0012](docs/adr/0012-cluster-mode.md) — static cluster metadata, routing, resharding, and limits
 - [ADR-0013](docs/adr/0013-streams.md) — stream entries, consumer groups, blocking reads, and durability
+- [ADR-0014](docs/adr/0014-acl.md) — node-local users, authorization caching, persistence, and replication authentication
 - [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 

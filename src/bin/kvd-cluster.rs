@@ -11,6 +11,10 @@ use tokio::net::TcpStream;
 #[derive(Parser)]
 #[command(version, about = "Administer an explicitly configured KVD cluster")]
 struct Args {
+    #[arg(long, global = true)]
+    user: Option<String>,
+    #[arg(long, global = true)]
+    pass: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -46,15 +50,19 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
-    match Args::parse().command {
-        Command::Create { nodes } => create_cluster(&nodes).await,
+    let args = Args::parse();
+    let auth = args
+        .pass
+        .map(|password| (args.user.unwrap_or_else(|| "default".into()), password));
+    match args.command {
+        Command::Create { nodes } => create_cluster(&nodes, auth.as_ref()).await,
         Command::Reshard {
             seed,
             from,
             to,
             slots,
-        } => reshard(&seed, &from, &to, slots).await,
-        Command::Check { seed } => check_cluster(&seed).await,
+        } => reshard(&seed, &from, &to, slots, auth.as_ref()).await,
+        Command::Check { seed } => check_cluster(&seed, auth.as_ref()).await,
     }
 }
 
@@ -64,15 +72,21 @@ struct Client {
 }
 
 impl Client {
-    async fn connect(address: &str) -> Result<Self, String> {
+    async fn connect(address: &str, auth: Option<&(String, String)>) -> Result<Self, String> {
         let stream = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(address))
             .await
             .map_err(|_| format!("connection to {address} timed out"))?
             .map_err(|error| format!("connection to {address} failed: {error}"))?;
-        Ok(Self {
+        let mut client = Self {
             stream,
             buffer: BytesMut::new(),
-        })
+        };
+        if let Some((username, password)) = auth {
+            client
+                .command(&[b"AUTH", username.as_bytes(), password.as_bytes()])
+                .await?;
+        }
+        Ok(client)
     }
 
     async fn command(&mut self, args: &[&[u8]]) -> Result<Reply, String> {
@@ -149,7 +163,10 @@ struct ClusterMap {
     epoch: u64,
 }
 
-async fn create_cluster(addresses: &[String]) -> Result<(), String> {
+async fn create_cluster(
+    addresses: &[String],
+    auth: Option<&(String, String)>,
+) -> Result<(), String> {
     if addresses.is_empty() {
         return Err("create requires at least one host:port".into());
     }
@@ -160,7 +177,7 @@ async fn create_cluster(addresses: &[String]) -> Result<(), String> {
         let mut last_error = String::new();
         let mut connected = None;
         for _ in 0..50 {
-            match Client::connect(address).await {
+            match Client::connect(address, auth).await {
                 Ok(client) => {
                     connected = Some(client);
                     break;
@@ -214,11 +231,17 @@ async fn create_cluster(addresses: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn reshard(seed: &str, from: &str, to: &str, count: usize) -> Result<(), String> {
+async fn reshard(
+    seed: &str,
+    from: &str,
+    to: &str,
+    count: usize,
+    auth: Option<&(String, String)>,
+) -> Result<(), String> {
     if count == 0 || count > SLOT_COUNT {
         return Err("slots must be between 1 and 16384".into());
     }
-    let mut seed_client = Client::connect(seed).await?;
+    let mut seed_client = Client::connect(seed, auth).await?;
     let mut map = cluster_map(&mut seed_client).await?;
     let source = map
         .nodes
@@ -251,7 +274,7 @@ async fn reshard(seed: &str, from: &str, to: &str, count: usize) -> Result<(), S
 
     let mut clients = HashMap::new();
     for node in &map.nodes {
-        clients.insert(node.id.clone(), Client::connect(&node.address).await?);
+        clients.insert(node.id.clone(), Client::connect(&node.address, auth).await?);
     }
     let started = tokio::time::Instant::now();
     let mut prepare_time = Duration::ZERO;
@@ -381,12 +404,12 @@ async fn reshard(seed: &str, from: &str, to: &str, count: usize) -> Result<(), S
     Ok(())
 }
 
-async fn check_cluster(seed: &str) -> Result<(), String> {
-    let mut seed_client = Client::connect(seed).await?;
+async fn check_cluster(seed: &str, auth: Option<&(String, String)>) -> Result<(), String> {
+    let mut seed_client = Client::connect(seed, auth).await?;
     let initial = cluster_map(&mut seed_client).await?;
     let mut maps = Vec::new();
     for node in &initial.nodes {
-        let mut client = Client::connect(&node.address).await?;
+        let mut client = Client::connect(&node.address, auth).await?;
         maps.push((node.id.clone(), cluster_map(&mut client).await?));
     }
     let Some((_, reference)) = maps.first() else {

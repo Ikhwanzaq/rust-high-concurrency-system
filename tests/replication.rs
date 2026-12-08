@@ -773,3 +773,40 @@ fn blocked_list_pop_effects_replicate_before_wait_returns() {
     assert_converged(&mut lc, std::slice::from_mut(&mut fc));
     assert_eq!(fc.cmd(&["LLEN", "jobs"]), Reply::Int(0));
 }
+
+#[test]
+fn follower_authenticates_to_leader_before_psync() {
+    let leader = node(&["--requirepass", "leader-secret"]);
+    let mut admin = leader.client();
+    assert_eq!(
+        admin.cmd(&["AUTH", "default", "leader-secret"]),
+        Reply::ok()
+    );
+    assert_eq!(
+        admin.cmd(&[
+            "ACL",
+            "SETUSER",
+            "replica",
+            "on",
+            ">replica-secret",
+            "+psync",
+        ]),
+        Reply::ok()
+    );
+    let leader_addr = format!("127.0.0.1:{}", leader.port);
+    let follower = node(&[
+        "--replicaof",
+        &leader_addr,
+        "--masteruser",
+        "replica",
+        "--masterauth",
+        "replica-secret",
+    ]);
+    let mut fc = follower.client();
+    until("authenticated follower link", || link_up(&mut fc));
+    assert_eq!(admin.cmd(&["SET", "masterauth:key", "value"]), Reply::ok());
+    until("masterauth replicated key", || {
+        fc.cmd(&["GET", "masterauth:key"]) == Reply::bulk("value")
+    });
+    assert_converged(&mut admin, std::slice::from_mut(&mut fc));
+}
