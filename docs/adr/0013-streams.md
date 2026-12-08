@@ -26,7 +26,8 @@ effects. Replay of an XADD ID at or below the current top is a no-op.
 Reuse the generic FIFO waiter queues for XREAD and XREADGROUP. Resolve XREAD `$` at registration
 under the shard lock. Serve XREADGROUP `>` by selecting entries, advancing `last_delivered`, and
 creating PEL records atomically under the shard lock before returning the reply. Blocking commands
-inside MULTI execute once without waiting.
+inside MULTI execute once without waiting. XREAD and XREADGROUP `BLOCK` values are signed integer
+milliseconds; zero waits indefinitely.
 
 Snapshots use `KVDSNAP5` and retain loaders for v1 through v4. DUMP/RESTORE includes complete
 stream, group, PEL, consumer, and ID metadata state. The default RESP bulk limit is 512 MiB so

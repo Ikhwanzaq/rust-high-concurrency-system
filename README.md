@@ -195,8 +195,10 @@ Scripting commands include `EVAL`, `EVALSHA`, `EVAL_RO`, `EVALSHA_RO`, and `SCRI
 String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
 commands remain available after OOM. Each collection is one eviction victim, and wrong-type
 accesses return Redis' `WRONGTYPE` error. Blocking list, zset, and stream reads use FIFO waiters
-and are interrupted cleanly by server shutdown; their timeouts are floating-point seconds and `0`
-waits forever. `XREADGROUP` delivery and PEL updates happen atomically when a waiter is served.
+and are interrupted cleanly by server shutdown. `BLPOP`, `BRPOP`, `BLMOVE`, and `BZPOP*` timeouts
+are floating-point seconds; `XREAD` and `XREADGROUP` `BLOCK` values are signed integer
+milliseconds. A timeout of `0` waits forever. `XREADGROUP` delivery and PEL updates happen
+atomically when a waiter is served.
 Snapshots use `KVDSNAP5` with shard count, per-shard AOF watermarks, and string, hash, list, zset,
 and stream tags; recovery also loads `KVDSNAP1` through `KVDSNAP4`. Replication full resync remains
 a RESP stream, using per-shard `SYNCSHARD` markers, bounded collection chunks, exact stream group
