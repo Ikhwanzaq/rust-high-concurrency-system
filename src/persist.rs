@@ -163,7 +163,8 @@ fn scan(dir: &Path) -> io::Result<(Vec<u64>, Vec<u64>)> {
 
 const MAGIC_V1: &[u8; 8] = b"KVDSNAP1";
 const MAGIC_V2: &[u8; 8] = b"KVDSNAP2";
-const MAGIC: &[u8; 8] = b"KVDSNAP3";
+const MAGIC_V3: &[u8; 8] = b"KVDSNAP3";
+const MAGIC: &[u8; 8] = b"KVDSNAP4";
 const END: u32 = u32::MAX;
 
 struct SnapshotOut {
@@ -181,7 +182,8 @@ impl SnapshotOut {
 /// Snapshot layout: magic, then per key `klen:u32 vlen/count:u32
 /// deadline_ms:u64 tag:u8 key payload` (little endian, deadline 0 = none).
 /// Tag 0 has a string payload; tags 1 and 2 have `count` length-prefixed pairs
-/// or elements.
+/// or elements. Type 3 stores sorted-set members with a length-prefixed member
+/// and little-endian score bits.
 /// The footer is `u32::MAX count:u64 crc32:u32`.
 fn write_snapshot(path: &Path, store: &Store, journal: &Journal) -> io::Result<(u64, u64)> {
     write_snapshot_with_hook(path, store, journal, |_| {})
@@ -245,6 +247,12 @@ fn write_snapshot_with_hook(
                     head[4..8].copy_from_slice(&count.to_le_bytes());
                     head[16] = 2;
                 }
+                Value::ZSet(zset) => {
+                    let count = u32::try_from(zset.len())
+                        .map_err(|_| bad("too many sorted-set members for a snapshot".into()))?;
+                    head[4..8].copy_from_slice(&count.to_le_bytes());
+                    head[16] = 3;
+                }
             }
             out.put(&head)?;
             out.put(&k)?;
@@ -262,6 +270,13 @@ fn write_snapshot_with_hook(
                     for element in elements {
                         out.put(&len(&element)?.to_le_bytes())?;
                         out.put(&element)?;
+                    }
+                }
+                Value::ZSet(zset) => {
+                    for (member, score) in zset.ordered() {
+                        out.put(&len(&member)?.to_le_bytes())?;
+                        out.put(&score.to_bits().to_le_bytes())?;
+                        out.put(&member)?;
                     }
                 }
             }
@@ -312,12 +327,13 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<SnapshotInfo> {
     let magic = take(&mut r, 8)?;
     let v1 = magic == MAGIC_V1;
     let v2 = magic == MAGIC_V2;
-    let v3 = magic == MAGIC;
-    if !v1 && !v2 && !v3 {
+    let v3 = magic == MAGIC_V3;
+    let v4 = magic == MAGIC;
+    if !v1 && !v2 && !v3 && !v4 {
         return Err(corrupt("not a kvd snapshot"));
     }
     let limit = r.get_ref().metadata()?.len();
-    let (shard_count, marks) = if v3 {
+    let (shard_count, marks) = if v3 || v4 {
         let n = u32::from_le_bytes(take(&mut r, 4)?.try_into().expect("4 bytes")) as usize;
         if n == 0 || !n.is_power_of_two() || n as u64 > limit / 8 {
             return Err(corrupt("invalid snapshot shard count"));
@@ -369,7 +385,7 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<SnapshotInfo> {
                 }
                 Value::Hash(fields)
             }
-            2 if v3 => {
+            2 if v3 || v4 => {
                 if u64::from(vlen) > limit / 4 {
                     return Err(corrupt("list element count exceeds the file size"));
                 }
@@ -383,6 +399,26 @@ fn load_snapshot(path: &Path, store: &Store) -> io::Result<SnapshotInfo> {
                     elements.push_back(take(&mut r, len)?.into());
                 }
                 Value::List(elements)
+            }
+            3 if v4 => {
+                if u64::from(vlen) > limit / 12 {
+                    return Err(corrupt("sorted-set member count exceeds the file size"));
+                }
+                let mut zset = crate::zset::ZSet::new();
+                for _ in 0..vlen {
+                    let lengths = take(&mut r, 12)?;
+                    let member_len =
+                        u32::from_le_bytes(lengths[..4].try_into().expect("4 bytes")) as usize;
+                    let score = f64::from_bits(u64::from_le_bytes(
+                        lengths[4..].try_into().expect("8 bytes"),
+                    ));
+                    if score.is_nan() || member_len as u64 > limit {
+                        return Err(corrupt("invalid sorted-set member"));
+                    }
+                    let member = take(&mut r, member_len)?.into();
+                    zset.insert(score, member);
+                }
+                Value::ZSet(zset)
             }
             _ => return Err(corrupt("unknown snapshot value type")),
         };
@@ -913,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_snapshot_round_trips_hashes_and_lists_and_rejects_unknown_types() {
+    fn v4_snapshot_round_trips_collections_and_rejects_unknown_types() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("snapshot.kvs");
         let source = Store::new(2);
@@ -939,12 +975,21 @@ mod tests {
             )
             .unwrap();
         source.expire_at(b"list", now + Duration::from_secs(60), now);
+        source
+            .zadd(
+                Bytes::from("zset"),
+                &[(1.5, Bytes::from("one")), (2.5, Bytes::from("two"))],
+                crate::zset::ZAddOptions::default(),
+                now,
+            )
+            .unwrap();
+        source.expire_at(b"zset", now + Duration::from_secs(60), now);
         write_snapshot(&path, &source, &Journal::new()).unwrap();
         assert_eq!(&fs::read(&path).unwrap()[..8], MAGIC);
 
         let restored = Store::new(2);
         let info = load_snapshot(&path, &restored).unwrap();
-        assert_eq!(info.keys, 2);
+        assert_eq!(info.keys, 3);
         assert_eq!(info.shard_count, source.shard_count());
         assert_eq!(info.marks.len(), source.shard_count());
         assert_eq!(restored.digest(), source.digest());
@@ -953,9 +998,14 @@ mod tests {
             restored.list_range(b"list", 0, -1, Instant::now()).unwrap(),
             vec![Bytes::from("left"), Bytes::from("right")]
         );
+        assert_eq!(restored.zcard(b"zset", Instant::now()), Ok(2));
+        assert_eq!(
+            restored.zscore(b"zset", b"two", Instant::now()),
+            Ok(Some(2.5))
+        );
 
         let mut corrupt = fs::read(&path).unwrap();
-        corrupt[8 + 4 + source.shard_count() * 8 + 16] = 3;
+        corrupt[8 + 4 + source.shard_count() * 8 + 16] = 4;
         let crc_at = corrupt.len() - 4;
         let crc = crc32fast::hash(&corrupt[..crc_at]);
         corrupt[crc_at..].copy_from_slice(&crc.to_le_bytes());
@@ -965,6 +1015,38 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("unknown snapshot value type"));
+    }
+
+    #[test]
+    fn v3_snapshot_still_loads_lists_and_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy-v3.kvs");
+        let mut bytes = MAGIC_V3.to_vec();
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&7u64.to_le_bytes());
+        bytes.extend_from_slice(&11u64.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&0u64.to_le_bytes());
+        bytes.push(2);
+        bytes.extend_from_slice(b"list");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(b"x");
+        bytes.extend_from_slice(&END.to_le_bytes());
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        let crc = crc32fast::hash(&bytes);
+        bytes.extend_from_slice(&crc.to_le_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let store = Store::new(2);
+        let info = load_snapshot(&path, &store).unwrap();
+        assert_eq!(info.keys, 1);
+        assert_eq!(info.shard_count, 2);
+        assert_eq!(info.marks, vec![7, 11]);
+        assert_eq!(
+            store.list_range(b"list", 0, -1, Instant::now()).unwrap(),
+            vec![Bytes::from("x")]
+        );
     }
 
     #[test]

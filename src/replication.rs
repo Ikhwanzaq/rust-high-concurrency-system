@@ -329,6 +329,30 @@ pub async fn serve_replica(
                                 );
                             }
                         }
+                        Value::ZSet(zset) => {
+                            let entries = zset.ordered();
+                            for chunk in entries.chunks(1024) {
+                                let scores: Vec<_> = chunk
+                                    .iter()
+                                    .map(|(_, score)| crate::zset::format_score(*score))
+                                    .collect();
+                                let mut args = Vec::with_capacity(2 + chunk.len() * 2);
+                                args.push(&b"ZADD"[..]);
+                                args.push(&k);
+                                for ((member, _), score) in chunk.iter().zip(&scores) {
+                                    args.push(score.as_bytes());
+                                    args.push(member);
+                                }
+                                resp::encode_command(&mut out, &args);
+                            }
+                            if let Some(ms) = exp {
+                                let mut b = itoa::Buffer::new();
+                                resp::encode_command(
+                                    &mut out,
+                                    &[&b"PEXPIREAT"[..], &k, b.format(ms).as_bytes()],
+                                );
+                            }
+                        }
                     }
                 }
                 let shard = i.to_string();

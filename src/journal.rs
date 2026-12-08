@@ -93,6 +93,14 @@ pub enum Effect {
         key: Bytes,
         fields: Vec<Bytes>,
     },
+    ZAdd {
+        key: Bytes,
+        entries: Vec<(Bytes, Bytes)>,
+    },
+    ZRem {
+        key: Bytes,
+        members: Vec<Bytes>,
+    },
     ListPush {
         key: Bytes,
         values: Vec<Bytes>,
@@ -134,6 +142,8 @@ impl Effect {
             Effect::MSet(pairs) => 1 + 2 * pairs.len(),
             Effect::HSet { fields, .. } => 2 + 2 * fields.len(),
             Effect::HDel { fields, .. } => 2 + fields.len(),
+            Effect::ZAdd { entries, .. } => 2 + 2 * entries.len(),
+            Effect::ZRem { members, .. } => 2 + members.len(),
             Effect::ListPush { values, .. } => 2 + values.len(),
             Effect::ListPop { .. } => 3,
             Effect::ListSet { .. } | Effect::ListTrim { .. } | Effect::ListRem { .. } => 4,
@@ -178,6 +188,21 @@ impl Effect {
                 resp::bulk(out, key);
                 for field in fields {
                     resp::bulk(out, field);
+                }
+            }
+            Effect::ZAdd { key, entries } => {
+                resp::bulk(out, b"ZADD");
+                resp::bulk(out, key);
+                for (score, member) in entries {
+                    resp::bulk(out, score);
+                    resp::bulk(out, member);
+                }
+            }
+            Effect::ZRem { key, members } => {
+                resp::bulk(out, b"ZREM");
+                resp::bulk(out, key);
+                for member in members {
+                    resp::bulk(out, member);
                 }
             }
             Effect::ListPush { key, values, left } => {
@@ -269,6 +294,21 @@ impl Effect {
             (b"HDEL", n) if n >= 3 => Effect::HDel {
                 key: a[1].clone(),
                 fields: a[2..].to_vec(),
+            },
+            (b"ZADD", n) if n >= 4 && n % 2 == 0 => {
+                let mut entries = Vec::with_capacity((n - 2) / 2);
+                for pair in a[2..].chunks(2) {
+                    crate::zset::parse_score(&pair[0])?;
+                    entries.push((pair[0].clone(), pair[1].clone()));
+                }
+                Effect::ZAdd {
+                    key: a[1].clone(),
+                    entries,
+                }
+            }
+            (b"ZREM", n) if n >= 3 => Effect::ZRem {
+                key: a[1].clone(),
+                members: a[2..].to_vec(),
             },
             (b"LPUSH" | b"RPUSH", n) if n >= 3 => Effect::ListPush {
                 key: a[1].clone(),
@@ -654,6 +694,32 @@ impl Journal {
             resp::bulk(out, key);
             for field in fields {
                 resp::bulk(out, field);
+            }
+        });
+    }
+
+    pub fn zadd(&self, key: &[u8], entries: &[(Bytes, Bytes)]) {
+        self.append(|out| {
+            resp::array_len(out, 2 + 2 * entries.len());
+            resp::bulk(out, b"ZADD");
+            resp::bulk(out, key);
+            for (score, member) in entries {
+                resp::bulk(out, score);
+                resp::bulk(out, member);
+            }
+        });
+    }
+
+    pub fn zrem(&self, key: &[u8], members: &[Bytes]) {
+        if members.is_empty() {
+            return;
+        }
+        self.append(|out| {
+            resp::array_len(out, 2 + members.len());
+            resp::bulk(out, b"ZREM");
+            resp::bulk(out, key);
+            for member in members {
+                resp::bulk(out, member);
             }
         });
     }

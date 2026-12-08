@@ -27,6 +27,7 @@ use parking_lot::{Mutex, MutexGuard};
 use tokio::sync::oneshot;
 
 use crate::journal::{clock, Effect, Journal};
+use crate::zset::{ZAddOptions, ZAddResult, ZSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StoreError {
@@ -37,6 +38,7 @@ pub enum StoreError {
     HashNotInteger,
     HashNotFloat,
     HashFloatNonFinite,
+    ZsetNan,
     NoSuchKey,
     IndexOutOfRange,
 }
@@ -74,6 +76,7 @@ impl fmt::Display for Eviction {
 const ENTRY_OVERHEAD: usize = 64;
 const FIELD_OVERHEAD: usize = 48;
 const LIST_ELEMENT_OVERHEAD: usize = 16;
+const ZSET_OVERHEAD: usize = 64;
 
 struct StableShardHasher(u64);
 
@@ -136,6 +139,7 @@ pub enum Value {
     Str(Bytes),
     Hash(HashMap<Bytes, Bytes>),
     List(VecDeque<Bytes>),
+    ZSet(ZSet),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -143,6 +147,7 @@ pub enum ValueType {
     String,
     Hash,
     List,
+    ZSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +188,16 @@ fn digest_entry(key: &Bytes, value: &Value, exp: Option<u64>) -> u64 {
             elements.len().hash(&mut entry);
             for element in elements {
                 element.hash(&mut entry);
+            }
+        }
+        Value::ZSet(zset) => {
+            3u8.hash(&mut entry);
+            let mut members = zset.ordered();
+            members.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+            members.len().hash(&mut entry);
+            for (member, score) in members {
+                member.hash(&mut entry);
+                score.to_bits().hash(&mut entry);
             }
         }
     }
@@ -281,6 +296,7 @@ impl Shard {
                 .iter()
                 .map(|element| element.len() + LIST_ELEMENT_OVERHEAD)
                 .sum(),
+            Value::ZSet(zset) => zset.memory_bytes(ZSET_OVERHEAD),
         }
     }
 
@@ -515,6 +531,10 @@ enum BlockedOp {
         keys: Vec<Bytes>,
         side: ListSide,
     },
+    ZPop {
+        keys: Vec<Bytes>,
+        min: bool,
+    },
     Move {
         src: Bytes,
         dst: Bytes,
@@ -526,6 +546,7 @@ enum BlockedOp {
 #[derive(Clone)]
 pub enum BlockedReply {
     Pop(Bytes, Bytes),
+    ZPop(Bytes, Bytes, f64),
     Move(Bytes),
 }
 
@@ -605,6 +626,38 @@ impl EffectSink<'_> {
             Self::Buffer(effects) => effects.push(Effect::HDel {
                 key: Bytes::copy_from_slice(key),
                 fields: fields.to_vec(),
+            }),
+        }
+    }
+
+    fn zadd(&mut self, store: &Store, key: &[u8], entries: &[(f64, Bytes)]) {
+        let journal_entries: Vec<_> = entries
+            .iter()
+            .map(|(score, member)| {
+                (
+                    Bytes::from(crate::zset::format_score(*score)),
+                    member.clone(),
+                )
+            })
+            .collect();
+        match self {
+            Self::Journal => store.log(|journal| journal.zadd(key, &journal_entries)),
+            Self::Buffer(effects) => effects.push(Effect::ZAdd {
+                key: Bytes::copy_from_slice(key),
+                entries: journal_entries,
+            }),
+        }
+    }
+
+    fn zrem(&mut self, store: &Store, key: &[u8], members: &[Bytes]) {
+        if members.is_empty() {
+            return;
+        }
+        match self {
+            Self::Journal => store.log(|journal| journal.zrem(key, members)),
+            Self::Buffer(effects) => effects.push(Effect::ZRem {
+                key: Bytes::copy_from_slice(key),
+                members: members.to_vec(),
             }),
         }
     }
@@ -762,7 +815,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Str(val) => Ok(Some(val.clone())),
-            Value::Hash(_) | Value::List(_) => Err(StoreError::WrongType),
+            Value::Hash(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -780,7 +833,9 @@ impl Shard {
                 entry.last_access = now;
                 let val = match &entry.val {
                     Value::Str(val) => val.clone(),
-                    Value::Hash(_) | Value::List(_) => return Err(StoreError::WrongType),
+                    Value::Hash(_) | Value::List(_) | Value::ZSet(_) => {
+                        return Err(StoreError::WrongType)
+                    }
                 };
                 Some((val, entry.exp))
             }
@@ -840,7 +895,9 @@ impl Shard {
                 (
                     parse_i64(match &entry.val {
                         Value::Str(val) => val,
-                        Value::Hash(_) | Value::List(_) => return Err(StoreError::WrongType),
+                        Value::Hash(_) | Value::List(_) | Value::ZSet(_) => {
+                            return Err(StoreError::WrongType)
+                        }
                     })
                     .ok_or(StoreError::NotInteger)?,
                     entry.exp,
@@ -893,6 +950,7 @@ impl Shard {
             Value::Str(_) => ValueType::String,
             Value::Hash(_) => ValueType::Hash,
             Value::List(_) => ValueType::List,
+            Value::ZSet(_) => ValueType::ZSet,
         })
     }
 
@@ -910,7 +968,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.get(field).cloned()),
-            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -931,7 +989,7 @@ impl Shard {
                 .iter()
                 .map(|field| fields.get(field).cloned())
                 .collect()),
-            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -951,7 +1009,7 @@ impl Shard {
                 .iter()
                 .map(|(field, val)| (field.clone(), val.clone()))
                 .collect()),
-            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -968,7 +1026,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.len()),
-            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -986,7 +1044,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Hash(fields) => Ok(fields.contains_key(field)),
-            Value::Str(_) | Value::List(_) => Err(StoreError::WrongType),
+            Value::Str(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -1131,6 +1189,227 @@ impl Shard {
             self.bump_watch(key);
         }
         Ok(removed.len() as i64)
+    }
+
+    fn with_zset<T>(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+        f: impl FnOnce(&ZSet) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(None);
+        };
+        entry.last_access = now;
+        match &entry.val {
+            Value::ZSet(zset) => Ok(Some(f(zset))),
+            _ => Err(StoreError::WrongType),
+        }
+    }
+
+    fn zadd(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        pairs: &[(f64, Bytes)],
+        options: ZAddOptions,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<ZAddResult, StoreError> {
+        let exists = match self.live(&key, now, st, sink) {
+            Some(entry) => {
+                entry.last_access = now;
+                if !matches!(&entry.val, Value::ZSet(_)) {
+                    return Err(StoreError::WrongType);
+                }
+                true
+            }
+            None => false,
+        };
+        let mut simulated = HashMap::<Bytes, Option<f64>>::with_capacity(pairs.len());
+        let mut applied = Vec::with_capacity(pairs.len());
+        let mut result = ZAddResult::default();
+        for (input_score, member) in pairs {
+            let old_score = simulated.get(member).copied().unwrap_or_else(|| {
+                self.map.get(&key).and_then(|entry| match &entry.val {
+                    Value::ZSet(zset) => zset.score(member),
+                    _ => None,
+                })
+            });
+            let score = if options.incr {
+                old_score.unwrap_or(0.0) + input_score
+            } else {
+                *input_score
+            };
+            if score.is_nan() {
+                return Err(StoreError::ZsetNan);
+            }
+            let score = crate::zset::normalize_score(score);
+            let allowed = match old_score {
+                None => !options.xx,
+                Some(_old) if options.nx => false,
+                Some(old) if options.gt => score > old,
+                Some(old) if options.lt => score < old,
+                Some(_) => true,
+            };
+            if !allowed {
+                if options.incr {
+                    result.incremented = None;
+                }
+                continue;
+            }
+            if old_score.is_none() {
+                result.added += 1;
+            }
+            if old_score.map_or(true, |old| old.to_bits() != score.to_bits()) {
+                result.changed += 1;
+                applied.push((score, member.clone()));
+            }
+            simulated.insert(member.clone(), Some(score));
+            if options.incr {
+                result.incremented = Some(score);
+            }
+        }
+        if applied.is_empty() {
+            return Ok(result);
+        }
+
+        let mut extra = 0usize;
+        let mut new_members = HashSet::new();
+        for (_, member) in &applied {
+            if self
+                .map
+                .get(&key)
+                .and_then(|entry| match &entry.val {
+                    Value::ZSet(zset) => zset.score(member),
+                    _ => None,
+                })
+                .is_none()
+                && new_members.insert(member.clone())
+            {
+                extra = extra
+                    .checked_add(member.len() + ZSET_OVERHEAD)
+                    .ok_or(StoreError::Oom)?;
+            }
+        }
+        if !exists {
+            extra = extra
+                .checked_add(key.len() + ENTRY_OVERHEAD)
+                .ok_or(StoreError::Oom)?;
+        }
+        let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
+        let victims = if let Some(budget) = st.budget {
+            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
+                .ok_or(StoreError::Oom)?
+        } else {
+            Vec::new()
+        };
+        for victim in &victims {
+            self.remove(victim);
+        }
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            st.evicted.fetch_add(victims.len() as u64, Relaxed);
+        }
+        sink.zadd(st, &key, &applied);
+        if exists {
+            let entry = self.map.get_mut(&key).expect("live sorted set");
+            let Value::ZSet(zset) = &mut entry.val else {
+                unreachable!("sorted-set type changed while shard was locked");
+            };
+            for (score, member) in applied {
+                zset.insert(score, member);
+            }
+            entry.last_access = now;
+            self.used = target_used;
+            self.bump_watch(&key);
+        } else {
+            let mut zset = ZSet::new();
+            for (score, member) in applied {
+                zset.insert(score, member);
+            }
+            self.insert(key, Value::ZSet(zset), None, now);
+        }
+        Ok(result)
+    }
+
+    fn zrem(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        wanted: &[Bytes],
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<i64, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(0);
+        };
+        entry.last_access = now;
+        let Value::ZSet(zset) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let mut seen = HashSet::with_capacity(wanted.len());
+        let removed: Vec<_> = wanted
+            .iter()
+            .filter(|member| zset.score(member).is_some() && seen.insert((*member).clone()))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        sink.zrem(st, key, &removed);
+        let empty = removed.len() == zset.len();
+        let removed_size: usize = removed
+            .iter()
+            .map(|member| member.len() + ZSET_OVERHEAD)
+            .sum();
+        if empty {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("sorted set exists");
+            let Value::ZSet(zset) = &mut entry.val else {
+                unreachable!("sorted-set type changed while shard was locked");
+            };
+            for member in &removed {
+                zset.remove_member(member);
+            }
+            entry.last_access = now;
+            self.used -= removed_size;
+            self.bump_watch(key);
+        }
+        Ok(removed.len() as i64)
+    }
+
+    fn zpop(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        count: usize,
+        min: bool,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let values = self.with_zset(st, key, now, sink, |zset| {
+            let count = count.min(zset.len());
+            (0..count)
+                .filter_map(|offset| {
+                    let rank = if min {
+                        offset as u32
+                    } else {
+                        (zset.len() - 1 - offset) as u32
+                    };
+                    zset.by_rank(rank)
+                })
+                .collect::<Vec<_>>()
+        })?;
+        let values = values.unwrap_or_default();
+        if !values.is_empty() {
+            let members: Vec<_> = values.iter().map(|(member, _)| member.clone()).collect();
+            self.zrem(st, key, &members, now, sink)?;
+        }
+        Ok(values)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1643,6 +1922,80 @@ impl Shard {
         }
     }
 
+    fn apply_zadd(&mut self, key: Bytes, entries: &[(Bytes, Bytes)], now: Instant) {
+        match self.map.get_mut(&key) {
+            Some(entry) => {
+                let Value::ZSet(zset) = &mut entry.val else {
+                    panic!("ZADD journal record applied to a non-sorted-set key");
+                };
+                let mut added = 0usize;
+                let mut changed = false;
+                for (score, member) in entries {
+                    let score = crate::zset::parse_score(score)
+                        .expect("valid score in ZADD journal record");
+                    let old = zset.insert(score, member.clone());
+                    if old.is_none() {
+                        added += member.len() + ZSET_OVERHEAD;
+                        changed = true;
+                    } else if old.is_some_and(|old| old.to_bits() != score.to_bits()) {
+                        changed = true;
+                    }
+                }
+                entry.last_access = now;
+                self.used += added;
+                if changed {
+                    self.bump_watch(&key);
+                }
+            }
+            None => {
+                let mut zset = ZSet::new();
+                for (score, member) in entries {
+                    zset.insert(
+                        crate::zset::parse_score(score)
+                            .expect("valid score in ZADD journal record"),
+                        member.clone(),
+                    );
+                }
+                self.insert(key, Value::ZSet(zset), None, now);
+            }
+        }
+    }
+
+    fn apply_zrem(&mut self, key: &[u8], members: &[Bytes]) {
+        let Some(entry) = self.map.get(key) else {
+            self.bump_watch(key);
+            return;
+        };
+        let Value::ZSet(zset) = &entry.val else {
+            panic!("ZREM journal record applied to a non-sorted-set key");
+        };
+        let mut seen = HashSet::with_capacity(members.len());
+        let removed: Vec<_> = members
+            .iter()
+            .filter(|member| zset.score(member).is_some() && seen.insert((*member).clone()))
+            .cloned()
+            .collect();
+        if removed.is_empty() {
+            return;
+        }
+        if removed.len() == zset.len() {
+            self.remove(key);
+        } else {
+            let entry = self.map.get_mut(key).expect("sorted set exists");
+            let Value::ZSet(zset) = &mut entry.val else {
+                unreachable!("sorted-set type changed while shard was locked");
+            };
+            for member in &removed {
+                zset.remove_member(member);
+            }
+            self.used -= removed
+                .iter()
+                .map(|member| member.len() + ZSET_OVERHEAD)
+                .sum::<usize>();
+            self.bump_watch(key);
+        }
+    }
+
     fn apply_list_push(&mut self, key: Bytes, values: &[Bytes], left: bool, now: Instant) {
         match self.map.get_mut(&key) {
             Some(entry) => {
@@ -1849,7 +2202,7 @@ impl Shard {
         entry.last_access = now;
         match &entry.val {
             Value::Str(val) => Ok(Some(val.clone())),
-            Value::Hash(_) | Value::List(_) => Err(StoreError::WrongType),
+            Value::Hash(_) | Value::List(_) | Value::ZSet(_) => Err(StoreError::WrongType),
         }
     }
 
@@ -2020,6 +2373,8 @@ impl Store {
             Effect::Set { key, val, exp } => keep(&key).then_some(Effect::Set { key, val, exp }),
             Effect::HSet { key, fields } => keep(&key).then_some(Effect::HSet { key, fields }),
             Effect::HDel { key, fields } => keep(&key).then_some(Effect::HDel { key, fields }),
+            Effect::ZAdd { key, entries } => keep(&key).then_some(Effect::ZAdd { key, entries }),
+            Effect::ZRem { key, members } => keep(&key).then_some(Effect::ZRem { key, members }),
             Effect::ListPush { key, values, left } => {
                 keep(&key).then_some(Effect::ListPush { key, values, left })
             }
@@ -2276,6 +2631,9 @@ impl Store {
         match self.block(BlockedOp::Pop { keys, side }, timeout).await? {
             Some(BlockedReply::Pop(key, value)) => Ok(Some((key, value))),
             None => Ok(None),
+            Some(BlockedReply::ZPop(_, _, _)) => {
+                unreachable!("blocking list pop waiter received sorted-set reply")
+            }
             Some(BlockedReply::Move(_)) => unreachable!("blocking pop waiter received move"),
         }
     }
@@ -2295,6 +2653,24 @@ impl Store {
             Some(BlockedReply::Move(value)) => Ok(Some(value)),
             None => Ok(None),
             Some(BlockedReply::Pop(_, _)) => unreachable!("blocking move waiter received pop"),
+            Some(BlockedReply::ZPop(_, _, _)) => {
+                unreachable!("blocking move waiter received sorted-set reply")
+            }
+        }
+    }
+
+    pub async fn blocking_zpop(
+        &self,
+        keys: Vec<Bytes>,
+        min: bool,
+        timeout: Option<Duration>,
+    ) -> Result<Option<(Bytes, Bytes, f64)>, StoreError> {
+        match self.block(BlockedOp::ZPop { keys, min }, timeout).await? {
+            Some(BlockedReply::ZPop(key, member, score)) => Ok(Some((key, member, score))),
+            None => Ok(None),
+            Some(BlockedReply::Pop(_, _)) | Some(BlockedReply::Move(_)) => {
+                unreachable!("blocking sorted-set pop waiter received another reply")
+            }
         }
     }
 
@@ -2305,10 +2681,17 @@ impl Store {
     ) -> Result<Option<BlockedReply>, StoreError> {
         let lock_keys = match &op {
             BlockedOp::Pop { keys, .. } => keys.clone(),
+            BlockedOp::ZPop { keys, .. } => keys.clone(),
             BlockedOp::Move { src, dst, .. } => vec![src.clone(), dst.clone()],
         };
         let queue_keys = match &op {
             BlockedOp::Pop { keys, .. } => keys.iter().fold(Vec::new(), |mut unique, key| {
+                if !unique.contains(key) {
+                    unique.push(key.clone());
+                }
+                unique
+            }),
+            BlockedOp::ZPop { keys, .. } => keys.iter().fold(Vec::new(), |mut unique, key| {
                 if !unique.contains(key) {
                     unique.push(key.clone());
                 }
@@ -2338,6 +2721,18 @@ impl Store {
                                     result = Some(BlockedReply::Pop(key.clone(), value));
                                     break;
                                 }
+                            }
+                        }
+                        result
+                    }
+                    BlockedOp::ZPop { keys, min } => {
+                        let mut result = None;
+                        for key in keys {
+                            if let Some((member, score)) =
+                                txn.zpop(key, 1, *min, now)?.into_iter().next()
+                            {
+                                result = Some(BlockedReply::ZPop(key.clone(), member, score));
+                                break;
                             }
                         }
                         result
@@ -2432,6 +2827,7 @@ impl Store {
             }
             let keys = match &waiter.op {
                 BlockedOp::Pop { keys, .. } => keys.clone(),
+                BlockedOp::ZPop { keys, .. } => keys.clone(),
                 BlockedOp::Move { src, dst, .. } => vec![src.clone(), dst.clone()],
             };
             let mut txn = self.txn(&keys, false);
@@ -2471,6 +2867,39 @@ impl Store {
                     }
                     result.map(|(reply, _)| reply)
                 }
+                BlockedOp::ZPop { keys, min } => {
+                    let mut result = None;
+                    for key in keys {
+                        let queue_head = txn
+                            .locked
+                            .shard_id(self.shard_of(key))
+                            .blocked
+                            .get(key)
+                            .and_then(VecDeque::front)
+                            .is_some_and(|front| Arc::ptr_eq(front, &waiter));
+                        if !queue_head {
+                            continue;
+                        }
+                        match txn.zpop(key, 1, *min, now) {
+                            Ok(mut values) if !values.is_empty() => {
+                                let (member, score) = values.remove(0);
+                                result = Some(BlockedReply::ZPop(key.clone(), member, score));
+                                break;
+                            }
+                            Ok(_) => {}
+                            Err(error) => {
+                                let sender = waiter.sender.lock().take();
+                                drop(txn);
+                                if let Some(sender) = sender {
+                                    let _ = sender.send(Err(error));
+                                }
+                                self.unregister_waiter(&waiter);
+                                return;
+                            }
+                        }
+                    }
+                    result
+                }
                 BlockedOp::Move { src, dst, from, to } => {
                     match txn.list_move(src, dst, *from, *to, now) {
                         Ok(value) => value.map(BlockedReply::Move),
@@ -2504,6 +2933,9 @@ impl Store {
                     (BlockedOp::Move { src, dst, from, to }, BlockedReply::Move(_)) => {
                         let _ = txn.list_move(dst, src, *to, *from, now);
                     }
+                    (BlockedOp::ZPop { .. }, BlockedReply::ZPop(key, member, score)) => {
+                        let _ = txn.zadd(key, &[(score, member)], ZAddOptions::default(), now);
+                    }
                     _ => unreachable!("waiter reply and operation differ"),
                 }
                 txn.effects.truncate(base);
@@ -2517,6 +2949,118 @@ impl Store {
                 return;
             }
         }
+    }
+
+    pub fn zadd(
+        &self,
+        key: Bytes,
+        pairs: &[(f64, Bytes)],
+        options: ZAddOptions,
+        now: Instant,
+    ) -> Result<ZAddResult, StoreError> {
+        self.txn(std::slice::from_ref(&key), false)
+            .zadd(key, pairs, options, now)
+    }
+
+    pub fn zrem(&self, key: &[u8], members: &[Bytes], now: Instant) -> Result<i64, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zrem(key, members, now)
+    }
+
+    pub fn zpop(
+        &self,
+        key: &[u8],
+        count: usize,
+        min: bool,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zpop(key, count, min, now)
+    }
+
+    pub fn zcard(&self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zcard(key, now)
+    }
+
+    pub fn zscore(
+        &self,
+        key: &[u8],
+        member: &[u8],
+        now: Instant,
+    ) -> Result<Option<f64>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zscore(key, member, now)
+    }
+
+    pub fn zrank(
+        &self,
+        key: &[u8],
+        member: &[u8],
+        reverse: bool,
+        now: Instant,
+    ) -> Result<Option<u32>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zrank(key, member, reverse, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_score(
+        &self,
+        key: &[u8],
+        min: f64,
+        min_exclusive: bool,
+        max: f64,
+        max_exclusive: bool,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false).zrange_score(
+            key,
+            min,
+            min_exclusive,
+            max,
+            max_exclusive,
+            reverse,
+            offset,
+            limit,
+            now,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_rank(
+        &self,
+        key: &[u8],
+        start: u32,
+        stop: u32,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false)
+            .zrange_rank(key, start, stop, reverse, offset, limit, now)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_lex(
+        &self,
+        key: &[u8],
+        min: Option<(Bytes, bool)>,
+        max: Option<(Bytes, bool)>,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let keys = [Bytes::copy_from_slice(key)];
+        self.txn(&keys, false)
+            .zrange_lex(key, min, max, reverse, offset, limit, now)
     }
 
     pub fn list_push(
@@ -2712,10 +3256,9 @@ impl Store {
     ) -> Result<(), StoreError> {
         for (key, _) in &pairs {
             let shard = m.shard_id(self.shard_of(key));
-            if shard
-                .live(key, now, self, sink)
-                .is_some_and(|entry| matches!(&entry.val, Value::Hash(_) | Value::List(_)))
-            {
+            if shard.live(key, now, self, sink).is_some_and(|entry| {
+                matches!(&entry.val, Value::Hash(_) | Value::List(_) | Value::ZSet(_))
+            }) {
                 return Err(StoreError::WrongType);
             }
         }
@@ -2875,6 +3418,16 @@ impl Store {
                 self.log(|j| j.hdel(&key, &fields));
                 s.apply_hdel(&key, &fields);
             }
+            Effect::ZAdd { key, entries } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.zadd(&key, &entries));
+                s.apply_zadd(key, &entries, Instant::now());
+            }
+            Effect::ZRem { key, members } => {
+                let mut s = self.lock(&key);
+                self.log(|j| j.zrem(&key, &members));
+                s.apply_zrem(&key, &members);
+            }
             Effect::ListPush { key, values, left } => {
                 let mut s = self.lock(&key);
                 self.log(|j| j.list_push(&key, &values, left));
@@ -2950,6 +3503,8 @@ impl Store {
                 Effect::Set { key, .. }
                 | Effect::HSet { key, .. }
                 | Effect::HDel { key, .. }
+                | Effect::ZAdd { key, .. }
+                | Effect::ZRem { key, .. }
                 | Effect::ListPush { key, .. }
                 | Effect::ListPop { key, .. }
                 | Effect::ListSet { key, .. }
@@ -3235,6 +3790,178 @@ impl Txn<'_> {
         self.locked
             .shard_id(store.shard_of(&key))
             .hincrbyfloat(store, key, field, delta, now, &mut sink)
+    }
+
+    pub fn zadd(
+        &mut self,
+        key: Bytes,
+        pairs: &[(f64, Bytes)],
+        options: ZAddOptions,
+        now: Instant,
+    ) -> Result<ZAddResult, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(&key))
+            .zadd(store, key, pairs, options, now, &mut sink)
+    }
+
+    pub fn zrem(&mut self, key: &[u8], members: &[Bytes], now: Instant) -> Result<i64, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .zrem(store, key, members, now, &mut sink)
+    }
+
+    pub fn zpop(
+        &mut self,
+        key: &[u8],
+        count: usize,
+        min: bool,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .zpop(store, key, count, min, now, &mut sink)
+    }
+
+    pub fn zcard(&mut self, key: &[u8], now: Instant) -> Result<usize, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, ZSet::len)?
+            .unwrap_or(0))
+    }
+
+    pub fn zscore(
+        &mut self,
+        key: &[u8],
+        member: &[u8],
+        now: Instant,
+    ) -> Result<Option<f64>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, |zset| zset.score(member))?
+            .flatten())
+    }
+
+    pub fn zrank(
+        &mut self,
+        key: &[u8],
+        member: &[u8],
+        reverse: bool,
+        now: Instant,
+    ) -> Result<Option<u32>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        let rank = self.locked.shard_id(store.shard_of(key)).with_zset(
+            store,
+            key,
+            now,
+            &mut sink,
+            |zset| {
+                zset.rank(member).map(|rank| {
+                    if reverse {
+                        zset.len() as u32 - rank - 1
+                    } else {
+                        rank
+                    }
+                })
+            },
+        )?;
+        Ok(rank.flatten())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_score(
+        &mut self,
+        key: &[u8],
+        min: f64,
+        min_exclusive: bool,
+        max: f64,
+        max_exclusive: bool,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, |zset| {
+                zset.score_range(
+                    min,
+                    min_exclusive,
+                    max,
+                    max_exclusive,
+                    reverse,
+                    offset,
+                    limit,
+                )
+            })?
+            .unwrap_or_default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_rank(
+        &mut self,
+        key: &[u8],
+        start: u32,
+        stop: u32,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, |zset| {
+                zset.range_by_rank(start, stop, reverse, offset, limit)
+            })?
+            .unwrap_or_default())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn zrange_lex(
+        &mut self,
+        key: &[u8],
+        min: Option<(Bytes, bool)>,
+        max: Option<(Bytes, bool)>,
+        reverse: bool,
+        offset: usize,
+        limit: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<(Bytes, f64)>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        Ok(self
+            .locked
+            .shard_id(store.shard_of(key))
+            .with_zset(store, key, now, &mut sink, |zset| {
+                zset.lex_range(
+                    min.as_ref()
+                        .map(|(value, exclusive)| (&value[..], *exclusive)),
+                    max.as_ref()
+                        .map(|(value, exclusive)| (&value[..], *exclusive)),
+                    reverse,
+                    offset,
+                    limit,
+                )
+            })?
+            .unwrap_or_default())
     }
 
     pub fn list_push(
@@ -3725,6 +4452,14 @@ impl Txn<'_> {
                     .locked
                     .shard_id(self.store.shard_of(key))
                     .apply_hdel(key, fields),
+                Effect::ZAdd { key, entries } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_zadd(key.clone(), entries, now),
+                Effect::ZRem { key, members } => self
+                    .locked
+                    .shard_id(self.store.shard_of(key))
+                    .apply_zrem(key, members),
                 Effect::ListPush { key, values, left } => self
                     .locked
                     .shard_id(self.store.shard_of(key))

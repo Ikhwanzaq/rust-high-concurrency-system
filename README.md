@@ -33,6 +33,9 @@ rerun it on your machine before quoting them. ops/s, p99 in parentheses.
 | kvbench, 200 conns, pipeline 16, 100% SET | 2.29M (5.01 ms) | 0.66M (14.8 ms) |
 | redis-benchmark SET, 50 conns, P16 | 824k rps | 642k rps |
 | redis-benchmark GET, 50 conns, P16 | 819k rps | 747k rps |
+| redis-benchmark ZADD, 50 conns, P16, single key | 111k rps | 485k rps |
+| redis-benchmark ZADD, 50 conns, P16, single key, kvd `--threads 1` | 294k rps | 485k rps |
+| redis-benchmark ZADD, 50 conns, P16, 100k random keys | 802k rps | 605k rps |
 
 **AOF, `appendfsync everysec`** (kvd `--dir`, Redis `--appendonly yes`)
 
@@ -62,6 +65,11 @@ Read these with care:
   honest fsync the `always` rows drop for both servers.
 - `always` with group commit is faster than Redis mostly because many connections share one
   fsync; with a single unpipelined connection there is nothing to share.
+- The ZADD rows are medians of three 2M-request runs (`-r 100000`, `-c 50`, `-P 16`) with
+  persistence off and kvd using 16 shards. The single-key rows use `redis-benchmark -t zadd`;
+  the single-worker row starts kvd with `--threads 1`. The multi-key row uses
+  `ZADD z:__rand_int__ __rand_int__ m:__rand_int__`; `DBSIZE` was 100,000 on both servers.
+- The multi-key KVD ZADD runs ranged from 526k to 895k ops/s, so the table reports their median.
 
 Redis is single-threaded on purpose; the point is not "faster than Redis" but that the
 lock-striped design scales with cores without giving up atomic multi-key commands. The client
@@ -77,6 +85,8 @@ competes for the same 8 cores, which caps both servers.
 | 32 clients × 1000 `INCR` return exactly `1..=32000`, no duplicates | [`concurrent_incr_is_linearizable`](tests/server.rs) |
 | `MGET` never observes a half-applied `MSET` across shards | [`mset_mget_are_atomic_over_tcp`](tests/server.rs) |
 | Hash commands, type errors, overflow and float formatting follow the Redis contract | [`hash_commands_and_wrongtype_semantics`](tests/server.rs) |
+| Sorted-set commands, score ordering, flags, WRONGTYPE, and blocking FIFO behavior | [`sorted_set_commands_match_redis_order_and_errors`](tests/server.rs), [`blocking_zset_pops_are_fifo_and_multi_is_nonblocking`](tests/server.rs) |
+| 2,000 × 200 randomized sorted-set mutations match a BTreeMap model with invariant checks | [`skiplist_matches_ordered_model_for_two_thousand_random_sequences`](src/zset.rs) |
 | Mixed string/hash/list accounting remains exact through randomized writes and eviction | [`random_string_hash_and_list_operations_preserve_accounting`](src/store.rs) |
 | List commands preserve Redis index/count behavior and same-key `LMOVE` rotation | [`list_commands_and_blocking_multi_semantics`](tests/server.rs) |
 | Three blocked pops are served FIFO by one five-element push; surplus and timeout cleanup are exact | [`blocking_list_fifo_surplus_multikey_and_timeout_cleanup`](tests/server.rs) |
@@ -142,18 +152,21 @@ applies the configured policy (eviction, or OOM under `noeviction`).
 
 `PING ECHO GET SET [EX|PX|NX|XX|KEEPTTL|GET] DEL UNLINK EXISTS INCR DECR INCRBY DECRBY MGET MSET
 HSET HSETNX HGET HMGET HDEL HLEN HEXISTS HGETALL HKEYS HVALS HSTRLEN HINCRBY HINCRBYFLOAT
-LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LTRIM LREM LMOVE BLPOP BRPOP BLMOVE TYPE
+LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LTRIM LREM LMOVE BLPOP BRPOP BLMOVE
+ZADD ZINCRBY ZREM ZCARD ZSCORE ZMSCORE ZRANK ZREVRANK ZCOUNT ZLEXCOUNT ZRANGE ZRANGEBYSCORE
+ZREVRANGEBYSCORE ZRANGEBYLEX ZREVRANGEBYLEX ZREVRANGE ZPOPMIN ZPOPMAX BZPOPMIN BZPOPMAX
+ZREMRANGEBYSCORE ZREMRANGEBYRANK ZREMRANGEBYLEX TYPE
 EXPIRE PEXPIRE TTL PTTL PERSIST DBSIZE FLUSHALL FLUSHDB SELECT 0 INFO BGSAVE BGREWRITEAOF LASTSAVE
 REPLICAOF WAIT MULTI EXEC DISCARD WATCH UNWATCH QUIT`, plus `COMMAND`, `CONFIG` and `CLIENT`
 stubs for client handshakes.
-String, hash, and list growth respect the configured per-shard memory limit; reads and deletion
+String, hash, list, and sorted-set growth respect the configured per-shard memory limit; reads and deletion
 commands remain available after OOM. Each collection is one eviction victim, and wrong-type
-accesses return Redis' `WRONGTYPE` error. Blocking list pops use FIFO waiters and are interrupted
-cleanly by server shutdown; their timeouts are floating-point seconds and `0` waits forever.
-Snapshots use `KVDSNAP3` with the shard count, per-shard AOF watermarks, and string, hash, and list
-tags; recovery still loads `KVDSNAP1`/`KVDSNAP2`. Replication full resync remains a RESP stream,
-using per-shard `SYNCSHARD` markers, bounded `HSET`/`RPUSH` chunks, and `PEXPIREAT` for TTL
-collections.
+accesses return Redis' `WRONGTYPE` error. Blocking list and zset pops use FIFO waiters and are
+interrupted cleanly by server shutdown; their timeouts are floating-point seconds and `0` waits
+forever. Snapshots use `KVDSNAP4` with shard count, per-shard AOF watermarks, and string, hash,
+list, and zset tags; recovery also loads `KVDSNAP1` through `KVDSNAP3`. Replication full resync
+remains a RESP stream, using per-shard `SYNCSHARD` markers, bounded collection chunks, and
+`PEXPIREAT` for TTL collections.
 
 `MULTI` queues commands and `EXEC` returns their replies as an array. `WATCH` provides optimistic
 per-key concurrency control; runtime errors in an `EXEC` reply do not roll back other successful
@@ -163,6 +176,7 @@ apply its effects atomically.
 ## Docs
 
 - [DESIGN.md](DESIGN.md) — connection model, store, expiry, persistence, replication, limits, shutdown
+- [ADR-0011](docs/adr/0011-sorted-set-data-type.md) — sorted-set representation, memory, persistence, and replication
 - [ADRs](docs/adr) — lock striping vs shard-per-core, backpressure model, lingering close, effect journal, replication, transactions, hashes, lists
 - [Runbook](docs/runbook.md) — flags, metrics, alerts, persistence and failover operations
 
