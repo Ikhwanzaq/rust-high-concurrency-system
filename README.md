@@ -84,6 +84,32 @@ Redis is single-threaded on purpose; the point is not "faster than Redis" but th
 lock-striped design scales with cores without giving up atomic multi-key commands. The client
 competes for the same 8 cores, which caps both servers.
 
+### Sorted-set and list hot paths
+
+Release-build microbenchmarks compared base `dfd8168` with `perf/command-hotpaths`, using
+`redis-benchmark -n 10000` for three interleaved runs per server. KVD used 128 shards, AOF off,
+and the same fixed data on both builds: two 100-member sorted sets (`left:000..099` scored
+`0..99`, `right:000..099` scored `100..199`) and a 100-element list with `item:050` at index 50.
+Each cell reports median ops/s (p50/p99 latency in ms).
+
+| Command / load | Base | `perf/command-hotpaths` |
+|---|---:|---:|
+| `ZUNIONSTORE`, 50 clients, P16 | 4,552 (160.895 / 364.287) | 9,597 (80.959 / 148.351) |
+| `ZUNIONSTORE`, 1 client, P1 | 4,533 (0.151 / 1.431) | 9,551 (0.087 / 0.175) |
+| `LPOS`, 50 clients, P16 | 153,846 (4.959 / 9.703) | 588,235 (1.175 / 2.183) |
+| `LPOS`, 1 client, P1 | 31,949 (0.023 / 0.047) | 32,154 (0.023 / 0.039) |
+| `LLEN`, 50 clients, P16 | 1,111,111 (0.351 / 0.847) | 1,000,000 (0.407 / 0.863) |
+| `LLEN`, 1 client, P1 | 28,571 (0.023 / 0.039) | 34,722 (0.023 / 0.039) |
+
+The P16 GET/SET regression check used `-d 32 -r 100000 -t set,get`. SET measured 909,091
+(0.407 / 0.951) on base and 1,111,111 (0.383 / 0.719) on the feature; GET measured 1,000,000
+(0.423 / 0.543) and 1,000,000 (0.391 / 2.111), respectively. GET throughput was unchanged, though
+its feature p99 was higher in this three-run sample.
+
+With AOF enabled and the same sorted-set data, both the first and steady-state `ZUNIONSTORE`
+appended 4,677 bytes: one `DEL` effect, one full `ZADD` for 200 members, and transaction framing.
+The single `DEL` is emitted whether the destination exists or not.
+
 ## What is tested
 
 | Property | Test |

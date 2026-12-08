@@ -204,6 +204,44 @@ impl SkipList {
         self.len += 1;
     }
 
+    fn append_sorted(
+        &mut self,
+        score: f64,
+        member: Bytes,
+        last_at_level: &mut [u32; MAX_LEVEL],
+        last_rank: &mut [u32; MAX_LEVEL],
+    ) {
+        let old_len = self.len;
+        let level = self.random_level();
+        if level > self.level {
+            for new_level in self.level..level {
+                self.node_mut(0).link_mut(new_level).span = old_len;
+            }
+            self.level = level;
+        }
+        let index = self.allocate(Node::new(score, member, level));
+        let new_rank = old_len + 1;
+        self.node_mut(index).prev = self.tail;
+        for current_level in 0..level {
+            let previous = last_at_level[current_level];
+            self.node_mut(previous).link_mut(current_level).next = Some(index);
+            self.node_mut(previous).link_mut(current_level).span =
+                new_rank - last_rank[current_level];
+            last_at_level[current_level] = index;
+            last_rank[current_level] = new_rank;
+        }
+        for (current_level, &last_node) in last_at_level
+            .iter()
+            .enumerate()
+            .take(self.level)
+            .skip(level)
+        {
+            self.node_mut(last_node).link_mut(current_level).span += 1;
+        }
+        self.tail = Some(index);
+        self.len += 1;
+    }
+
     fn remove(&mut self, score: f64, member: &[u8]) -> bool {
         let (update, _) = self.predecessors(score, member);
         let Some(target) = self.node(update[0]).link(0).next else {
@@ -449,14 +487,37 @@ impl Default for ZSet {
 
 impl ZSet {
     pub fn new() -> Self {
+        Self::with_capacity(0)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
         static SEED: std::sync::atomic::AtomicU64 =
             std::sync::atomic::AtomicU64::new(0x6a09_e667_f3bc_c909);
         let random_state = std::collections::hash_map::RandomState::new();
         let seed = SEED.fetch_add(0x9e37_79b9_7f4a_7c15, std::sync::atomic::Ordering::Relaxed);
         Self {
-            dict: HashMap::new(),
+            dict: HashMap::with_capacity(capacity),
             list: SkipList::new(random_state.hash_one(seed)),
         }
+    }
+
+    pub(crate) fn from_sorted(values: Vec<(Bytes, f64)>) -> Self {
+        let mut zset = Self::with_capacity(values.len());
+        let mut last_at_level = [0; MAX_LEVEL];
+        let mut last_rank = [0; MAX_LEVEL];
+        for (member, score) in values {
+            let score = normalize_score(score);
+            debug_assert!(zset.list.tail.map_or(true, |tail| {
+                zset.list.compare_node(tail, score, &member) == Ordering::Less
+            }));
+            assert!(
+                zset.dict.insert(member.clone(), score).is_none(),
+                "sorted zset values must contain unique members"
+            );
+            zset.list
+                .append_sorted(score, member, &mut last_at_level, &mut last_rank);
+        }
+        zset
     }
 
     pub fn len(&self) -> usize {
@@ -469,6 +530,10 @@ impl ZSet {
 
     pub fn score(&self, member: &[u8]) -> Option<f64> {
         self.dict.get(member).copied()
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&Bytes, f64)> {
+        self.dict.iter().map(|(member, score)| (member, *score))
     }
 
     pub fn insert(&mut self, score: f64, member: Bytes) -> Option<f64> {
@@ -1205,5 +1270,55 @@ mod tests {
                 });
             }
         }
+    }
+
+    #[test]
+    fn sorted_bulk_load_matches_incremental_insert_with_score_ties() {
+        let values = vec![
+            (Bytes::from_static(b"a-zero"), -0.0),
+            (Bytes::from_static(b"b-zero"), 0.0),
+            (Bytes::from_static(b"alpha"), 1.0),
+            (Bytes::from_static(b"bravo"), 1.0),
+            (Bytes::from_static(b"charlie"), 1.0),
+            (Bytes::from_static(b"delta"), 2.0),
+            (Bytes::from_static(b"echo"), 2.0),
+            (Bytes::from_static(b"foxtrot"), 3.0),
+        ];
+        let mut incremental = ZSet::new();
+        for (member, score) in &values {
+            incremental.insert(*score, member.clone());
+        }
+        let bulk = ZSet::from_sorted(values.clone());
+
+        assert_eq!(bulk.ordered(), incremental.ordered());
+        assert_eq!(bulk.len(), incremental.len());
+        for (member, score) in &values {
+            assert_eq!(bulk.score(member), Some(*score));
+            assert_eq!(bulk.rank(member), incremental.rank(member));
+        }
+        for rank in 0..values.len() as u32 {
+            assert_eq!(bulk.by_rank(rank), incremental.by_rank(rank));
+        }
+        for (min, max, reverse, offset, limit) in [
+            (1.0, 2.0, false, 0, None),
+            (1.0, 2.0, true, 1, Some(2)),
+            (2.0, 3.0, false, 1, Some(1)),
+            (0.0, 1.0, false, 0, None),
+        ] {
+            assert_eq!(
+                bulk.score_range(min, false, max, false, reverse, offset, limit),
+                incremental.score_range(min, false, max, false, reverse, offset, limit)
+            );
+        }
+        assert_eq!(
+            bulk.range_by_rank(1, 4, false, 1, Some(2)),
+            incremental.range_by_rank(1, 4, false, 1, Some(2))
+        );
+        assert_eq!(
+            bulk.range_by_rank(0, 5, true, 1, Some(3)),
+            incremental.range_by_rank(0, 5, true, 1, Some(3))
+        );
+        bulk.debug_check().unwrap();
+        incremental.debug_check().unwrap();
     }
 }

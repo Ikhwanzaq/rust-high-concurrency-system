@@ -1433,6 +1433,20 @@ impl EffectSink<'_> {
         }
     }
 
+    fn zadd_members(&mut self, store: &Store, key: &[u8], entries: Vec<(Bytes, f64)>) {
+        let journal_entries: Vec<_> = entries
+            .into_iter()
+            .map(|(member, score)| (Bytes::from(crate::zset::format_score(score)), member))
+            .collect();
+        match self {
+            Self::Journal => store.log(|journal| journal.zadd(key, &journal_entries)),
+            Self::Buffer(effects) => effects.push(Effect::ZAdd {
+                key: Bytes::copy_from_slice(key),
+                entries: journal_entries,
+            }),
+        }
+    }
+
     fn zrem(&mut self, store: &Store, key: &[u8], members: &[Bytes]) {
         if members.is_empty() {
             return;
@@ -2752,6 +2766,53 @@ impl Shard {
         Ok(result)
     }
 
+    fn replace_zset(
+        &mut self,
+        st: &Store,
+        key: Bytes,
+        values: Vec<(Bytes, f64)>,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<(), StoreError> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let index_overhead = usize::from(self.slot_keys.is_some()) * SLOT_INDEX_OVERHEAD;
+        let mut extra = key
+            .len()
+            .checked_add(ENTRY_OVERHEAD)
+            .and_then(|size| size.checked_add(index_overhead))
+            .ok_or(StoreError::Oom)?;
+        for (member, _) in &values {
+            extra = extra
+                .checked_add(member.len())
+                .and_then(|size| size.checked_add(ZSET_OVERHEAD))
+                .ok_or(StoreError::Oom)?;
+        }
+        let target_used = self.used.checked_add(extra).ok_or(StoreError::Oom)?;
+        let victims = if let Some(budget) = st.budget {
+            self.eviction_plan(target_used, std::slice::from_ref(&key), budget, st.eviction)
+                .ok_or(StoreError::Oom)?
+        } else {
+            Vec::new()
+        };
+        if !victims.is_empty() {
+            sink.del(st, &victims);
+            for victim in &victims {
+                self.remove(victim);
+            }
+            st.record_evicted(&victims);
+        }
+        let effect_entries = values
+            .iter()
+            .map(|(member, score)| (member.clone(), *score))
+            .collect::<Vec<_>>();
+        let zset = ZSet::from_sorted(values);
+        sink.zadd_members(st, &key, effect_entries);
+        self.insert(key, Value::ZSet(zset), None, now);
+        Ok(())
+    }
+
     fn zrem(
         &mut self,
         st: &Store,
@@ -3093,6 +3154,72 @@ impl Shard {
             .take(last - first + 1)
             .cloned()
             .collect())
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "The shard operation carries LPOS scan bounds and its transaction context."
+    )]
+    fn list_positions(
+        &mut self,
+        st: &Store,
+        key: &[u8],
+        element: &[u8],
+        rank: i64,
+        count: Option<usize>,
+        maxlen: Option<usize>,
+        now: Instant,
+        sink: &mut EffectSink<'_>,
+    ) -> Result<Vec<i64>, StoreError> {
+        let Some(entry) = self.live(key, now, st, sink) else {
+            return Ok(Vec::new());
+        };
+        entry.last_access = now;
+        let Value::List(elements) = &entry.val else {
+            return Err(StoreError::WrongType);
+        };
+        let examined = maxlen.unwrap_or(usize::MAX).min(elements.len());
+        let reverse = rank < 0;
+        let rank = usize::try_from(rank.unsigned_abs()).unwrap_or(usize::MAX);
+        let skip = rank.saturating_sub(1);
+        let result_limit = match count {
+            Some(0) => None,
+            Some(count) => Some(count),
+            None => Some(1),
+        };
+        let mut positions = Vec::with_capacity(result_limit.unwrap_or(examined).min(examined));
+        let mut matched = 0;
+        if reverse {
+            let len = elements.len();
+            for (offset, value) in elements.iter().rev().take(examined).enumerate() {
+                if value.as_ref() != element {
+                    continue;
+                }
+                if matched < skip {
+                    matched += 1;
+                    continue;
+                }
+                positions.push((len - 1 - offset) as i64);
+                if result_limit.is_some_and(|limit| positions.len() >= limit) {
+                    break;
+                }
+            }
+        } else {
+            for (index, value) in elements.iter().take(examined).enumerate() {
+                if value.as_ref() != element {
+                    continue;
+                }
+                if matched < skip {
+                    matched += 1;
+                    continue;
+                }
+                positions.push(index as i64);
+                if result_limit.is_some_and(|limit| positions.len() >= limit) {
+                    break;
+                }
+            }
+        }
+        Ok(positions)
     }
 
     fn list_index(
@@ -6004,6 +6131,20 @@ impl Store {
             .list_range(self, key, start, stop, now, &mut sink)
     }
 
+    pub fn list_positions(
+        &self,
+        key: &[u8],
+        element: &[u8],
+        rank: i64,
+        count: Option<usize>,
+        maxlen: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<i64>, StoreError> {
+        let mut sink = EffectSink::Journal;
+        self.lock(key)
+            .list_positions(self, key, element, rank, count, maxlen, now, &mut sink)
+    }
+
     pub fn list_index(
         &self,
         key: &[u8],
@@ -7116,13 +7257,23 @@ impl Txn<'_> {
     pub fn replace_zset(
         &mut self,
         key: Bytes,
-        pairs: &[(f64, Bytes)],
+        values: Vec<(Bytes, f64)>,
         now: Instant,
     ) -> Result<(), StoreError> {
+        let effects_before = self.effects.len();
         self.del(std::slice::from_ref(&key), now);
-        self.effects.push(Effect::Del(vec![key.clone()]));
-        if !pairs.is_empty() {
-            self.zadd(key, pairs, ZAddOptions::default(), now)?;
+        if !self.effects[effects_before..]
+            .iter()
+            .any(|effect| matches!(effect, Effect::Del(keys) if keys.iter().any(|deleted| deleted == &key)))
+        {
+            self.effects.push(Effect::Del(vec![key.clone()]));
+        }
+        if !values.is_empty() {
+            let store = self.store;
+            let mut sink = EffectSink::Buffer(&mut self.effects);
+            self.locked
+                .shard_id(store.shard_of(&key))
+                .replace_zset(store, key, values, now, &mut sink)?;
         }
         Ok(())
     }
@@ -7133,8 +7284,14 @@ impl Txn<'_> {
         values: &[Bytes],
         now: Instant,
     ) -> Result<(), StoreError> {
+        let effects_before = self.effects.len();
         self.del(std::slice::from_ref(&key), now);
-        self.effects.push(Effect::Del(vec![key.clone()]));
+        if !self.effects[effects_before..]
+            .iter()
+            .any(|effect| matches!(effect, Effect::Del(keys) if keys.iter().any(|deleted| deleted == &key)))
+        {
+            self.effects.push(Effect::Del(vec![key.clone()]));
+        }
         if !values.is_empty() {
             self.list_push(key, values.to_vec(), ListSide::Right, false, now)?;
         }
@@ -8432,6 +8589,49 @@ impl Txn<'_> {
             .unwrap_or_default())
     }
 
+    pub fn zset<'a>(
+        &'a mut self,
+        key: &[u8],
+        now: Instant,
+    ) -> Result<Option<&'a ZSet>, StoreError> {
+        let key = Bytes::copy_from_slice(key);
+        Ok(self.zsets(std::slice::from_ref(&key), now)?.pop().flatten())
+    }
+
+    pub fn zsets<'a>(
+        &'a mut self,
+        keys: &[Bytes],
+        now: Instant,
+    ) -> Result<Vec<Option<&'a ZSet>>, StoreError> {
+        let store = self.store;
+        for key in keys {
+            let mut sink = EffectSink::Buffer(&mut self.effects);
+            self.locked.shard_id(store.shard_of(key)).with_zset(
+                store,
+                key,
+                now,
+                &mut sink,
+                |_| (),
+            )?;
+        }
+        keys.iter()
+            .map(|key| {
+                let shard_index = store.shard_of(key);
+                let (_, shard) = self
+                    .locked
+                    .guards
+                    .iter()
+                    .find(|(index, _)| *index == shard_index)
+                    .expect("transaction locks every source shard");
+                match shard.map.get(key).map(|entry| &entry.val) {
+                    None => Ok(None),
+                    Some(Value::ZSet(zset)) => Ok(Some(zset)),
+                    Some(_) => Err(StoreError::WrongType),
+                }
+            })
+            .collect()
+    }
+
     #[allow(
         clippy::too_many_arguments,
         reason = "The transaction API mirrors Redis lex-range bounds, direction, and pagination."
@@ -8543,6 +8743,22 @@ impl Txn<'_> {
         self.locked
             .shard_id(store.shard_of(key))
             .list_range(store, key, start, stop, now, &mut sink)
+    }
+
+    pub fn list_positions(
+        &mut self,
+        key: &[u8],
+        element: &[u8],
+        rank: i64,
+        count: Option<usize>,
+        maxlen: Option<usize>,
+        now: Instant,
+    ) -> Result<Vec<i64>, StoreError> {
+        let store = self.store;
+        let mut sink = EffectSink::Buffer(&mut self.effects);
+        self.locked
+            .shard_id(store.shard_of(key))
+            .list_positions(store, key, element, rank, count, maxlen, now, &mut sink)
     }
 
     pub fn list_index(
@@ -9501,6 +9717,73 @@ mod tests {
     }
 
     #[test]
+    fn list_positions_scan_rank_count_and_maxlen() {
+        let store = Store::new(4);
+        let key = b("list-positions");
+        let now = Instant::now();
+        store
+            .list_push(
+                key.clone(),
+                vec![b("a"), b("b"), b("a"), b("b"), b("a")],
+                ListSide::Right,
+                false,
+                now,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.list_positions(&key, b"a", 1, None, None, now),
+            Ok(vec![0])
+        );
+        assert_eq!(
+            store.list_positions(&key, b"a", 1, Some(0), None, now),
+            Ok(vec![0, 2, 4])
+        );
+        assert_eq!(
+            store.list_positions(&key, b"a", -2, Some(0), None, now),
+            Ok(vec![2, 0])
+        );
+        assert_eq!(
+            store.list_positions(&key, b"a", -1, Some(2), None, now),
+            Ok(vec![4, 2])
+        );
+        assert_eq!(
+            store.list_positions(&key, b"a", 2, Some(1), Some(3), now),
+            Ok(vec![2])
+        );
+        assert_eq!(
+            store.list_positions(&key, b"a", 2, Some(1), Some(2), now),
+            Ok(Vec::new())
+        );
+        assert_eq!(
+            store.list_positions(
+                b("missing-list-positions").as_ref(),
+                b"a",
+                1,
+                Some(0),
+                None,
+                now
+            ),
+            Ok(Vec::new())
+        );
+        let wrong_type = b("string-list-positions");
+        store
+            .set(wrong_type.clone(), b("value"), SetOpts::default(), now)
+            .unwrap();
+        assert_eq!(
+            store.list_positions(&wrong_type, b"a", 1, None, None, now),
+            Err(StoreError::WrongType)
+        );
+
+        let keys = [key.clone()];
+        let mut txn = store.txn(&keys, false);
+        assert_eq!(
+            txn.list_positions(&key, b"a", -1, Some(2), None, now),
+            Ok(vec![4, 2])
+        );
+    }
+
+    #[test]
     fn list_move_is_one_value_carrying_transaction_for_same_or_distinct_keys() {
         for same_key in [false, true] {
             let journal = Arc::new(Journal::new());
@@ -9686,6 +9969,116 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(chunks, vec![1024, 1024, 2]);
         assert_eq!(store.scard(&large_destination, now).unwrap(), 2_050);
+    }
+
+    #[test]
+    fn collection_replacements_emit_one_delete_for_existing_and_missing_keys() {
+        let journal = Arc::new(Journal::new());
+        journal.enable_aof();
+        let store = Store::with_journal(4, journal.clone());
+        let now = Instant::now();
+        let zset_key = b("replace:zset");
+        let list_key = b("replace:list");
+
+        for existing in [false, true] {
+            if existing {
+                store
+                    .zadd(
+                        zset_key.clone(),
+                        &[(0.5, b("old"))],
+                        ZAddOptions::default(),
+                        now,
+                    )
+                    .unwrap();
+            }
+            let _ = journal.take_aof(Duration::ZERO);
+            let mut txn = store.txn(std::slice::from_ref(&zset_key), false);
+            txn.replace_zset(zset_key.clone(), vec![(b("member"), 1.0)], now)
+                .unwrap();
+            drop(txn);
+            let zset_effect = take_effect(&journal);
+            assert_eq!(
+                zset_effect,
+                Effect::Txn(vec![
+                    Effect::Del(vec![zset_key.clone()]),
+                    Effect::ZAdd {
+                        key: zset_key.clone(),
+                        entries: vec![(b("1"), b("member"))],
+                    },
+                ])
+            );
+            let replica = Store::new(4);
+            replica.apply(zset_effect.clone());
+            replica.apply(zset_effect);
+            assert_eq!(replica.zscore(&zset_key, b"member", now), Ok(Some(1.0)));
+
+            if existing {
+                store
+                    .list_push(
+                        list_key.clone(),
+                        vec![b("old")],
+                        ListSide::Right,
+                        false,
+                        now,
+                    )
+                    .unwrap();
+            }
+            let _ = journal.take_aof(Duration::ZERO);
+            let mut txn = store.txn(std::slice::from_ref(&list_key), false);
+            txn.replace_list(list_key.clone(), &[b("one"), b("two")], now)
+                .unwrap();
+            drop(txn);
+            let list_effect = take_effect(&journal);
+            assert_eq!(
+                list_effect,
+                Effect::Txn(vec![
+                    Effect::Del(vec![list_key.clone()]),
+                    Effect::ListPush {
+                        key: list_key.clone(),
+                        values: vec![b("one"), b("two")],
+                        left: false,
+                    },
+                ])
+            );
+            let replica = Store::new(4);
+            replica.apply(list_effect.clone());
+            replica.apply(list_effect);
+            assert_eq!(
+                replica.list_range(&list_key, 0, -1, now).unwrap(),
+                vec![b("one"), b("two")]
+            );
+        }
+    }
+
+    #[test]
+    fn txn_zset_accessor_borrows_sets_and_reports_wrongtype() {
+        let store = Store::new(4);
+        let now = Instant::now();
+        let key = b("borrowed-zset");
+        let missing = b("missing-borrowed-zset");
+        let wrong_type = b("wrongtype-borrowed-zset");
+        store
+            .zadd(
+                key.clone(),
+                &[(1.0, b("member"))],
+                ZAddOptions::default(),
+                now,
+            )
+            .unwrap();
+        store
+            .set(wrong_type.clone(), b("value"), SetOpts::default(), now)
+            .unwrap();
+
+        let keys = [key.clone(), missing.clone(), wrong_type.clone()];
+        let mut txn = store.txn(&keys, false);
+        let sets = txn.zsets(&keys[..2], now).unwrap();
+        assert_eq!(sets[0].unwrap().score(b"member"), Some(1.0));
+        assert!(sets[1].is_none());
+        drop(sets);
+        assert!(matches!(
+            txn.zset(&wrong_type, now),
+            Err(StoreError::WrongType)
+        ));
     }
 
     #[test]
