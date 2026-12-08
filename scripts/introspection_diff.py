@@ -9,6 +9,9 @@ class RespError(str):
     pass
 
 
+NO_REPLY = object()
+
+
 class Client:
     def __init__(self, address):
         host, port = address.rsplit(":", 1)
@@ -83,6 +86,10 @@ class Client:
         raise RuntimeError(f"unexpected RESP prefix {prefix!r}")
 
     def call(self, *args):
+        self.send(*args)
+        return self.read()
+
+    def send(self, *args):
         parts = [arg if isinstance(arg, bytes) else str(arg).encode() for arg in args]
         request = bytearray(f"*{len(parts)}\r\n".encode())
         for part in parts:
@@ -90,7 +97,16 @@ class Client:
             request.extend(part)
             request.extend(b"\r\n")
         self.socket.sendall(request)
-        return self.read()
+
+    def read_with_timeout(self, timeout):
+        original_timeout = self.socket.gettimeout()
+        self.socket.settimeout(timeout)
+        try:
+            return self.read()
+        except socket.timeout:
+            return NO_REPLY
+        finally:
+            self.socket.settimeout(original_timeout)
 
 
 CLIENT_FIELDS = (
@@ -211,12 +227,70 @@ def config_pairs(reply):
     return dict(zip(reply[::2], reply[1::2]))
 
 
-def check_protocol(kvd, redis, protocol):
+def exec_pause_case(address, protocol):
+    admin = Client(address)
+    writer = Client(address)
+    reader = Client(address)
+    clients = (admin, writer, reader)
+    try:
+        if protocol == 3:
+            for client in clients:
+                hello = client.call("HELLO", "3")
+                if isinstance(hello, RespError):
+                    raise RuntimeError(f"HELLO 3 failed during pause probe: {hello}")
+
+        key = f"intro-pause-exec-{protocol}"
+        multi = writer.call("MULTI")
+        queued = writer.call("SET", key, "value")
+        paused = admin.call("CLIENT", "PAUSE", "4000", "WRITE")
+        writer.send("EXEC")
+        early = writer.read_with_timeout(0.3)
+        if early is not NO_REPLY:
+            raise RuntimeError(
+                f"RESP{protocol} EXEC with a queued SET was not delayed: {early!r}"
+            )
+
+        during_pause = reader.call("GET", key)
+        unpaused = admin.call("CLIENT", "UNPAUSE")
+        executed = writer.read()
+        after_unpause = reader.call("GET", key)
+        result = (
+            multi,
+            queued,
+            paused,
+            "NO_REPLY",
+            during_pause,
+            unpaused,
+            executed,
+            after_unpause,
+        )
+        expected = ("OK", "QUEUED", "OK", "NO_REPLY", None, "OK", ["OK"], "value")
+        if result != expected:
+            raise RuntimeError(
+                f"RESP{protocol} queued EXEC pause result differs: "
+                f"observed={result!r} expected={expected!r}"
+            )
+        return result
+    finally:
+        try:
+            admin.call("CLIENT", "UNPAUSE")
+        except (OSError, RuntimeError):
+            pass
+        for client in clients:
+            client.close()
+
+
+def check_protocol(kvd, redis, protocol, kvd_address, redis_address):
     if protocol == 3:
         for client, label in ((kvd, "KVD"), (redis, "Redis")):
             hello = client.call("HELLO", "3")
             if isinstance(hello, RespError):
                 raise RuntimeError(f"{label} HELLO 3 failed: {hello}")
+    require_equal(
+        f"RESP{protocol} CLIENT PAUSE WRITE delayed EXEC shape",
+        exec_pause_case(kvd_address, protocol),
+        exec_pause_case(redis_address, protocol),
+    )
     no_touch = kvd.call("CLIENT", "NO-TOUCH", "ON")
     if no_touch != RespError("ERR unknown subcommand 'NO-TOUCH'. Try CLIENT HELP."):
         raise RuntimeError(f"RESP{protocol} NO-TOUCH fallback differs: {no_touch!r}")
@@ -373,7 +447,7 @@ def main():
         kvd = Client(args.kvd)
         redis = Client(args.redis)
         try:
-            check_protocol(kvd, redis, protocol)
+            check_protocol(kvd, redis, protocol, args.kvd, args.redis)
         finally:
             kvd.close()
             redis.close()

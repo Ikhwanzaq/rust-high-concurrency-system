@@ -724,6 +724,220 @@ async fn pause_reply_info_slowlog_and_config_semantics() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_write_holds_exec_with_queued_write_until_unpause() {
+    let server = Running::start().await;
+    let mut admin = Client::connect(server.addr).await;
+    let mut reader = Client::connect(server.addr).await;
+    let mut writer = Client::connect(server.addr).await;
+
+    assert_eq!(writer.cmd(&["MULTI"]).await, Reply::ok());
+    assert_eq!(
+        writer.cmd(&["SET", "pause-exec-key", "value"]).await,
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        admin.cmd(&["CLIENT", "PAUSE", "4000", "WRITE"]).await,
+        Reply::ok()
+    );
+    writer.send(&["EXEC"]).await;
+    let mut exec = tokio::spawn(async move { writer.read().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut exec)
+            .await
+            .is_err(),
+        "EXEC with a queued write passed CLIENT PAUSE WRITE"
+    );
+    assert_eq!(
+        reader.cmd(&["GET", "pause-exec-key"]).await,
+        Reply::Bulk(None)
+    );
+    assert_eq!(admin.cmd(&["CLIENT", "UNPAUSE"]).await, Reply::ok());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), &mut exec)
+            .await
+            .expect("EXEC did not resume after unpause")
+            .unwrap(),
+        Some(Reply::Array(Some(vec![Reply::ok()])))
+    );
+    assert_eq!(
+        reader.cmd(&["GET", "pause-exec-key"]).await,
+        Reply::bulk("value")
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_write_allows_read_only_exec() {
+    let server = Running::start().await;
+    let mut admin = Client::connect(server.addr).await;
+    let mut reader = Client::connect(server.addr).await;
+    let mut writer = Client::connect(server.addr).await;
+
+    assert_eq!(
+        reader.cmd(&["SET", "pause-read-key", "value"]).await,
+        Reply::ok()
+    );
+    assert_eq!(writer.cmd(&["MULTI"]).await, Reply::ok());
+    assert_eq!(
+        writer.cmd(&["GET", "pause-read-key"]).await,
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        admin.cmd(&["CLIENT", "PAUSE", "4000", "WRITE"]).await,
+        Reply::ok()
+    );
+    writer.send(&["EXEC"]).await;
+    let exec = tokio::spawn(async move { writer.read().await });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_millis(300), exec)
+            .await
+            .expect("read-only EXEC was held by CLIENT PAUSE WRITE")
+            .unwrap(),
+        Some(Reply::Array(Some(vec![Reply::bulk("value")])))
+    );
+    assert_eq!(admin.cmd(&["CLIENT", "UNPAUSE"]).await, Reply::ok());
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_write_holds_exec_with_queued_publish() {
+    let server = Running::start().await;
+    let mut admin = Client::connect(server.addr).await;
+    let mut subscriber = Client::connect(server.addr).await;
+    assert!(matches!(
+        subscriber.cmd(&["SUBSCRIBE", "pause-exec-channel"]).await,
+        Reply::Array(Some(_))
+    ));
+    let mut writer = Client::connect(server.addr).await;
+    assert_eq!(writer.cmd(&["MULTI"]).await, Reply::ok());
+    assert_eq!(
+        writer
+            .cmd(&["PUBLISH", "pause-exec-channel", "message"])
+            .await,
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        admin.cmd(&["CLIENT", "PAUSE", "4000", "WRITE"]).await,
+        Reply::ok()
+    );
+    writer.send(&["EXEC"]).await;
+    let mut exec = tokio::spawn(async move { writer.read().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut exec)
+            .await
+            .is_err(),
+        "EXEC with a queued PUBLISH passed CLIENT PAUSE WRITE"
+    );
+    assert_eq!(admin.cmd(&["CLIENT", "UNPAUSE"]).await, Reply::ok());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), &mut exec)
+            .await
+            .expect("PUBLISH EXEC did not resume after unpause")
+            .unwrap(),
+        Some(Reply::Array(Some(vec![Reply::Int(1)])))
+    );
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(1), subscriber.read())
+            .await
+            .expect("subscriber did not receive queued PUBLISH"),
+        Some(Reply::Array(Some(_)))
+    ));
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn killing_client_held_in_exec_discards_transaction() {
+    let server = Running::start().await;
+    let mut admin = Client::connect(server.addr).await;
+    let mut reader = Client::connect(server.addr).await;
+    let mut writer = Client::connect(server.addr).await;
+    let writer_id = client_id(&mut writer).await.to_string();
+
+    assert_eq!(writer.cmd(&["MULTI"]).await, Reply::ok());
+    assert_eq!(
+        writer.cmd(&["SET", "pause-kill-key", "value"]).await,
+        Reply::Simple("QUEUED".into())
+    );
+    assert_eq!(
+        admin.cmd(&["CLIENT", "PAUSE", "4000", "WRITE"]).await,
+        Reply::ok()
+    );
+    writer.send(&["EXEC"]).await;
+    let mut exec = tokio::spawn(async move { writer.read().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut exec)
+            .await
+            .is_err(),
+        "EXEC with a queued write passed CLIENT PAUSE WRITE"
+    );
+    assert_eq!(
+        admin.cmd(&["CLIENT", "KILL", "ID", &writer_id]).await,
+        Reply::Int(1)
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), &mut exec)
+            .await
+            .expect("CLIENT KILL did not interrupt the paused EXEC")
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        reader.cmd(&["GET", "pause-kill-key"]).await,
+        Reply::Bulk(None)
+    );
+    assert_eq!(admin.cmd(&["CLIENT", "UNPAUSE"]).await, Reply::ok());
+    assert_eq!(
+        reader.cmd(&["GET", "pause-kill-key"]).await,
+        Reply::Bulk(None)
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_write_holds_writes_queued_after_pause_begins() {
+    let server = Running::start().await;
+    let mut admin = Client::connect(server.addr).await;
+    let mut reader = Client::connect(server.addr).await;
+    let mut writer = Client::connect(server.addr).await;
+
+    assert_eq!(writer.cmd(&["MULTI"]).await, Reply::ok());
+    assert_eq!(
+        admin.cmd(&["CLIENT", "PAUSE", "4000", "WRITE"]).await,
+        Reply::ok()
+    );
+    writer.send(&["SET", "pause-queue-key", "value"]).await;
+    let mut queued = tokio::spawn(async move {
+        let reply = writer.read().await;
+        (writer, reply)
+    });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut queued)
+            .await
+            .is_err(),
+        "write inside MULTI was queued during CLIENT PAUSE WRITE"
+    );
+    assert_eq!(
+        reader.cmd(&["GET", "pause-queue-key"]).await,
+        Reply::Bulk(None)
+    );
+    assert_eq!(admin.cmd(&["CLIENT", "UNPAUSE"]).await, Reply::ok());
+    let (mut writer, queued_reply) = tokio::time::timeout(Duration::from_secs(1), &mut queued)
+        .await
+        .expect("queued write did not resume after unpause")
+        .unwrap();
+    assert_eq!(queued_reply, Some(Reply::Simple("QUEUED".into())));
+    assert_eq!(
+        writer.cmd(&["EXEC"]).await,
+        Reply::Array(Some(vec![Reply::ok()]))
+    );
+    assert_eq!(
+        reader.cmd(&["GET", "pause-queue-key"]).await,
+        Reply::bulk("value")
+    );
+    server.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn replication_links_are_registered_with_redis_roles() {
     let leader = Running::start().await;
     let follower = Running::with_config(Config {

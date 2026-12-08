@@ -632,10 +632,31 @@ impl Introspection {
         }
     }
 
-    pub async fn wait_unpaused(&self, args: &[Bytes], receiver: &mut watch::Receiver<PauseState>) {
+    pub fn paused_for_transaction(
+        &self,
+        args: &[Bytes],
+        queued_commands: &[Vec<Bytes>],
+        state: PauseState,
+    ) -> bool {
+        self.paused_for(args, state)
+            || (state.mode == PauseMode::Write
+                && args
+                    .first()
+                    .is_some_and(|name| name.eq_ignore_ascii_case(b"EXEC"))
+                && queued_commands
+                    .iter()
+                    .any(|command| self.paused_for(command, state)))
+    }
+
+    pub async fn wait_unpaused(
+        &self,
+        args: &[Bytes],
+        queued_commands: &[Vec<Bytes>],
+        receiver: &mut watch::Receiver<PauseState>,
+    ) {
         loop {
             let state = *receiver.borrow_and_update();
-            if !self.paused_for(args, state) {
+            if !self.paused_for_transaction(args, queued_commands, state) {
                 return;
             }
             if let Some(deadline) = state.until {

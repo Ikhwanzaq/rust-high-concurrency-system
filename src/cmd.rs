@@ -209,6 +209,12 @@ impl<'a> ConnectionState<'a> {
         self.multi.is_some()
     }
 
+    pub(crate) fn queued_commands(&self) -> &[Vec<Bytes>] {
+        self.multi
+            .as_ref()
+            .map_or(&[], |multi| multi.commands.as_slice())
+    }
+
     pub fn protocol(&self) -> resp::Protocol {
         self.protocol
     }

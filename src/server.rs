@@ -471,7 +471,15 @@ async fn connection(
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
                 Ok(Some(args)) if args[0].eq_ignore_ascii_case(b"WAIT") && !client.in_multi() => {
-                    if !command_gate(&sh.metrics.introspection, &args, &mut stop, &mut kill).await {
+                    if !command_gate(
+                        &sh.metrics.introspection,
+                        &args,
+                        &client,
+                        &mut stop,
+                        &mut kill,
+                    )
+                    .await
+                    {
                         close = true;
                         break;
                     }
@@ -506,7 +514,15 @@ async fn connection(
                     break;
                 }
                 Ok(Some(args)) if is_blocking_command(&args) && !client.in_multi() => {
-                    if !command_gate(&sh.metrics.introspection, &args, &mut stop, &mut kill).await {
+                    if !command_gate(
+                        &sh.metrics.introspection,
+                        &args,
+                        &client,
+                        &mut stop,
+                        &mut kill,
+                    )
+                    .await
+                    {
                         close = true;
                         break;
                     }
@@ -582,7 +598,15 @@ async fn connection(
                     break;
                 }
                 Ok(Some(args)) => {
-                    if !command_gate(&sh.metrics.introspection, &args, &mut stop, &mut kill).await {
+                    if !command_gate(
+                        &sh.metrics.introspection,
+                        &args,
+                        &client,
+                        &mut stop,
+                        &mut kill,
+                    )
+                    .await
+                    {
                         close = true;
                         break;
                     }
@@ -831,6 +855,7 @@ async fn connection(
 async fn command_gate(
     introspection: &Introspection,
     args: &[Bytes],
+    client: &ConnectionState<'_>,
     stop: &mut watch::Receiver<bool>,
     kill: &mut watch::Receiver<bool>,
 ) -> bool {
@@ -840,13 +865,13 @@ async fn command_gate(
     let mut pause = introspection.pause_receiver();
     loop {
         let state = *pause.borrow_and_update();
-        if !introspection.paused_for(args, state) {
+        if !introspection.paused_for_transaction(args, client.queued_commands(), state) {
             return true;
         }
         tokio::select! {
             _ = stop.changed() => return false,
             _ = kill.changed() => return false,
-            _ = introspection.wait_unpaused(args, &mut pause) => {}
+            _ = introspection.wait_unpaused(args, client.queued_commands(), &mut pause) => {}
         }
     }
 }
@@ -899,7 +924,7 @@ async fn subscribed_connection(
             match resp::parse_command(&mut rbuf, &cfg.limits) {
                 Ok(Some(args)) if args.is_empty() => {}
                 Ok(Some(args)) => {
-                    if !command_gate(&sh.metrics.introspection, &args, stop, kill).await {
+                    if !command_gate(&sh.metrics.introspection, &args, client, stop, kill).await {
                         return PubSubEnd::Closed;
                     }
                     let reply_start = wbuf.len();
