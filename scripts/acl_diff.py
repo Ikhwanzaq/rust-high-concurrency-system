@@ -124,11 +124,21 @@ def main():
 
     require_equal("default ACL GETUSER", kvd.call("ACL", "GETUSER", "default"), redis.call("ACL", "GETUSER", "default"))
     require_equal("default ACL LIST", kvd.call("ACL", "LIST"), redis.call("ACL", "LIST"))
-    commands = set(kvd.call("ACL", "CAT", "all"))
     categories = kvd.call("ACL", "CAT")
+    require_equal("ACL CAT categories", categories, redis.call("ACL", "CAT"))
+    for category in ("all", "ALL", "@read", "missing"):
+        require_equal(
+            f"ACL CAT {category}",
+            kvd.call("ACL", "CAT", category),
+            redis.call("ACL", "CAT", category),
+        )
+    category_commands = {
+        category: set(kvd.call("ACL", "CAT", category)) for category in categories
+    }
+    commands = set().union(*category_commands.values())
     category_count = 0
     for category in categories:
-        kvd_commands = set(kvd.call("ACL", "CAT", category))
+        kvd_commands = category_commands[category]
         redis_commands = set(redis.call("ACL", "CAT", category)) & commands
         if kvd_commands != redis_commands:
             raise RuntimeError(

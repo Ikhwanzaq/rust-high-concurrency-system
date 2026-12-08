@@ -199,6 +199,7 @@ class Differential:
         self.random += 1
 
     def compare_acl_categories(self):
+        self.compare("ACL CAT categories", "ACL", "CAT")
         for category in ACL_CATEGORIES:
             actual, _ = self.kvd.call("ACL", "CAT", category)
             expected, _ = self.redis.call("ACL", "CAT", category)
@@ -210,6 +211,8 @@ class Differential:
                     f"KVD={actual_names!r} Redis={expected_names!r}"
                 )
             self.acl_categories += 1
+        for category in ("all", "ALL", "@read", "missing"):
+            self.compare(f"ACL CAT {category}", "ACL", "CAT", category)
 
     def _acl_command_names(self, category, reply):
         if not isinstance(reply, list):

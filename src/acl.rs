@@ -32,27 +32,27 @@ const GEO: u32 = 1 << 19;
 const SCRIPTING: u32 = 1 << 20;
 
 pub const CATEGORIES: &[(&str, u32)] = &[
-    ("admin", ADMIN),
-    ("bitmap", BITMAP),
-    ("blocking", BLOCKING),
-    ("connection", CONNECTION),
-    ("dangerous", DANGEROUS),
-    ("fast", FAST),
-    ("geo", GEO),
-    ("hash", HASH),
-    ("hyperloglog", HYPERLOGLOG),
     ("keyspace", KEYSPACE),
-    ("list", LIST),
-    ("pubsub", PUBSUB),
     ("read", READ),
-    ("scripting", SCRIPTING),
-    ("set", SET),
-    ("slow", SLOW),
-    ("sortedset", SORTEDSET),
-    ("stream", STREAM),
-    ("string", STRING),
-    ("transaction", TRANSACTION),
     ("write", WRITE),
+    ("set", SET),
+    ("sortedset", SORTEDSET),
+    ("list", LIST),
+    ("hash", HASH),
+    ("string", STRING),
+    ("bitmap", BITMAP),
+    ("hyperloglog", HYPERLOGLOG),
+    ("geo", GEO),
+    ("stream", STREAM),
+    ("pubsub", PUBSUB),
+    ("admin", ADMIN),
+    ("fast", FAST),
+    ("slow", SLOW),
+    ("blocking", BLOCKING),
+    ("dangerous", DANGEROUS),
+    ("connection", CONNECTION),
+    ("transaction", TRANSACTION),
+    ("scripting", SCRIPTING),
 ];
 
 pub const COMMANDS: &[&str] = &[
@@ -804,15 +804,9 @@ impl Acl {
 
     pub fn categories(&self, category: Option<&str>) -> Result<Vec<&'static str>, String> {
         if let Some(category) = category {
-            if category.trim_start_matches('@') == "all" {
-                let mut commands = COMMANDS.to_vec();
-                commands.extend_from_slice(OBJECT_SUBCOMMANDS);
-                commands.sort_unstable();
-                return Ok(commands);
-            }
-            let category = category.trim_start_matches('@');
-            let Some((_, bit)) = CATEGORIES.iter().find(|(name, _)| *name == category) else {
-                return Err("ERR Unknown ACL category".into());
+            let normalized = category.to_ascii_lowercase();
+            let Some((_, bit)) = CATEGORIES.iter().find(|(name, _)| *name == normalized) else {
+                return Err(format!("ERR Unknown category '{category}'"));
             };
             let mut commands = COMMANDS
                 .iter()
@@ -837,9 +831,7 @@ impl Acl {
             commands.sort_unstable();
             return Ok(commands);
         }
-        let mut names = CATEGORIES.iter().map(|(name, _)| *name).collect::<Vec<_>>();
-        names.sort_unstable();
-        Ok(names)
+        Ok(CATEGORIES.iter().map(|(name, _)| *name).collect())
     }
 
     pub fn save(&self) -> Result<(), String> {

@@ -1014,7 +1014,7 @@ fn acl_command(
             arity(args, args.len() == 2 || args.len() == 3)?;
             let category = args
                 .get(2)
-                .map(|value| String::from_utf8_lossy(value).to_ascii_lowercase());
+                .map(|value| String::from_utf8_lossy(value).into_owned());
             let items = acl.categories(category.as_deref())?;
             resp::array_len(out, items.len());
             for item in items {
